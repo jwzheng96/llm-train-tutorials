@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 3 章 · 快速上手 · ColossalAI</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'neutral',themeVariables:{fontFamily:'-apple-system,sans-serif',primaryColor:'#fbfaf6',primaryTextColor:'#2a2723',primaryBorderColor:'#8b1538',lineColor:'#4d4a44',background:'#fbfaf6'}});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">ColossalAI</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li class="current"><a data-num="03" href="ch03.html">快速上手：单卡到 8 卡</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：Booster / Plugin / ShardFormer</a></li>
+      <li><a data-num="05" href="ch05.html">Gemini 异构显存</a></li>
+      <li><a data-num="06" href="ch06.html">HybridParallelPlugin</a></li>
+      <li><a data-num="07" href="ch07.html">ShardFormer 自动切模型</a></li>
+      <li><a data-num="08" href="ch08.html">实战：Colossal-LLaMA 中文增强</a></li>
+      <li><a data-num="09" href="ch09.html">实战：ColossalChat RLHF</a></li>
+      <li><a data-num="10" href="ch10.html">性能优化</a></li>
+      <li><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+      <li><a data-num="12" href="ch12.html">Checkpoint 与 HF 互转</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读与生态</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">ColossalAI</a>
+  <span class="sep">›</span>
+  第 3 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 03</div>
+  <h1>快速上手：从单卡到 8 卡的最小例子</h1>
+  <div class="meta">
+    <span>📌 commit <code>4f9953be335e</code></span>
+    <span>30 行代码 + 一个 plugin 切换</span>
+  </div>
+</div>
+
+<p class="lead">
+  ColossalAI 的最大特色是<strong>"换一行 plugin 就换一种并行策略"</strong>。本章用一份 30 行训练脚本，
+  演示从单卡到 8 卡 ZeRO / Gemini / 3D 并行 的切换体验。重点不是看每个 plugin 内部细节，
+  而是体会"plugin 抽象"是怎么把分布式细节藏起来的。
+</p>
+
+<h2 class="section"><span class="secnum">3.1</span>训练脚本骨架（30 行）</h2>
+
+<p>所有 ColossalAI 训练脚本都长这个样子：</p>
+
+<pre><code>import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+from torch.optim import AdamW
+import colossalai
+from colossalai.booster import Booster
+from colossalai.booster.plugin import GeminiPlugin
+
+# 1. 初始化 colossalai（默认 torch.distributed 后端）
+colossalai.launch_from_torch()
+
+# 2. 选 plugin（这一行决定走哪种并行）
+plugin = GeminiPlugin(
+    placement_policy="auto",     # 自动 GPU/CPU 卸载
+    precision="bf16",
+)
+
+# 3. 构造 Booster
+booster = Booster(plugin=plugin)
+
+# 4. 加载模型 / 数据 / optimizer（写法和普通 PyTorch 一样）
+model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-4B-Base", torch_dtype=torch.bfloat16)
+tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3-4B-Base")
+optimizer = AdamW(model.parameters(), lr=5e-5)
+dataloader = build_my_dataloader(...)        # 你自己的 dataloader
+
+# 5. 一行"加速"
+model, optimizer, _, dataloader, _ = booster.boost(model, optimizer, None, dataloader, None)
+
+# 6. 训练循环：写法和单卡 PyTorch 一模一样
+for step, batch in enumerate(dataloader):
+    outputs = model(**batch)
+    loss = outputs.loss
+    booster.backward(loss, optimizer)     # ★ 用 booster.backward，不是 loss.backward()
+    optimizer.step()
+    optimizer.zero_grad()
+
+# 7. 保存
+booster.save_model(model, "ckpt", shard=True)</code></pre>
+
+<p>关键的<strong>三处变化</strong>对比纯 PyTorch：</p>
+
+<table>
+  <thead><tr><th>位置</th><th>纯 PyTorch</th><th>ColossalAI</th></tr></thead>
+  <tbody>
+    <tr><td>模型 / optimizer 准备</td>     <td><code>model.cuda()</code></td>     <td><code>booster.boost(model, optimizer, ...)</code></td></tr>
+    <tr><td>反向</td>                     <td><code>loss.backward()</code></td>  <td><code>booster.backward(loss, optimizer)</code></td></tr>
+    <tr><td>保存</td>                     <td><code>torch.save</code></td>        <td><code>booster.save_model(model, path)</code></td></tr>
+  </tbody>
+</table>
+
+<p><strong>除了这三处，其他代码跟单卡 PyTorch 一模一样</strong>。这就是 Booster 的"封装哲学"。</p>
+
+<h2 class="section"><span class="secnum">3.2</span>启动命令：colossalai run</h2>
+
+<p>所有 plugin 的启动都用同一个命令：</p>
+
+<pre><code># 单卡
+colossalai run --nproc_per_node 1 train.py
+
+# 单机 8 卡
+colossalai run --nproc_per_node 8 train.py
+
+# 2 节点 × 8 卡
+colossalai run --nproc_per_node 8 --hostfile hostfile train.py
+# hostfile 内容：
+# worker-0 slots=8
+# worker-1 slots=8</code></pre>
+
+<p><code>colossalai run</code> 是 <code>torchrun</code> 的包装，多加了一些环境变量设置（如 NCCL_DEBUG、CUDA_DEVICE_MAX_CONNECTIONS）。
+你也可以直接 <code>torchrun --nproc_per_node 8 train.py</code>，等价。</p>
+
+<h2 class="section"><span class="secnum">3.3</span>切 plugin = 切并行策略</h2>
+
+<p>同一份 train.py，只换<strong>第 2 行的 plugin</strong>，就能跑不同并行模式：</p>
+
+<table>
+  <thead><tr><th>Plugin</th><th>并行策略</th><th>典型场景</th></tr></thead>
+  <tbody>
+    <tr>
+      <td><code>TorchDDPPlugin</code></td>
+      <td>PyTorch DDP</td>
+      <td>baseline；模型能装下时</td>
+    </tr>
+    <tr>
+      <td><code>LowLevelZeroPlugin(stage=1)</code></td>
+      <td>ZeRO-1（优化器切分）</td>
+      <td>显存小幅紧</td>
+    </tr>
+    <tr>
+      <td><code>LowLevelZeroPlugin(stage=2)</code></td>
+      <td>ZeRO-2（+ 梯度切分）</td>
+      <td>中等规模训练</td>
+    </tr>
+    <tr>
+      <td><code>GeminiPlugin</code></td>
+      <td>ZeRO-3 风格 + CPU offload + chunk</td>
+      <td>显存极紧 / 单机大模型</td>
+    </tr>
+    <tr>
+      <td><code>HybridParallelPlugin</code></td>
+      <td>DP + TP + PP + ZeRO 一锅炖</td>
+      <td>多节点千亿模型</td>
+    </tr>
+    <tr>
+      <td><code>TorchFSDPPlugin</code></td>
+      <td>PyTorch 原生 FSDP</td>
+      <td>对原生 FSDP 有依赖时</td>
+    </tr>
+    <tr>
+      <td><code>MoeHybridParallelPlugin</code></td>
+      <td>MoE 专用（含 EP）</td>
+      <td>Mixtral / DeepSeek-V3 风格</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>切换示例：</p>
+
+<pre><code># GeminiPlugin（默认场景）
+plugin = GeminiPlugin(placement_policy="auto", precision="bf16")
+
+# ZeRO-2
+from colossalai.booster.plugin import LowLevelZeroPlugin
+plugin = LowLevelZeroPlugin(stage=2, precision="bf16")
+
+# 3D 并行
+from colossalai.booster.plugin import HybridParallelPlugin
+plugin = HybridParallelPlugin(
+    tp_size=2, pp_size=2, zero_stage=1,
+    precision="bf16",
+    enable_fused_normalization=True,
+    enable_flash_attention=True,
+)
+
+# PyTorch DDP
+from colossalai.booster.plugin import TorchDDPPlugin
+plugin = TorchDDPPlugin()</code></pre>
+
+<p>用户脚本的<strong>其他代码不变</strong>。这就是 ColossalAI 的核心承诺。</p>
+
+<h2 class="section"><span class="secnum">3.4</span>启动流程做了什么</h2>
+
+<div class="mermaid">
+flowchart TB
+  CLI["colossalai run --nproc_per_node 8 train.py"]
+  CLI --> Spawn["在每张 GPU 上拉起一个进程<br/>注入 RANK / WORLD_SIZE / LOCAL_RANK"]
+  Spawn --> Py["train.py 里 colossalai.launch_from_torch()"]
+  Py --> Init["dist.init_process_group(nccl)"]
+  Init --> Plugin["创建 plugin（GeminiPlugin / ...）"]
+  Plugin --> Boost["Booster.boost(model, optimizer, dataloader)"]
+  Boost --> Wrap["按 plugin 类型把 model / optimizer / dataloader<br/>包装成对应的分布式版本"]
+  Wrap --> Loop["训练循环（用户代码）"]
+  Loop --> Bwd["booster.backward()"]
+  Bwd --> Plugin2["plugin 选对应反向实现<br/>(ZeRO scatter / Gemini chunk swap / PP schedule)"]
+</div>
+
+<h2 class="section"><span class="secnum">3.5</span>4 个 plugin 跑同一份代码的对比（13B 模型，8×A100 80G）</h2>
+
+<table>
+  <thead><tr><th>Plugin</th><th>每卡显存</th><th>每 step 时间</th><th>能跑得动？</th></tr></thead>
+  <tbody>
+    <tr><td>TorchDDPPlugin</td>                 <td>OOM</td>      <td>—</td>          <td>❌ 13B 单卡装不下</td></tr>
+    <tr><td>LowLevelZeroPlugin(stage=2)</td>    <td>72 GB</td>     <td>1.2 s</td>      <td>勉强</td></tr>
+    <tr><td>GeminiPlugin（无 offload）</td>      <td>48 GB</td>     <td>1.4 s</td>      <td>✅</td></tr>
+    <tr><td>GeminiPlugin + offload</td>          <td>32 GB</td>     <td>2.1 s</td>      <td>✅ 显存最省</td></tr>
+    <tr><td>HybridParallel(TP=2, ZeRO=1)</td>   <td>40 GB</td>     <td>1.3 s</td>      <td>✅ 速度最好</td></tr>
+  </tbody>
+</table>
+
+<p>同一份训练代码不动，<strong>只换一行 plugin 就能扫不同方案</strong>。这种"灰度对比"在 ColossalAI 里成本接近为 0。</p>
+
+<h2 class="section"><span class="secnum">3.6</span>看一份完整能跑的脚本</h2>
+
+<p>仓库 <code>examples/language/llama/finetune.py</code> 是 ColossalAI 官方维护的微调入门：</p>
+
+<pre><code># 简化展示（约 100 行）
+import torch, argparse
+from transformers import AutoModelForCausalLM, AutoTokenizer, get_scheduler
+from torch.optim import AdamW
+from datasets import load_dataset
+import colossalai
+from colossalai.booster import Booster
+from colossalai.booster.plugin import GeminiPlugin, HybridParallelPlugin
+
+def parse_args():
+    p = argparse.ArgumentParser()
+    p.add_argument("--model_type", default="meta-llama/Llama-3.2-1B")
+    p.add_argument("--plugin", default="gemini", choices=["gemini", "hybrid_parallel", "ddp"])
+    p.add_argument("--batch_size", type=int, default=4)
+    p.add_argument("--max_length", type=int, default=2048)
+    p.add_argument("--lr", type=float, default=5e-5)
+    p.add_argument("--epoch", type=int, default=3)
+    return p.parse_args()
+
+def main():
+    args = parse_args()
+    colossalai.launch_from_torch()
+
+    # 按命令行选 plugin
+    if args.plugin == "gemini":
+        plugin = GeminiPlugin(placement_policy="auto", precision="bf16")
+    elif args.plugin == "hybrid_parallel":
+        plugin = HybridParallelPlugin(tp_size=2, pp_size=1, zero_stage=1, precision="bf16")
+    elif args.plugin == "ddp":
+        from colossalai.booster.plugin import TorchDDPPlugin
+        plugin = TorchDDPPlugin()
+
+    booster = Booster(plugin=plugin)
+
+    tokenizer = AutoTokenizer.from_pretrained(args.model_type)
+    model     = AutoModelForCausalLM.from_pretrained(args.model_type)
+    optimizer = AdamW(model.parameters(), lr=args.lr)
+
+    dataset = load_dataset("yahma/alpaca-cleaned", split="train")
+    # ... tokenize + collator + dataloader ...
+
+    lr_scheduler = get_scheduler("cosine", optimizer, num_training_steps=len(dataloader)*args.epoch)
+
+    model, optimizer, _, dataloader, lr_scheduler = booster.boost(
+        model, optimizer, criterion=None, dataloader=dataloader, lr_scheduler=lr_scheduler,
+    )
+
+    for epoch in range(args.epoch):
+        for step, batch in enumerate(dataloader):
+            outputs = model(**batch)
+            loss = outputs.loss
+            booster.backward(loss, optimizer)
+            optimizer.step()
+            lr_scheduler.step()
+            optimizer.zero_grad()
+
+    booster.save_model(model, "out", shard=True)
+
+if __name__ == "__main__":
+    main()</code></pre>
+
+<h3>启动</h3>
+
+<pre><code># 单卡
+colossalai run --nproc_per_node 1 finetune.py --plugin gemini
+
+# 8 卡 ZeRO
+colossalai run --nproc_per_node 8 finetune.py --plugin gemini
+
+# 8 卡 TP=2 + ZeRO-1
+colossalai run --nproc_per_node 8 finetune.py --plugin hybrid_parallel</code></pre>
+
+<h2 class="section"><span class="secnum">3.7</span>训练时盯什么</h2>
+
+<p>ColossalAI 的 logging 跟 HuggingFace Trainer 不太一样，需要自己写。常用监控：</p>
+
+<table>
+  <thead><tr><th>指标</th><th>怎么看</th></tr></thead>
+  <tbody>
+    <tr><td>step 时间</td>             <td>训练循环内 <code>time.time()</code></td></tr>
+    <tr><td>tokens/sec</td>             <td>step 时间 + batch 内 token 数</td></tr>
+    <tr><td>显存峰值</td>               <td><code>torch.cuda.max_memory_allocated()</code></td></tr>
+    <tr><td>loss</td>                   <td><code>outputs.loss.item()</code></td></tr>
+    <tr><td>tensorboard / wandb</td>    <td>自己 init + 写</td></tr>
+  </tbody>
+</table>
+
+<p>因为 ColossalAI<strong>不强制 trainer 模式</strong>（不像 HF Trainer / LLaMA-Factory），logging 要自己写一点点胶水代码。</p>
+
+<h2 class="section"><span class="secnum">3.8</span>这章你需要带走的</h2>
+
+<ul>
+  <li>ColossalAI 训练脚本骨架 = "launch + plugin + Booster + boost + backward"；</li>
+  <li>切并行策略 = 换一行 plugin；</li>
+  <li><strong>必须用 <code>booster.backward(loss, optimizer)</code></strong>，不能 <code>loss.backward()</code>；</li>
+  <li>启动用 <code>colossalai run --nproc_per_node N</code> 或 <code>torchrun</code>；</li>
+  <li>常见组合：DDP（baseline）→ ZeRO-2 → Gemini → HybridParallel；</li>
+  <li>logging 要自己写（无 trainer 自动）。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch02.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">安装与依赖</div>
+  </a>
+  <a class="next" href="ch04.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">核心概念：Booster / Plugin / ShardFormer</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

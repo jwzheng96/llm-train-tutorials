@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 4 章 · 核心概念：四个角色 · OpenRLHF</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'neutral',themeVariables:{fontFamily:'-apple-system,sans-serif',primaryColor:'#fbfaf6',primaryTextColor:'#2a2723',primaryBorderColor:'#8b1538',lineColor:'#4d4a44',background:'#fbfaf6'}});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">OpenRLHF</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：单机 PPO demo</a></li>
+      <li class="current"><a data-num="04" href="ch04.html">核心概念：四个角色</a></li>
+      <li><a data-num="05" href="ch05.html">Ray 在 OpenRLHF 里做什么</a></li>
+      <li><a data-num="06" href="ch06.html">vLLM rollout 采样后端</a></li>
+      <li><a data-num="07" href="ch07.html">DeepSpeed 训练后端</a></li>
+      <li><a data-num="08" href="ch08.html">三种部署模式</a></li>
+      <li><a data-num="09" href="ch09.html">算法：PPO / GRPO / RLOO / REINFORCE++</a></li>
+      <li><a data-num="10" href="ch10.html">自定义 Reward 与数据</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与排查</a></li>
+      <li><a data-num="12" href="ch12.html">案例：70B PPO 全流程</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">OpenRLHF</a>
+  <span class="sep">›</span>
+  第 4 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 04</div>
+  <h1>核心概念：Actor / Critic / Reference / Reward 四个角色</h1>
+  <div class="meta">
+    <span>📌 commit <code>6c6056daa522</code></span>
+    <span>RLHF 心智模型 + PPO 数学</span>
+  </div>
+</div>
+
+<p class="lead">
+  RLHF 训练里同时存在 4 个模型副本，每个干不同的事。它们的角色分工是整个 OpenRLHF 架构的<strong>第一性原理</strong>——
+  之后所有的 Ray 调度、显存优化、算法变体，都是在"如何更高效地让这 4 个角色协作"上做文章。
+  本章把这 4 个角色一一讲透。
+</p>
+
+<h2 class="section"><span class="secnum">4.1</span>RLHF 训练循环里发生了什么</h2>
+
+<div class="mermaid">
+flowchart LR
+  Prompt[Prompt batch]
+  Actor["Actor (训练中的 policy)"]
+  Rollout["vLLM Rollout<br/>(= Actor 权重的推理副本)"]
+  Ref["Reference (冻结的 SFT 模型)"]
+  Reward["Reward (RM 或规则函数)"]
+  Critic["Critic (value head)"]
+
+  Prompt --> Rollout
+  Rollout --> Resp[Response 序列]
+  Resp --> Ref
+  Resp --> Reward
+  Resp --> Critic
+  Ref --> RefLogp[ref_logp]
+  Reward --> R[r]
+  Critic --> V[V]
+  RefLogp --> Adv["Advantage 计算<br/>+ KL 惩罚"]
+  R --> Adv
+  V --> Adv
+  Adv --> Update["Actor + Critic<br/>梯度更新"]
+  Update -.同步.- Rollout
+</div>
+
+<h2 class="section"><span class="secnum">4.2</span>四个角色一字排开</h2>
+
+<table>
+  <thead>
+    <tr>
+      <th style="width:80px">角色</th>
+      <th style="width:80px">权重</th>
+      <th style="width:80px">是否更新</th>
+      <th style="width:100px">起源</th>
+      <th>作用</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Actor</strong></td>
+      <td>1×</td>
+      <td>每步</td>
+      <td>SFT 模型</td>
+      <td>正在被训练的 policy，目标是最大化期望 reward。</td>
+    </tr>
+    <tr>
+      <td><strong>Reference</strong></td>
+      <td>1×</td>
+      <td>❌ 冻结</td>
+      <td>SFT 模型副本</td>
+      <td>提供 KL 锚定基准，避免 actor 漂离原模型太远。</td>
+    </tr>
+    <tr>
+      <td><strong>Reward</strong></td>
+      <td>~1×</td>
+      <td>❌ 冻结</td>
+      <td>RM 训练后；或<br>函数 / API</td>
+      <td>给 (prompt, response) 打分。</td>
+    </tr>
+    <tr>
+      <td><strong>Critic</strong></td>
+      <td>~1×</td>
+      <td>每步</td>
+      <td>从 RM 初始化</td>
+      <td>对每个 token 估计 value $V(s_t)$，用于算 advantage。</td>
+    </tr>
+  </tbody>
+</table>
+
+<div class="callout warn">
+  <span class="label">显存账</span>
+  PPO 显存 ≈ 4 × LoRA SFT。这就是为什么 PPO 不像 SFT 那样轻便，
+  也是为什么 OpenRLHF 要花大力气做 colocate / offload。
+</div>
+
+<h2 class="section"><span class="secnum">4.3</span>逐一深入</h2>
+
+<h3>Actor —— 真正在训的模型</h3>
+
+<p>Actor 就是<strong>你最后要拿走部署的那个模型</strong>。它从 SFT 模型初始化，每 step：</p>
+
+<ol>
+  <li>采样阶段，把当前权重同步到 vLLM rollout engine；</li>
+  <li>vLLM 生成 response；</li>
+  <li>训练阶段，actor 在自己的 DeepSpeed engine 里对 response 做 forward + backward；</li>
+  <li>用 PPO loss 更新参数。</li>
+</ol>
+
+<p>PPO loss（policy 部分）：</p>
+
+<p>$$
+\mathcal{L}_\text{policy} = -\mathbb{E}\!\left[\min\!\big(\rho_t \hat A_t,\;\mathrm{clip}(\rho_t,\,1-\epsilon,\,1+\epsilon)\hat A_t\big)\right]
+$$</p>
+
+<p>其中 $\rho_t = \pi_\theta(a_t|s_t) / \pi_{\theta_\text{old}}(a_t|s_t)$ 是重要性比，$\hat A_t$ 是 advantage。</p>
+
+<h3>Reference —— 冻结的"锚"</h3>
+
+<p>Reference 是 SFT 后的模型副本，从训练开始到结束完全不动。它的唯一作用是<strong>提供 ref_logp</strong>，用来算 KL：</p>
+
+<p>$$
+\mathrm{KL}(\pi_\theta \| \pi_\text{ref}) \approx \mathbb{E}\!\left[\log \pi_\theta(y|x) - \log \pi_\text{ref}(y|x)\right]
+$$</p>
+
+<p>KL 的两种放法（OpenRLHF 都支持）：</p>
+
+<table>
+  <thead><tr><th>放法</th><th>含义</th><th>OpenRLHF 配置</th></tr></thead>
+  <tbody>
+    <tr>
+      <td>KL → reward</td>
+      <td>$r_\text{total} = r - \beta_\text{KL} \cdot \mathrm{KL}$</td>
+      <td><code>--algo.kl.in_reward</code></td>
+    </tr>
+    <tr>
+      <td>KL → loss</td>
+      <td>$\mathcal{L}_\text{total} = \mathcal{L}_\text{policy} + \beta_\text{KL} \cdot \mathrm{KL}$</td>
+      <td><code>--algo.kl.in_loss</code></td>
+    </tr>
+  </tbody>
+</table>
+
+<p>OpenRLHF 默认 KL → reward，更接近 OpenAI 经典 PPO。</p>
+
+<h3>Reward —— 给打分</h3>
+
+<p>Reward 有三种来源：</p>
+
+<ol>
+  <li><strong>RM 模型</strong>（默认）：用偏好数据训练好的 reward model，输出标量。</li>
+  <li><strong>规则函数</strong>（推理 RL 流行）：写一个 <code>def reward_func(queries, prompts, labels) -&gt; dict</code>，返回 0/1 或连续分。</li>
+  <li><strong>Remote URL</strong>：把 reward 计算放到 HTTP server，训练时调用。</li>
+</ol>
+
+<p>三种通过 <code>train_ppo_ray</code> 不同 flag 切换：</p>
+
+<pre><code># 1. RM 模型
+--reward.model_name_or_path OpenRLHF/Llama-3-8b-rm-700k
+
+# 2. 本地规则函数
+--reward.remote_url /openrlhf/examples/python/reward_func.py
+
+# 3. Remote HTTP service
+--reward.remote_url http://reward-server:8000/score</code></pre>
+
+<p>第 10 章会详讲怎么写自定义 reward。</p>
+
+<h3>Critic —— value 估计</h3>
+
+<p>Critic 的存在是 PPO 区别于 REINFORCE 的关键：它给每个 token 估一个 baseline $V(s_t)$，用来算 advantage：</p>
+
+<p>$$
+\hat A_t^\text{GAE} = \sum_{l=0}^{\infty} (\gamma\lambda)^l \delta_{t+l}, \quad \delta_t = r_t + \gamma V(s_{t+1}) - V(s_t)
+$$</p>
+
+<p>这是 GAE（Generalized Advantage Estimation）。它能<strong>降低梯度方差</strong>，是 PPO 收敛稳定的关键。</p>
+
+<p>Critic 通常用 <strong>reward model 的权重初始化</strong>（把分类头改成 value head），训练时也走 DeepSpeed engine。
+它的 loss 是 value regression：</p>
+
+<p>$$
+\mathcal{L}_\text{critic} = \mathbb{E}\!\left[(V_\theta(s_t) - R_t)^2\right]
+$$</p>
+
+<div class="callout">
+  <span class="label">为什么 GRPO 不要 critic</span>
+  <p>GRPO 的招是<strong>同 prompt 采样 G 个 response，用组内归一替代 critic</strong>：</p>
+  <p>$$\hat A_i = \frac{r_i - \mathrm{mean}(\{r_j\})}{\mathrm{std}(\{r_j\})}$$</p>
+  <p>所以 GRPO 训练时不需要 critic，4 个角色变 3 个，显存省 25%+。这是 DeepSeek-R1 流行的关键工程理由。</p>
+</div>
+
+<h2 class="section"><span class="secnum">4.4</span>第 5 个"隐形"角色：Rollout</h2>
+
+<p>严格说还有第 5 个角色——<strong>vLLM Rollout</strong>，它<strong>不是独立的模型</strong>，是 actor 权重的"推理副本"：</p>
+
+<table>
+  <thead><tr><th>维度</th><th>Actor</th><th>Rollout</th></tr></thead>
+  <tbody>
+    <tr><td>权重内容</td>            <td>实时训练参数</td>           <td>从 actor 同步过来的快照</td></tr>
+    <tr><td>计算图</td>              <td>有反向</td>                 <td>只有前向 + KV cache</td></tr>
+    <tr><td>底层引擎</td>           <td>DeepSpeed</td>             <td>vLLM</td></tr>
+    <tr><td>更新时机</td>            <td>每个 PPO step</td>          <td>每个 rollout 阶段从 actor 同步</td></tr>
+    <tr><td>显存布局</td>            <td>fp32 master + bf16</td>     <td>bf16 weights + PagedAttention KV cache</td></tr>
+  </tbody>
+</table>
+
+<p>这种"训练 actor + 推理 rollout 分离"的设计是 OpenRLHF（也是 verl）相对于 DeepSpeed-Chat 的核心优势。
+为什么不直接用 actor 做 <code>generate()</code>？第 6 章详讲。</p>
+
+<h2 class="section"><span class="secnum">4.5</span>四角色的协作时序</h2>
+
+<div class="mermaid">
+sequenceDiagram
+  participant A as Actor
+  participant R as Rollout (vLLM)
+  participant Rf as Reference
+  participant Rw as Reward
+  participant C as Critic
+
+  Note over A,R: 阶段 1 — 权重同步
+  A->>R: nccl broadcast actor weights
+
+  Note over R: 阶段 2 — 采样
+  R->>R: prompts → responses
+
+  Note over A,C: 阶段 3 — 并行评估
+  R->>Rf: responses → ref_logp
+  R->>Rw: responses → reward
+  R->>C: responses → value
+
+  Note over A,C: 阶段 4 — 梯度更新
+  Rf-->>A: ref_logp
+  Rw-->>A: r
+  C-->>A: V
+  A->>A: 算 advantage + policy_loss + backward
+  C->>C: value_loss + backward
+</div>
+
+<h2 class="section"><span class="secnum">4.6</span>四个角色在 OpenRLHF 代码里的位置</h2>
+
+<table>
+  <thead><tr><th>角色</th><th>源码位置</th><th>核心类</th></tr></thead>
+  <tbody>
+    <tr><td>Actor</td>      <td><code>openrlhf/models/actor.py</code></td>             <td><code>Actor</code></td></tr>
+    <tr><td>Reference</td>  <td>用 <code>Actor</code> 同一个类，<code>requires_grad=False</code></td><td>—</td></tr>
+    <tr><td>Reward</td>     <td><code>openrlhf/models/model.py</code></td>              <td><code>get_llm_for_sequence_regression()</code></td></tr>
+    <tr><td>Critic</td>     <td>同上（也是 sequence regression head）</td>             <td>—</td></tr>
+    <tr><td>Rollout</td>    <td><code>openrlhf/trainer/ray/vllm_engine.py</code></td>   <td><code>LLMRayActor</code></td></tr>
+  </tbody>
+</table>
+
+<p>每个角色被一个 <code>RayActorGroup</code> 包起来（见第 5 章），controller 通过 RPC 调它们的方法。</p>
+
+<h2 class="section"><span class="secnum">4.7</span>从 PPO 切到 GRPO：丢掉哪个角色</h2>
+
+<table>
+  <thead><tr><th>算法</th><th>需要 Actor</th><th>需要 Ref</th><th>需要 Reward</th><th>需要 Critic</th></tr></thead>
+  <tbody>
+    <tr><td>PPO</td>                <td>✓</td><td>✓</td><td>✓</td><td>✓</td></tr>
+    <tr><td>GRPO</td>                <td>✓</td><td>✓</td><td>✓</td><td>✗</td></tr>
+    <tr><td>RLOO</td>                <td>✓</td><td>✓</td><td>✓</td><td>✗</td></tr>
+    <tr><td>REINFORCE++</td>          <td>✓</td><td>✓</td><td>✓</td><td>✗</td></tr>
+    <tr><td>REINFORCE++ baseline</td><td>✓</td><td>✓</td><td>✓</td><td>✗</td></tr>
+    <tr><td>DPO（offline）</td>        <td>✓</td><td>✓</td><td>✗</td><td>✗</td></tr>
+  </tbody>
+</table>
+
+<p>所以"切到 GRPO 后还省一倍显存"，本质上是丢掉 critic 这个角色。</p>
+
+<h2 class="section"><span class="secnum">4.8</span><code>Actor</code> 类全字段（源码锚）</h2>
+
+<p>四角色里 <strong>Actor 是唯一一个"独立类"</strong>（其他三个本质都是包装 HF 模型）。<code>openrlhf/models/actor.py:54</code> 的 <code>Actor.__init__</code> 字段：</p>
+
+<table>
+  <thead><tr><th style="width:260px">字段</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>pretrain_or_model</code></td>           <td>HF 仓库 ID / 本地路径 / 已加载的 nn.Module</td></tr>
+    <tr><td><code>attn_implementation</code></td>          <td>默认 <code>"flash_attention_2"</code></td></tr>
+    <tr><td><code>param_dtype</code></td>                  <td>bf16 / fp16；多数情况 bf16</td></tr>
+    <tr><td><code>load_in_4bit</code></td>                 <td>QLoRA</td></tr>
+    <tr><td><code>lora_rank / lora_alpha</code></td>       <td>启用 PEFT LoRA；rank=0 即不开</td></tr>
+    <tr><td><code>ds_config</code></td>                    <td>DeepSpeed 配置（由 Strategy 注入）</td></tr>
+    <tr><td><code>packing_samples</code></td>              <td>多样本拼成长序列，节省 padding</td></tr>
+    <tr><td><code>temperature</code></td>                  <td>采样温度（影响 log_prob 计算）</td></tr>
+    <tr><td><code>use_liger_kernel</code></td>             <td>启用 Liger fused kernel 加速</td></tr>
+    <tr><td><code>freeze_visual_encoder</code></td>        <td>VLM 时是否冻结视觉塔</td></tr>
+    <tr><td><code>experts_implementation</code></td>       <td>MoE 模型的 expert 实现（grouped_gemm / native 等）</td></tr>
+  </tbody>
+</table>
+
+<p>这个类同时被 actor / reference / ppo_actor 三处复用，区别只在 <code>requires_grad</code> 和 <code>ds_config</code>。</p>
+
+<h2 class="section"><span class="secnum">4.9</span>KL 估计的三种方法</h2>
+
+<p>KL 在 PPO 里频繁出现。<code>openrlhf/models/utils.py:48</code> 的 <code>compute_approx_kl(log_probs, log_probs_base, kl_estimator)</code> 提供三种 estimator：</p>
+
+<table>
+  <thead><tr><th style="width:120px">kl_estimator</th><th>公式</th><th>取舍</th></tr></thead>
+  <tbody>
+    <tr><td><code>"k1"</code></td>              <td>$\log p - \log q$</td>                                          <td>原始定义，有正负，方差大</td></tr>
+    <tr><td><code>"k2"</code></td>              <td>$\tfrac{1}{2}(\log p - \log q)^2$</td>                          <td>对称，永远 ≥ 0</td></tr>
+    <tr><td><code>"k3"</code></td>              <td>$\exp(\log q - \log p) - (\log q - \log p) - 1$</td>             <td>低方差近似（Schulman），实战默认</td></tr>
+  </tbody>
+</table>
+
+<p>YAML 字段 <code>--algo.kl.estimator k3</code>。<code>k3</code> 是 OpenAI Schulman 论文的写法，方差远小于 <code>k1</code>，PPO 训得更稳。</p>
+
+<h2 class="section"><span class="secnum">4.10</span>reward 的 KL 注入：只在 EOS 一次</h2>
+
+<p><code>compute_reward(r, kl_coef, kl, action_mask, reward_clip_range)</code>（utils.py:82）有个容易踩的坑：</p>
+
+<ul>
+  <li><code>r</code> = RM 给的<strong>序列级标量分数</strong>（只在最后一个 token）；</li>
+  <li><code>kl</code> = <strong>每 token</strong> 的 KL（actor 与 ref 的 logp 差）；</li>
+  <li>合成时 <code>token_reward = -kl_coef * kl</code>（每 token 一个负值惩罚），<strong>只在 EOS 那一位再加 <code>r</code></strong>；</li>
+  <li><code>reward_clip_range=(min, max)</code> 把 r clip 到一个范围，避免 RM 输出离谱值带偏 advantage。</li>
+</ul>
+
+<p>这就是为什么很多人疑惑"KL 是 token-level 还是 sequence-level"——<strong>OpenRLHF 走 token-level 惩罚 + EOS 一次性 reward 注入</strong>，跟 OpenAI 经典 PPO 一致。</p>
+
+<h2 class="section"><span class="secnum">4.11</span>这章你需要带走的</h2>
+
+<ul>
+  <li>RLHF = Actor + Reference + Reward + Critic 四个模型同时在线；</li>
+  <li>Actor 是唯一会"长大"的，Reference 永远冻结当锚；</li>
+  <li>Reward 可以来自 RM / 规则函数 / Remote API 三种；</li>
+  <li>Critic 用 GAE 给 advantage 当 baseline，是 PPO 稳定性的核心；</li>
+  <li>vLLM Rollout 是 Actor 的"推理副本"，每 step 同步；</li>
+  <li>GRPO 不需要 Critic，省 25%+ 显存——这是 R1 流行的关键工程理由。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch03.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">快速上手：单机 PPO demo</div>
+  </a>
+  <a class="next" href="ch05.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">Ray 在 OpenRLHF 里做什么</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

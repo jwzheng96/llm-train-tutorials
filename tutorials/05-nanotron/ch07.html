@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 7 章 · 配置 · nanotron</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">nanotron</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与最小依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 tiny GPT</a></li>
+    <li><a data-num="04" href="ch04.html">ParallelContext</a></li>
+    <li><a data-num="05" href="ch05.html">TP/PP/DP 实现</a></li>
+    <li><a data-num="06" href="ch06.html">Distributed Optimizer</a></li>
+    <li class="current"><a data-num="07" href="ch07.html">配置：dataclass + YAML</a></li>
+    <li><a data-num="08" href="ch08.html">Nanoset 数据流水线</a></li>
+    <li><a data-num="09" href="ch09.html">模型层实现</a></li>
+    <li><a data-num="10" href="ch10.html">训练循环与 checkpoint</a></li>
+    <li><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">nanotron → HF</a></li>
+    <li><a data-num="13" href="ch13.html">5000 行通读路线</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">nanotron</a><span class="sep">›</span>第 7 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 07</div>
+  <h1>配置：dataclass 驱动 + YAML</h1>
+  <div class="meta"><span>📌 commit <code>2411b02</code></span><span>类型安全 + 校验</span></div>
+</div>
+
+<p class="lead">nanotron 的配置系统是<strong>"dataclass + YAML"</strong>：每个 section 对应一个 dataclass，YAML 自动校验。本章拆它的 8 个核心 dataclass。</p>
+
+<h2 class="section"><span class="secnum">7.1</span>八大 dataclass</h2>
+
+<table>
+  <thead><tr><th>YAML section</th><th>dataclass</th></tr></thead>
+  <tbody>
+    <tr><td>general</td><td>GeneralArgs</td></tr>
+    <tr><td>checkpoints</td><td>CheckpointsArgs</td></tr>
+    <tr><td>parallelism</td><td>ParallelismArgs</td></tr>
+    <tr><td>model</td><td>ModelArgs + LlamaConfig</td></tr>
+    <tr><td>tokenizer</td><td>TokenizerArgs</td></tr>
+    <tr><td>tokens</td><td>TokensArgs</td></tr>
+    <tr><td>optimizer</td><td>OptimizerArgs + LRSchedulerArgs</td></tr>
+    <tr><td>data_stages</td><td>list[DataArgs]</td></tr>
+    <tr><td>logging</td><td>LoggingArgs</td></tr>
+  </tbody>
+</table>
+
+<p>每个都在 <code>src/nanotron/config/config.py</code>。</p>
+
+<h2 class="section"><span class="secnum">7.2</span>核心字段速读</h2>
+
+<h3>parallelism</h3>
+<pre><code>parallelism:
+  dp: 2
+  pp: 2
+  tp: 4
+  pp_engine: 1f1b           # 1f1b / afab / interleaved
+  tp_mode: REDUCE_SCATTER    # ALL_REDUCE / REDUCE_SCATTER
+  tp_linear_async_communication: true
+  expert_parallel_size: 1   # MoE</code></pre>
+
+<h3>model</h3>
+<pre><code>model:
+  model_config:
+    hidden_size: 4096
+    intermediate_size: 14336
+    num_attention_heads: 32
+    num_hidden_layers: 32
+    num_key_value_heads: 8
+    vocab_size: 128256
+    max_position_embeddings: 8192
+    is_llama_config: true
+    rope_theta: 500000.0
+  init_method:
+    std: 0.025
+  dtype: bfloat16
+  make_vocab_size_divisible_by: 1</code></pre>
+
+<h3>tokens</h3>
+<pre><code>tokens:
+  batch_accumulation_per_replica: 4
+  micro_batch_size: 1
+  sequence_length: 8192
+  train_steps: 50000
+  val_check_interval: 1000
+  limit_val_batches: 5
+  limit_test_batches: 0</code></pre>
+
+<h3>optimizer</h3>
+<pre><code>optimizer:
+  zero_stage: 1
+  weight_decay: 0.1
+  clip_grad: 1.0
+  accumulate_grad_in_fp32: true
+  learning_rate_scheduler:
+    learning_rate: 3.0e-4
+    lr_warmup_steps: 2000
+    lr_warmup_style: linear
+    lr_decay_steps: 48000
+    lr_decay_style: cosine
+    min_decay_lr: 3.0e-5
+  optimizer_factory:
+    name: adam_w
+    adam_beta1: 0.9
+    adam_beta2: 0.95
+    adam_eps: 1.0e-8
+    torch_adam_is_fused: true</code></pre>
+
+<h2 class="section"><span class="secnum">7.3</span>data_stages：分阶段训练</h2>
+
+<p>nanotron 支持<strong>多阶段数据混合切换</strong>，常用于"先 web 再 code 再 instruction"风格的预训练：</p>
+
+<pre><code>data_stages:
+  - name: stage_web
+    start_training_step: 1
+    data:
+      dataset:
+        hf_dataset_or_datasets: c4
+        text_column_name: text
+      num_loading_workers: 4
+
+  - name: stage_code_mix
+    start_training_step: 30000      # ★ 第 30k 步切换
+    data:
+      dataset:
+        hf_dataset_or_datasets:
+          - c4
+          - bigcode/the-stack
+        text_column_name: text
+        weights: [0.7, 0.3]
+
+  - name: stage_instruction
+    start_training_step: 45000
+    data:
+      dataset: ...</code></pre>
+
+<p>这种"data schedule" 是 nanotron 比同类框架更便捷的一处。</p>
+
+<h2 class="section"><span class="secnum">7.4</span>读 config 的入口</h2>
+
+<pre><code>from nanotron.config import get_config_from_file
+
+config = get_config_from_file("./config.yaml")
+print(config.parallelism.dp)        # 类型安全：dataclass 字段
+print(config.tokens.train_steps)</code></pre>
+
+<p>内部用 <code>dacite</code> 把 YAML 转 dataclass，类型不对会立即报错。</p>
+
+<h2 class="section"><span class="secnum">7.5</span>跟其他配置系统对比</h2>
+
+<table>
+  <thead><tr><th></th><th>nanotron (dataclass)</th><th>Megatron (argparse)</th><th>NeMo (Hydra)</th><th>TorchTitan (toml)</th></tr></thead>
+  <tbody>
+    <tr><td>类型校验</td><td>★★★★★</td><td>★★</td><td>★★★</td><td>★★★★</td></tr>
+    <tr><td>易读</td><td>★★★★（YAML 直观）</td><td>★（一堆 flag）</td><td>★★★</td><td>★★★★</td></tr>
+    <tr><td>命令行 override</td><td>★★（部分支持）</td><td>★★★★★</td><td>★★★★★</td><td>★★★★★</td></tr>
+    <tr><td>多阶段数据</td><td>★★★★★（一等公民）</td><td>★★</td><td>★★</td><td>★★</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">7.6</span>这章你需要带走的</h2>
+<ul>
+  <li>nanotron 配置 = YAML + dataclass 校验；</li>
+  <li>8 个核心 section：general / checkpoints / parallelism / model / tokens / optimizer / data_stages / logging；</li>
+  <li>multi-stage 数据是 nanotron 独家亮点；</li>
+  <li>看不懂某个字段就翻 <code>src/nanotron/config/config.py</code> 的 dataclass。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch06.html"><div class="direction">← 上一章</div><div class="title">Distributed Optimizer</div></a>
+  <a class="next" href="ch08.html"><div class="direction">下一章 →</div><div class="title">Nanoset 数据流水线</div></a>
+</div>
+</main></div></body></html>

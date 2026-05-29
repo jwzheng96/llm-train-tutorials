@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PEFT · 中文 Tutorial 入门书</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">PEFT</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与最小 LoRA 例子</a></li>
+      <li><a data-num="03" href="ch03.html">QLoRA 4bit 最小例子</a></li>
+      <li><a data-num="04" href="ch04.html">三大抽象</a></li>
+      <li><a data-num="05" href="ch05.html">LoRA 深挖</a></li>
+      <li><a data-num="06" href="ch06.html">QLoRA 深挖</a></li>
+      <li><a data-num="07" href="ch07.html">AdaLoRA / DoRA</a></li>
+      <li><a data-num="08" href="ch08.html">IA³ 与其他低成本方法</a></li>
+      <li><a data-num="09" href="ch09.html">Prompt / Prefix / P-Tuning</a></li>
+      <li><a data-num="10" href="ch10.html">多 adapter 高级用法</a></li>
+      <li><a data-num="11" href="ch11.html">调试与踩坑</a></li>
+      <li><a data-num="12" href="ch12.html">写一个新的 PEFT 方法</a></li>
+      <li><a data-num="13" href="ch13.html">源码走读路线图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  PEFT
+</div>
+
+<div class="hero">
+  <h1>PEFT</h1>
+  <p class="tagline">中文 Tutorial 入门书</p>
+</div>
+
+<div class="chapter-meta">
+  <strong>📌 版本基线：</strong> <code>huggingface/peft</code> · <code>main</code> · commit <code>a106ff4c7061</code> · 详见 <a href="../../VERSIONS.html">版本基线表</a>。
+</div>
+
+<blockquote>
+  <p><strong>面向</strong>：所有"听过 LoRA 但没读过 PEFT 源码"的人；想理解参数高效微调算法原理与工程实现的开发者。</p>
+  <p><strong>前置</strong>：transformers 用过；理解 Linear / Embedding 等 PyTorch 基本模块。</p>
+</blockquote>
+
+<h2>本书的目标</h2>
+<ul>
+  <li>看着论文复现/选择各种 PEFT 算法（LoRA / QLoRA / AdaLoRA / IA³ / Prefix Tuning / Prompt Tuning / DoRA 等）；</li>
+  <li>改 PEFT 源码加入新算法；</li>
+  <li>理解 LoRA 在前向 / 反向 / 优化器层面的实际开销。</li>
+</ul>
+
+<h2>目录</h2>
+<table class="toc-table">
+  <thead><tr><th style="width:78px">章节</th><th>标题</th><th style="width:90px">状态</th></tr></thead>
+  <tbody>
+    <tr><td>第 1 章</td> <td><a href="ch01.html">项目背景与定位</a></td><td>✅</td></tr>
+    <tr><td>第 2 章</td> <td><a href="ch02.html">安装与最小 LoRA 例子</a></td><td>✅</td></tr>
+    <tr><td>第 3 章</td> <td><a href="ch03.html">QLoRA 4bit 最小例子</a></td><td>✅</td></tr>
+    <tr><td>第 4 章</td> <td><a href="ch04.html">三大抽象：PeftConfig / PeftModel / Tuners</a></td><td>✅</td></tr>
+    <tr><td>第 5 章</td> <td><a href="ch05.html">LoRA 深挖（含 DoRA / rsLoRA / 初始化）</a></td><td>✅</td></tr>
+    <tr><td>第 6 章</td> <td><a href="ch06.html">QLoRA 深挖（5 种量化兼容）</a></td><td>✅</td></tr>
+    <tr><td>第 7 章</td> <td><a href="ch07.html">AdaLoRA / DoRA</a></td><td>✅</td></tr>
+    <tr><td>第 8 章</td> <td><a href="ch08.html">IA³ / VeRA / LoHa / LoKr / OFT</a></td><td>✅</td></tr>
+    <tr><td>第 9 章</td> <td><a href="ch09.html">Prompt / Prefix / P-Tuning</a></td><td>✅</td></tr>
+    <tr><td>第 10 章</td><td><a href="ch10.html">多 Adapter 高级用法</a></td><td>✅</td></tr>
+    <tr><td>第 11 章</td><td><a href="ch11.html">调试与踩坑合集</a></td><td>✅</td></tr>
+    <tr><td>第 12 章</td><td><a href="ch12.html">自己写一个新 PEFT 方法</a></td><td>✅</td></tr>
+    <tr><td>第 13 章</td><td><a href="ch13.html">源码走读路线图</a></td><td>✅</td></tr>
+  </tbody>
+</table>
+
+<div class="chapter-meta">📁 配套源码：<code>../../repos/peft/</code> &nbsp;·&nbsp; 🔗 上一级：<a href="../../index.html">总目录</a></div>
+
+</main>
+</div>
+</body>
+</html>

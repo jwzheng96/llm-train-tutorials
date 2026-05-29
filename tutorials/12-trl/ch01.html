@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 1 章 · 项目背景与定位 · TRL</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">TRL</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+    <li class="current"><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 SFTTrainer</a></li>
+    <li><a data-num="04" href="ch04.html">三模型角色</a></li>
+    <li><a data-num="05" href="ch05.html">SFTTrainer 全字段</a></li>
+    <li><a data-num="06" href="ch06.html">DPO 与变体</a></li>
+    <li><a data-num="07" href="ch07.html">GRPOTrainer</a></li>
+    <li><a data-num="08" href="ch08.html">PPOTrainer</a></li>
+    <li><a data-num="09" href="ch09.html">RewardTrainer</a></li>
+    <li><a data-num="10" href="ch10.html">vLLM 集成</a></li>
+    <li><a data-num="11" href="ch11.html">调试与踩坑</a></li>
+    <li><a data-num="12" href="ch12.html">完整实战链路</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">TRL</a>
+  <span class="sep">›</span>
+  第 1 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 01</div>
+  <h1>项目背景与定位</h1>
+  <div class="meta"><span>📌 本章基于 huggingface/trl · commit 8221a9fcb791 （2026-05-26）。</span></div>
+</div>
+
+<h2>1.1 一句话定位</h2>
+<p>TRL（<strong>T</strong>ransformer <strong>R</strong>einforcement <strong>L</strong>earning）是 HuggingFace 官方维护的、<strong>专注于"语言模型对齐训练"</strong>的代码库。它的口号是 "Train transformer language models with reinforcement learning"，但实际涵盖范围远超 RL：SFT、Reward Modeling、DPO、IPO、KTO、ORPO、SimPO、GRPO、PPO、RLOO……几乎当前所有主流的"调教对齐"方法，在 TRL 都能找到官方实现。</p>
+<p>很多业界开源对齐项目（Zephyr、Orca、Tulu、StarChat）都是用 TRL 训出来的。它是 HuggingFace 生态里"对齐训练"的标准入口，相当于 Trainer 系列在 RLHF 方向的延伸。</p>
+
+<h2>1.2 为什么会有 TRL</h2>
+<p>故事要从 2022 年 InstructGPT / ChatGPT 说起。当时业界突然意识到：</p>
+<ul>
+  <li><strong>基座模型 + SFT</strong> 不够，要想模型听话、安全、风格化，得加上<strong>人类偏好对齐</strong>这一步；</li>
+  <li>OpenAI 的方案是 PPO，但 PPO 复杂、超参敏感、reference model 同时在线导致显存翻倍；</li>
+  <li>后续涌现 DPO（2023.5）、IPO、KTO、ORPO、SimPO，每个算法都有自己的论文 + 实现，<strong>社区急需统一接口</strong>。</li>
+</ul>
+
+<p>TRL 的出现就是为了让"对齐算法的工业实现"统一收口到 HuggingFace 生态：用户只需要把 <code>Trainer</code> 换成 <code>DPOTrainer</code> / <code>GRPOTrainer</code>，剩下的写法和普通微调几乎一样。这种"以 Trainer 为基础抽象"的做法让 TRL 享受了 HF Trainer 的全部生态——accelerate、DeepSpeed、PEFT、bitsandbytes 等都直接复用。</p>
+
+<p>DPO 的核心损失（理解其它偏好优化算法的起点）：</p>
+<p>$$\mathcal{L}_\text{DPO} = -\mathbb{E}_{(x,y_w,y_l)}\!\left[\log \sigma\!\Big(\beta\,\big[\log\tfrac{\pi_\theta(y_w|x)}{\pi_\text{ref}(y_w|x)} - \log\tfrac{\pi_\theta(y_l|x)}{\pi_\text{ref}(y_l|x)}\big]\Big)\right]$$</p>
+<p>其中 $y_w$ 是"被偏好"回复、$y_l$ 是"被拒绝"回复。理解这个式子里 reference / policy 两个模型的关系，等于理解了第 4 章要讲的"三模型角色"。</p>
+
+<h2>1.3 它的"算法谱系"</h2>
+
+<table>
+  <thead><tr><th style="width:140px">类别</th><th>算法</th><th>TRL Trainer</th></tr></thead>
+  <tbody>
+    <tr><td>监督微调</td>                  <td>SFT</td>                                                            <td><code>SFTTrainer</code></td></tr>
+    <tr><td>奖励建模</td>                  <td>Reward Model</td>                                                  <td><code>RewardTrainer</code></td></tr>
+    <tr><td>偏好优化 (offline)</td>        <td>DPO / IPO / KTO / SimPO / ORPO / CPO</td>                          <td><code>DPOTrainer</code> 系</td></tr>
+    <tr><td>在线 RL</td>                    <td>PPO / GRPO / RLOO / Online DPO</td>                                <td><code>PPOTrainer</code> / <code>GRPOTrainer</code></td></tr>
+    <tr><td>蒸馏</td>                       <td>GKD（Generalized Knowledge Distillation）</td>                     <td><code>GKDTrainer</code></td></tr>
+  </tbody>
+</table>
+
+<p><strong>记忆口诀</strong>：SFT 是教，Reward Model 是训打分器，DPO 系是用 offline 偏好直接调，PPO/GRPO 是用 RL online 调。</p>
+
+<h2>1.4 它和 OpenRLHF / verl 的对比</h2>
+
+<table>
+  <thead><tr><th style="width:120px">维度</th><th>TRL</th><th>OpenRLHF</th><th>verl</th></tr></thead>
+  <tbody>
+    <tr><td>维护方</td>    <td>HuggingFace</td>          <td>社区</td>                       <td>字节火山 → verl-project</td></tr>
+    <tr><td>算法覆盖</td>  <td>最广（DPO 系全有）</td>   <td>PPO/GRPO 为主</td>              <td>PPO/GRPO 为主</td></tr>
+    <tr><td>多机扩展</td>  <td>通过 accelerate</td>      <td>Ray 原生 + vLLM rollout</td>   <td>Ray + 自家 HybridFlow</td></tr>
+    <tr><td>规模</td>      <td>中小（10B 内最常见）</td> <td>大（百亿千亿）</td>             <td>大（百亿千亿）</td></tr>
+    <tr><td>入门难度</td>  <td>低</td>                    <td>中</td>                         <td>高</td></tr>
+  </tbody>
+</table>
+
+<h2>1.5 设计哲学：Trainer 抽象 + 算法工厂</h2>
+<ul>
+  <li><strong>完全继承 HF Trainer</strong>：DPOTrainer 等都是 <code>class DPOTrainer(Trainer)</code>，所有 HF Trainer 的能力（callback、logging、save、resume）直接复用；</li>
+  <li><strong>以"模型对"为单位</strong>：很多算法需要 <code>policy_model</code> + <code>reference_model</code>，TRL 把这种"双模型"抽象做得很自然；</li>
+  <li><strong>PEFT 一等公民</strong>：可以无缝把 LoRA 接进 DPO/GRPO，研究做实验非常方便；</li>
+  <li><strong>快速跟进论文</strong>：每出一个新对齐论文，TRL 通常几周内就会有官方实现。</li>
+</ul>
+
+<p>代价：<strong>API 变化较快</strong>，0.x → 1.x 升级时不少接口改名；<strong>大规模训练（千亿 PPO）不是它的强项</strong>。</p>
+
+<h2>1.6 它适合用来做什么、不适合做什么</h2>
+
+<table>
+  <thead><tr><th style="width:90px">判断</th><th>典型场景</th></tr></thead>
+  <tbody>
+    <tr><td><strong>✅ 适合</strong></td><td>7B-70B 模型做 SFT / DPO / GRPO / KTO / ORPO 等对齐研究</td></tr>
+    <tr><td></td><td>论文复现，特别是新对齐算法</td></tr>
+    <tr><td></td><td>想"对齐做到 HF 标准做法，未来好维护"的项目</td></tr>
+    <tr><td></td><td>配合 PEFT 做 LoRA-based 对齐（显存友好）</td></tr>
+    <tr><td><strong>❌ 不适合</strong></td><td>千亿模型的工业级 PPO/GRPO —— OpenRLHF / verl 更合适</td></tr>
+    <tr><td></td><td>想完全自己控制 RL rollout 流程的研究者</td></tr>
+    <tr><td></td><td>想从零写新算法（TRL 抽象层会成为枷锁）</td></tr>
+  </tbody>
+</table>
+
+<h2>1.7 本书将怎么带你走完这趟旅程</h2>
+<ul>
+  <li><strong>第 2-3 章</strong>装好环境、跑通 <code>SFTTrainer</code> 的最小例子；</li>
+  <li><strong>第 4 章</strong>讲透 RLHF 里最容易混乱的三种模型角色（reference / reward / policy）；</li>
+  <li><strong>第 5 章</strong>逐字段拆解 SFTTrainer 配置；</li>
+  <li><strong>第 6 章</strong>是 DPO 系大杂烩：DPO / IPO / KTO / SimPO / ORPO / CPO 的数学差异 + TRL 实现位置；</li>
+  <li><strong>第 7 章</strong>专章讲 GRPOTrainer（DeepSeek-R1 / Qwen3-RL 的同款算法）；</li>
+  <li><strong>第 8-9 章</strong>PPOTrainer + RewardTrainer，把传统三阶段 RLHF 走通；</li>
+  <li><strong>第 10 章</strong>新趋势：TRL 怎么和 vLLM 集成做在线采样加速；</li>
+  <li><strong>第 11-12 章</strong>踩坑 + 完整对齐链路实战；</li>
+  <li><strong>第 13 章</strong>Trainer 继承关系图。</li>
+</ul>
+
+<h2>1.8 TRL 在 2025–2026 的关键节点</h2>
+
+<p>TRL 演进比 HF Trainer 还激进。下面这份时间线按倒序整理本书基线 commit <code>8221a9fcb791</code> 当时已合入 main 的关键节点：</p>
+
+<table>
+  <thead><tr><th style="width:130px">时间</th><th style="width:220px">特性 / 事件</th><th>说明</th><th style="width:140px">本书章节</th></tr></thead>
+  <tbody>
+    <tr><td>2026-03</td><td><strong>TRL v1 发布</strong></td><td>"a real shift in what TRL is"——从 RLHF 工具升级为完整 post-training 栈；多个默认值变化（见 ch11.8）</td><td>ch11.8 / ch13.4</td></tr>
+    <tr><td>2025-10</td><td><strong>OpenEnv</strong> 生态集成</td><td>agent environment 标准，在 <code>trl/experimental/openenv/</code></td><td>ch13.3</td></tr>
+    <tr><td>2025-08</td><td>VLM 对齐支持</td><td>DPO/GRPO 全面支持视觉语言模型（apply_chat_template 处理 image 块）</td><td>ch04.4</td></tr>
+    <tr><td>2025-06</td><td><strong>vLLM colocate 模式</strong></td><td>"NO GPU left behind"——单机多卡 GRPO 不再需要独立 server 进程</td><td>ch07.7 / ch10</td></tr>
+    <tr><td>2025-05</td><td><strong>Liger Kernel + GRPO</strong></td><td>fused kernel 接入，GRPO/DPO 训练快 10-30%</td><td>ch10.6</td></tr>
+    <tr><td>2025-Q2</td><td>RLOO + 多 reward 函数</td><td>RLOO 提升为正式 trainer；reward_funcs 支持 list</td><td>ch07 / ch12</td></tr>
+    <tr><td>2025-Q1</td><td><strong>vLLM 原生集成</strong></td><td>VLLMClient + StatelessProcessGroup + PyNcclCommunicator 权重广播</td><td>ch10</td></tr>
+    <tr><td>2025-01</td><td><strong>Open-R1</strong> 用 GRPO 复现 DeepSeek-R1</td><td>第一个完全开源的 R1 reproduction，由 HF 主导</td><td>ch07.4 / ch12</td></tr>
+    <tr><td>2024-12</td><td><strong>GRPOTrainer</strong> 上线</td><td>R1 同款算法第一时间进 TRL 主线</td><td>ch07</td></tr>
+    <tr><td>2024-10</td><td>PPOTrainer 重构 → 移到 experimental</td><td>声明式 API；实战推 GRPO/RLOO 替代 PPO</td><td>ch08.7</td></tr>
+    <tr><td>2024-08</td><td>Online DPO + Nash-MD + XPO</td><td>online preference 三剑客</td><td>ch12.6</td></tr>
+    <tr><td>2024-06</td><td>SimPO / RPO 集成</td><td>非 ref 路径偏好优化</td><td>ch06</td></tr>
+    <tr><td>2024-04</td><td>ORPO 集成</td><td>单模型 odds-ratio 偏好优化</td><td>ch06</td></tr>
+    <tr><td>2024-02</td><td>KTO / IPO / CPO</td><td>偏好对齐家族大扩充</td><td>ch06</td></tr>
+    <tr><td>2023-09</td><td>DPOTrainer 上线</td><td>2305.18290 论文落地 = TRL 真正成名作</td><td>ch06.2</td></tr>
+  </tbody>
+</table>
+
+<h2>1.9 v0 → v1 三处默认值变更（升级必读）</h2>
+
+<p>升级到 v1 的人最容易踩的就是这三处<strong>静默默认值变更</strong>。来源 <code>repos/trl/MIGRATION.md</code>，本书后续章节涉及到时会提示，这里先建立总体印象：</p>
+
+<table>
+  <thead><tr><th style="width:280px">字段</th><th>v0 默认</th><th>v1 默认</th></tr></thead>
+  <tbody>
+    <tr><td><code>GRPOConfig.vllm_mode</code></td>     <td><code>"server"</code></td>     <td><strong><code>"colocate"</code></strong></td></tr>
+    <tr><td><code>RLOOConfig.vllm_mode</code></td>     <td><code>"server"</code></td>     <td><strong><code>"colocate"</code></strong></td></tr>
+    <tr><td><code>SFTConfig.packing</code> 字符串值</td><td><code>"bfd-requeue"</code></td><td><strong><code>"bfd_split"</code></strong>（旧名仍可用，但 deprecated）</td></tr>
+    <tr><td>None 值剥离</td>                            <td>trainer 自动过滤 dataset 里的 None</td><td><strong>不再自动</strong>，要手动 <code>trl.trainer.utils.remove_none_values</code></td></tr>
+  </tbody>
+</table>
+
+<p>含义：升级到 v1 之后，如果你过去靠 server 模式跑多机 GRPO，<strong>必须显式 <code>vllm_mode="server"</code></strong>，否则会被静默切到 colocate（单机内启 vLLM 进程）；如果数据里有 None 列，v0 自动剔除，v1 会原样保留，可能炸 batch。</p>
+
+<div class="chapter-foot">
+  <a class="prev" href="index.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">本书目录</div>
+  </a>
+  <span></span>
+</div>
+</main>
+</div>
+</body>
+</html>

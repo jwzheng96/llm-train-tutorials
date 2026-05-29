@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 9 章 · DeepSpeed 与 sequence parallel · XTuner</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">XTuner</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 XTuner CLI</a></li>
+    <li><a data-num="04" href="ch04.html">MMEngine Runner</a></li>
+    <li><a data-num="05" href="ch05.html">配置文件结构</a></li>
+    <li><a data-num="06" href="ch06.html">数据集与内置格式</a></li>
+    <li><a data-num="07" href="ch07.html">训练算法</a></li>
+    <li><a data-num="08" href="ch08.html">LoRA / QLoRA / 全参</a></li>
+    <li class="current"><a data-num="09" href="ch09.html">DeepSpeed 与 sequence parallel</a></li>
+    <li><a data-num="10" href="ch10.html">多模态 InternVL</a></li>
+    <li><a data-num="11" href="ch11.html">常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">导出与 LMDeploy 部署</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">XTuner</a><span class="sep">›</span>第 9 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 09</div>
+  <h1>DeepSpeed 与 sequence parallel 集成</h1>
+  <div class="meta"><span>📌 commit <code>964f70e</code></span><span>多卡 / 多机 / 长上下文配方</span></div>
+</div>
+
+<p class="lead">XTuner 多卡靠 DeepSpeed，长上下文用 Ulysses 风格 sequence parallel。本章给推荐配方。</p>
+
+<h2 class="section"><span class="secnum">9.1</span>DeepSpeed 内置 preset</h2>
+
+<p>XTuner 自带四个 DS 配置：</p>
+
+<table>
+  <thead><tr><th>preset</th><th>对应</th></tr></thead>
+  <tbody>
+    <tr><td>deepspeed_zero1</td><td>切 optim</td></tr>
+    <tr><td>deepspeed_zero2</td><td>+ grad</td></tr>
+    <tr><td>deepspeed_zero2_offload</td><td>+ CPU offload</td></tr>
+    <tr><td>deepspeed_zero3</td><td>+ param</td></tr>
+    <tr><td>deepspeed_zero3_offload</td><td>+ CPU offload param</td></tr>
+  </tbody>
+</table>
+
+<p>启动加 <code>--deepspeed deepspeed_zero2</code>。</p>
+
+<h2 class="section"><span class="secnum">9.2</span>多卡命令</h2>
+
+<pre><code># 单机 8 卡
+NPROC_PER_NODE=8 xtuner train ./cfg.py --deepspeed deepspeed_zero2
+
+# 多机
+NPROC_PER_NODE=8 \
+NNODES=4 \
+NODE_RANK=$RANK \
+PORT=12345 \
+ADDR=10.0.0.5 \
+xtuner train ./cfg.py --deepspeed deepspeed_zero2</code></pre>
+
+<h2 class="section"><span class="secnum">9.3</span>Sequence Parallel（长上下文专用）</h2>
+
+<p>XTuner 集成 Ulysses 风格 SP（DeepSpeed-Ulysses），把 attention 沿 head 切，沿 seq 做 all-to-all。能把 8K 上下文扩到 128K+。</p>
+
+<pre><code># config 里
+from xtuner.parallel.sequence import SequenceParallelSampler
+
+sequence_parallel_size = 4
+
+model = dict(
+    type=SupervisedFinetune,
+    use_varlen_attn=True,
+    ...
+)
+
+train_dataloader = dict(
+    ...,
+    sampler=dict(type=SequenceParallelSampler, shuffle=True),
+)</code></pre>
+
+<p>启动加：</p>
+
+<pre><code>NPROC_PER_NODE=8 xtuner train ./cfg_with_sp.py \
+    --deepspeed deepspeed_zero2 \
+    --seq-parallel-size 4</code></pre>
+
+<p>对 8 卡训 32K 长度的 Llama-3-8B，sp=4 + tp=1 + dp=2 是常见组合。</p>
+
+<h2 class="section"><span class="secnum">9.4</span>显存预算</h2>
+
+<p>InternLM2-7B、8×A100-80GB、QLoRA、seqlen=8K：</p>
+
+<table>
+  <thead><tr><th>配置</th><th>显存/卡</th><th>速度</th></tr></thead>
+  <tbody>
+    <tr><td>ZeRO-1</td><td>~20 GB</td><td>baseline</td></tr>
+    <tr><td>ZeRO-2</td><td>~16 GB</td><td>同</td></tr>
+    <tr><td>ZeRO-3</td><td>~12 GB</td><td>稍慢</td></tr>
+    <tr><td>ZeRO-2 + SP=4</td><td>~14 GB</td><td>SP overhead 5%</td></tr>
+    <tr><td>seqlen=32K + SP=4</td><td>~22 GB</td><td>—</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">9.5</span>Variable-length Attention</h2>
+
+<p><code>use_varlen_attn=True</code> 配 <code>pack_to_max_length=True</code> 时，XTuner 用 flash-attn 的 <code>cu_seqlens</code> 让 attention 在 packed 序列内部不串。这是 packing 必须开的开关。</p>
+
+<h2 class="section"><span class="secnum">9.6</span>这章你需要带走的</h2>
+<ul>
+  <li>XTuner 多卡用 DeepSpeed preset：zero1/2/3 / 加 offload；</li>
+  <li>长上下文用 sequence parallel（Ulysses 风格）；</li>
+  <li>启动加 <code>NPROC_PER_NODE</code>、多机加 <code>NNODES/NODE_RANK/ADDR/PORT</code>；</li>
+  <li>开 packing 时 <code>use_varlen_attn=True</code> 必备。</li>
+</ul>
+
+<h2>9.7 sequence parallel 源码定位</h2>
+
+<p>XTuner 的 SP 走 Ulysses（all-to-all），实现都在 <code>xtuner/parallel/sequence/</code>：</p>
+
+<table>
+  <thead><tr><th style="width:280px">文件</th><th>关键函数</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>setup_distributed.py</code></td>     <td><code>init_sequence_parallel()</code><br><code>get_sequence_parallel_group()</code></td>  <td>建 2D（DP × SP）process group</td></tr>
+    <tr><td><code>comm.py</code></td>                  <td><code>all_to_all()</code><br><code>split_for_sequence_parallel()</code><br><code>gather_forward_split_backward()</code></td><td>Ulysses 通信原语</td></tr>
+    <tr><td><code>attention.py</code></td>             <td><code>sequence_parallel_wrapper()</code></td>           <td>把 attention 包成 SP 版</td></tr>
+    <tr><td><code>sampler.py</code></td>               <td><code>SequenceParallelSampler</code></td>               <td>给 dataloader 用，按 SP 组切 batch</td></tr>
+    <tr><td><code>reduce_loss.py</code></td>           <td><code>reduce_sequence_parallel_loss()</code></td>      <td>SP 组内 loss 求平均</td></tr>
+  </tbody>
+</table>
+
+<p>启用：config 写 <code>sequence_parallel_size=8</code>；<code>sft.py:16-21</code> / <code>dpo.py:12-17</code> 自动调用上述工具。可与 DeepSpeed ZeRO + DP 三层叠加。</p>
+
+<h2>9.8 这章你需要带走的</h2>
+
+<ul>
+  <li>SP 工具集中在 <code>xtuner/parallel/sequence/</code>，6 文件 ~500 行；</li>
+  <li>SequenceParallelSampler 是切 batch 的关键；</li>
+  <li>DeepSpeed strategy 在 <code>xtuner/engine/_strategy/deepspeed.py</code>。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch08.html"><div class="direction">← 上一章</div><div class="title">LoRA / QLoRA / 全参</div></a>
+  <a class="next" href="ch10.html"><div class="direction">下一章 →</div><div class="title">多模态 InternVL</div></a>
+</div>
+</main></div></body></html>

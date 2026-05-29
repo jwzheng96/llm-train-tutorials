@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 2 章 · 环境准备与安装 · LLaMA-Factory</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">LLaMA-Factory</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li class="current"><a data-num="02" href="ch02.html">环境准备与安装</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：跑通你的第一次 LoRA SFT</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：6 类 args / template / …</a></li>
+      <li><a data-num="05" href="ch05.html">配置系统：YAML 全字段拆解</a></li>
+      <li><a data-num="06" href="ch06.html">SFT：全参 / LoRA / QLoRA / 长上下文</a></li>
+      <li><a data-num="07" href="ch07.html">DPO / ORPO / SimPO：偏好对齐</a></li>
+      <li><a data-num="08" href="ch08.html">PPO 与 GRPO：RLHF 全流程</a></li>
+      <li><a data-num="09" href="ch09.html">多模态：LLaVA / Qwen2-VL / Qwen…</a></li>
+      <li><a data-num="10" href="ch10.html">加速集成：DeepSpeed / FSDP / Uns…</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与调试</a></li>
+      <li><a data-num="12" href="ch12.html">模型导出：merge、量化、推理服务</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：Trainer 继承链与文件地图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">LLaMA-Factory</a>
+  <span class="sep">›</span>
+  第 2 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 02</div>
+  <h1>环境准备与安装</h1>
+  <div class="meta"><span>📌 本章基于 hiyouga/LlamaFactory · main · commit 01398eb18dd4 (2026-05-26)。仓库在 2026 年初被官方重命名（ LLaMA-Factory → LlamaFactory ），新克隆请使用大小写新名称。</span></div>
+</div>
+
+<h2>2.1 装之前要先知道的事</h2>
+<p>LLaMA-Factory 是上层微调框架，<strong>它自己不实现底层 kernel</strong>，所有重活转给 <code>transformers / accelerate / peft / deepspeed / trl / bitsandbytes / flash-attn</code> 这一长串依赖。这件事带来两个后果：</p>
+<ul>
+  <li><strong>装好它 ≠ 装好它能调用的全部能力</strong>。某些场景（DeepSpeed、量化、FlashAttention、NPU）需要额外的 <code>requirements/*.txt</code>。</li>
+  <li><strong>依赖版本很挑</strong>。<code>transformers</code> 升一个小版本，LLaMA-Factory 内部模板就可能要跟着改。<strong>强烈建议要么用官方 Docker、要么严格按 <code>pyproject.toml</code> 锁版本</strong>。</li>
+</ul>
+
+<p><strong>最低硬件门槛</strong>（按本基线 commit 的 README）：</p>
+<table>
+  <thead>
+    <tr><th style="width:170px">训练方式</th><th style="width:120px">显存</th><th>适用模型</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>LoRA SFT</td>           <td>16 GB</td>  <td>7B 模型</td></tr>
+    <tr><td>QLoRA (4bit) SFT</td>  <td>8 GB</td>   <td>7B 模型</td></tr>
+    <tr><td>QLoRA (4bit) SFT</td>  <td>24 GB</td>  <td>70B 模型</td></tr>
+    <tr><td>全参 SFT (bf16)</td>    <td>60 GB</td>  <td>7B 模型</td></tr>
+    <tr><td>全参 SFT (bf16)</td>    <td>8×A100</td> <td>70B 模型</td></tr>
+  </tbody>
+</table>
+
+<h2>2.2 三条安装路线</h2>
+
+<h3>路线 A：官方 Docker（强烈推荐第一次用）</h3>
+<pre><code>docker run -it --rm --gpus=all --ipc=host hiyouga/llamafactory:latest</code></pre>
+<p>这个镜像基于：</p>
+<ul>
+  <li>Ubuntu 22.04 (x86_64)</li>
+  <li>CUDA 12.4</li>
+  <li>Python 3.11</li>
+  <li>PyTorch 2.6.0</li>
+  <li>Flash-attn 2.7.4</li>
+</ul>
+<p><strong>进容器后所有依赖都装好了</strong>，不用再 <code>pip install</code>，直接 <code>llamafactory-cli train ...</code>。NPU 用户用 <code>hiyouga/llamafactory:latest-npu-a2</code> 或 <code>-a3</code>。</p>
+
+<h3>路线 B：从源码 pip 安装</h3>
+<pre><code>git clone --depth 1 https://github.com/hiyouga/LlamaFactory.git
+cd LlamaFactory
+pip install -e .
+pip install -r requirements/metrics.txt    # rouge / bleu 等评测指标</code></pre>
+
+<p>可选附加依赖：</p>
+<pre><code>pip install -r requirements/deepspeed.txt   # ZeRO 训练
+pip install -r requirements/npu.txt         # 昇腾 NPU</code></pre>
+<p>完整列表见 <code>requirements/</code> 目录。</p>
+
+<h3>路线 C：从本地已克隆 repo 装</h3>
+<p>本项目已经把 LLaMA-Factory 拉到 <code>/Users/zjw/Documents/LLM/train/repos/llama-factory/</code>（commit <code>01398eb18dd4</code>）：</p>
+<pre><code>cd /Users/zjw/Documents/LLM/train/repos/llama-factory
+pip install -e .
+pip install -r requirements/metrics.txt</code></pre>
+<p>这条路线的好处是：源码就在手边，遇到 bug 可以直接改源码 / 加 <code>print</code> / 单步调试。</p>
+
+<h2>2.3 平台差异速查</h2>
+
+<h3>Windows 用户必看（来自 README "Windows 用户指南"）</h3>
+<ol>
+  <li><strong>PyTorch 单独装</strong>：<code>pip uninstall torch torchvision torchaudio &amp;&amp; pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu126</code></li>
+  <li><strong>bitsandbytes 用预编译 whl</strong>：参见 <code>jllllll/bitsandbytes-windows-webui</code>。</li>
+  <li><strong><code>Can't pickle local object</code> 报错</strong> → YAML 里 <code>dataloader_num_workers: 0</code>。</li>
+  <li><strong>FlashAttention-2</strong> 需自行编译，见 <code>lldacing/flash-attention-windows-wheel</code>。</li>
+</ol>
+
+<h3>昇腾 NPU 用户</h3>
+<ul>
+  <li>Python ≥ 3.10；</li>
+  <li><code>pip install -r requirements/npu.txt</code>；</li>
+  <li>还要装 <strong>Ascend CANN Toolkit 与 Kernels</strong>；</li>
+  <li>推荐直接拉 <code>latest-npu-a2</code> 或 <code>-npu-a3</code> 镜像。</li>
+</ul>
+
+<h3>苹果 / AMD GPU</h3>
+<p>LLaMA-Factory 没有官方支持。Apple Silicon 上能 import，但训练不能跑。</p>
+
+<h2>2.4 验证安装</h2>
+<p>装完后跑这两条命令，都不报错就说明环境就绪：</p>
+<pre><code># 1. 看 CLI 是否可用
+llamafactory-cli version
+llamafactory-cli env
+
+# 2. 用最小 config 试跑 1 个 step（不会真训完，只验证依赖能 import）
+llamafactory-cli train examples/train_lora/qwen3_lora_sft.yaml \
+  max_steps=1 num_train_epochs=null save_steps=10000</code></pre>
+
+<div class="callout tip">
+  <span class="label">提示</span>
+  <code>llamafactory-cli env</code> 会打印 transformers / peft / trl / accelerate / bitsandbytes / flash-attn 等关键库版本，<strong>遇到任何 issue 都建议把这份输出贴上去</strong>。
+</div>
+
+<h2>2.5 第一次启动常见报错</h2>
+<p>按出现频率排序：</p>
+
+<table>
+  <thead>
+    <tr><th style="width:38px">#</th><th style="width:340px">报错</th><th>解决思路</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>1</td><td><code>ImportError: cannot import name 'xxx' from 'transformers'</code></td><td>transformers 版本和 LLaMA-Factory 不一致。<code>pip install transformers==&lt;pyproject.toml-pin&gt;</code>。</td></tr>
+    <tr><td>2</td><td><code>bitsandbytes was compiled without GPU support</code></td><td>CUDA 版本 / 显卡架构不匹配。Linux 装 GPU 版 <code>bitsandbytes&gt;=0.43</code>；Windows 走 jllllll 预编译 whl。</td></tr>
+    <tr><td>3</td><td><code>flash-attn</code> 编译失败</td>                                       <td>加 <code>--no-build-isolation</code>，否则会重新拉 PyTorch 编译，几乎必失败。</td></tr>
+    <tr><td>4</td><td>加载 HuggingFace 模型超时</td>                                              <td>国内用 ModelScope：YAML 里 <code>model_name_or_path</code> 改成 MS 仓库 ID；或 <code>export USE_MODELSCOPE_HUB=1</code>。</td></tr>
+    <tr><td>5</td><td><code>CUDA out of memory</code> 在 LoRA 一上来就炸</td>                     <td>看是不是同机器还跑着别的进程；YAML 里降 <code>per_device_train_batch_size</code>、<code>cutoff_len</code>，开 <code>gradient_checkpointing: true</code>。</td></tr>
+  </tbody>
+</table>
+
+<p>完整调试合集见第 11 章。</p>
+
+<h2>2.6 <code>llamafactory-cli</code> 全部子命令速查</h2>
+
+<p>装好后这条 CLI 共 9 个子命令（来源：<code>src/llamafactory/launcher.py:21–35</code>）。下表按用得最多的排列：</p>
+
+<table>
+  <thead><tr><th style="width:160px">子命令</th><th>对应函数 / 文件</th><th>典型用法</th></tr></thead>
+  <tbody>
+    <tr><td><code>train</code></td>     <td><code>train/tuner.py:run_exp()</code></td>           <td>所有训练（SFT/DPO/PPO/RM/PT/KTO）</td></tr>
+    <tr><td><code>chat</code></td>      <td><code>chat/chat_model.py:run_chat()</code></td>     <td>交互式聊天，支持 HF / vLLM / SGLang 后端</td></tr>
+    <tr><td><code>api</code></td>       <td><code>api/app.py:run_api()</code></td>              <td>OpenAI 兼容 HTTP server（默认 :8000）</td></tr>
+    <tr><td><code>export</code></td>    <td><code>train/tuner.py:export_model()</code></td>     <td>merge LoRA、量化导出、Ollama 包</td></tr>
+    <tr><td><code>webui</code></td>     <td><code>webui/interface.py:run_web_ui()</code></td>   <td>LLaMA Board 全功能 UI（默认 :7860）</td></tr>
+    <tr><td><code>webchat</code></td>   <td><code>webui/interface.py:run_web_demo()</code></td>  <td>只有 chat 的轻量 UI</td></tr>
+    <tr><td><code>eval</code></td>      <td><code>eval/evaluator.py</code></td>                <td>MMLU / C-Eval / CMMLU 评测</td></tr>
+    <tr><td><code>env</code></td>       <td><code>launcher.py</code></td>                       <td>打印 transformers/peft/trl/bnb 等版本</td></tr>
+    <tr><td><code>version</code></td>   <td>同上</td>                                          <td>banner + 版本号</td></tr>
+  </tbody>
+</table>
+
+<p>额外可用别名：<code>lmf</code> = <code>llamafactory-cli</code>。</p>
+
+<h2>2.7 关键环境变量</h2>
+
+<p>这些 env 经常在不知不觉中影响行为，第一次跑训练前扫一眼：</p>
+
+<table>
+  <thead><tr><th style="width:240px">变量</th><th>用途</th><th>典型值</th></tr></thead>
+  <tbody>
+    <tr><td><code>FORCE_TORCHRUN</code></td>                  <td>强制走 torchrun 启动（多机 / DeepSpeed 单卡）</td><td>1</td></tr>
+    <tr><td><code>USE_V1</code></td>                          <td>切到 <code>src/llamafactory/v1/</code> 新架构（实验）</td><td>1 时启用</td></tr>
+    <tr><td><code>USE_MODELSCOPE_HUB</code></td>              <td>从魔搭下载模型 / 数据，国内首选</td><td>1</td></tr>
+    <tr><td><code>USE_OPENMIND_HUB</code></td>                <td>从 Modelers Hub 下载</td>                       <td>1</td></tr>
+    <tr><td><code>API_HOST / API_PORT / API_MODEL_NAME / API_KEY</code></td><td>api 子命令的 host/port/模型名/鉴权</td><td>—</td></tr>
+    <tr><td><code>NNODES / NODE_RANK / MASTER_ADDR / MASTER_PORT</code></td><td>多机训练的 torch.distributed 参数</td><td>—</td></tr>
+    <tr><td><code>RDZV_ID / MIN_NNODES / MAX_NNODES / MAX_RESTARTS</code></td><td>torchrun 弹性训练</td><td>—</td></tr>
+    <tr><td><code>OPTIM_TORCH</code></td>                     <td>设 <code>PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True</code> + 关掉 NCCL stream 记录</td><td>1</td></tr>
+    <tr><td><code>DISABLE_VERSION_CHECK</code></td>           <td>跳过启动期版本一致性检查</td>                       <td>—</td></tr>
+  </tbody>
+</table>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch01.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">项目背景与定位</div>
+  </a>
+  <a class="next" href="ch03.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">快速上手：跑通你的第一次 LoRA SFT</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

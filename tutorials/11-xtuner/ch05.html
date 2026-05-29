@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 5 章 · 配置文件结构 · XTuner</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">XTuner</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 XTuner CLI</a></li>
+    <li><a data-num="04" href="ch04.html">MMEngine Runner</a></li>
+    <li class="current"><a data-num="05" href="ch05.html">配置文件结构</a></li>
+    <li><a data-num="06" href="ch06.html">数据集与内置格式</a></li>
+    <li><a data-num="07" href="ch07.html">训练算法</a></li>
+    <li><a data-num="08" href="ch08.html">LoRA / QLoRA / 全参</a></li>
+    <li><a data-num="09" href="ch09.html">DeepSpeed 与 sequence parallel</a></li>
+    <li><a data-num="10" href="ch10.html">多模态 InternVL</a></li>
+    <li><a data-num="11" href="ch11.html">常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">导出与 LMDeploy 部署</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">XTuner</a><span class="sep">›</span>第 5 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 05</div>
+  <h1>配置文件结构</h1>
+  <div class="meta"><span>📌 commit <code>964f70e</code></span><span>从顶部 PART 到 model / data / scheduler 全过一遍</span></div>
+</div>
+
+<p class="lead">XTuner 一份 config 通常 200-300 行。本章把"标准模板"按 PART 拆开讲。</p>
+
+<h2 class="section"><span class="secnum">5.1</span>整体结构</h2>
+
+<pre><code># PART 1：超参数（最上面）
+pretrained_model_name_or_path = "internlm/internlm2-chat-7b"
+data_path = "tatsu-lab/alpaca"
+batch_size = 1
+max_length = 2048
+lr = 2e-4
+max_epochs = 3
+...
+
+# PART 2：Model
+model = dict(
+    type=SupervisedFinetune,
+    ...
+    llm=dict(...),
+    lora=dict(...),
+)
+
+# PART 3：Dataset & Dataloader
+alpaca_en = dict(
+    type=process_hf_dataset,
+    dataset=dict(type=load_dataset, path=data_path),
+    tokenizer=tokenizer,
+    max_length=max_length,
+    dataset_map_fn=alpaca_map_fn,
+    template_map_fn=...,
+    remove_unused_columns=True,
+    shuffle_before_pack=True,
+    pack_to_max_length=pack_to_max_length,
+)
+
+train_dataloader = dict(
+    batch_size=batch_size,
+    num_workers=dataloader_num_workers,
+    dataset=alpaca_en,
+    sampler=dict(type=DefaultSampler, shuffle=True),
+    collate_fn=dict(type=default_collate_fn),
+)
+
+# PART 4：Scheduler &amp; Optimizer
+optim_wrapper = dict(
+    type=AmpOptimWrapper,
+    optimizer=dict(type=AdamW, lr=lr, weight_decay=weight_decay, betas=betas),
+    clip_grad=dict(max_norm=max_norm, error_if_nonfinite=False),
+    accumulative_counts=accumulative_counts,
+    loss_scale='dynamic',
+    dtype='bfloat16',
+)
+
+param_scheduler = [
+    dict(type=LinearLR, start_factor=1e-5, by_epoch=True, begin=0, end=warmup_ratio*max_epochs),
+    dict(type=CosineAnnealingLR, ...),
+]
+
+# PART 5：Runtime
+train_cfg = dict(type=TrainLoop, max_epochs=max_epochs)
+default_hooks = dict(...)
+custom_hooks = [dict(type=EvaluateChatHook, ...)]
+env_cfg = dict(cudnn_benchmark=False, mp_cfg=dict(mp_start_method='fork', opencv_num_threads=0))
+visualizer = dict(type=Visualizer, vis_backends=[dict(type=TensorboardVisBackend)])
+log_processor = dict(by_epoch=False)
+log_level = "INFO"
+load_from = None
+resume = False
+randomness = dict(seed=None, deterministic=False)</code></pre>
+
+<h2 class="section"><span class="secnum">5.2</span>PART 1 高频字段</h2>
+
+<table>
+  <thead><tr><th>字段</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>pretrained_model_name_or_path</code></td><td>base 模型 ID</td></tr>
+    <tr><td><code>data_path</code></td><td>HF dataset ID 或本地路径</td></tr>
+    <tr><td><code>max_length</code></td><td>序列截断</td></tr>
+    <tr><td><code>pack_to_max_length</code></td><td>是否 packing</td></tr>
+    <tr><td><code>batch_size / accumulative_counts</code></td><td>有效 batch</td></tr>
+    <tr><td><code>dataloader_num_workers</code></td><td>data 加载并发</td></tr>
+    <tr><td><code>lr / warmup_ratio / max_epochs</code></td><td>训练</td></tr>
+    <tr><td><code>save_steps / save_total_limit</code></td><td>checkpoint</td></tr>
+    <tr><td><code>evaluation_inputs</code></td><td>训练中跑的 prompt 列表（验证用）</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">5.3</span>PART 2 model 详解</h2>
+
+<pre><code>model = dict(
+    type=SupervisedFinetune,
+    use_varlen_attn=use_varlen_attn,             # 可变长 attention（packing 配合）
+    llm=dict(
+        type=AutoModelForCausalLM.from_pretrained,
+        pretrained_model_name_or_path=pretrained_model_name_or_path,
+        trust_remote_code=True,
+        torch_dtype=torch.float16,                # 注意：fp16 还是 bf16
+        # QLoRA 时加：
+        quantization_config=dict(
+            type=BitsAndBytesConfig,
+            load_in_4bit=True,
+            bnb_4bit_quant_type='nf4',
+            bnb_4bit_compute_dtype=torch.float16,
+            bnb_4bit_use_double_quant=True,
+        ),
+    ),
+    lora=dict(
+        type=LoraConfig,
+        r=64, lora_alpha=16,
+        lora_dropout=0.1, bias='none',
+        task_type='CAUSAL_LM',
+    ),
+)</code></pre>
+
+<p>核心：<code>type=SupervisedFinetune</code> 是 XTuner 自家 wrapper，内部把 base 模型套上 LoRA / 量化 / 长度处理。</p>
+
+<h2 class="section"><span class="secnum">5.4</span>PART 3 dataset 详解</h2>
+
+<pre><code>alpaca_en = dict(
+    type=process_hf_dataset,                # XTuner 的统一入口
+    dataset=dict(type=load_dataset, path=data_path),
+    tokenizer=tokenizer,
+    max_length=max_length,
+    dataset_map_fn=alpaca_map_fn,            # ★ 选哪个 map fn 决定格式
+    template_map_fn=dict(
+        type=template_map_fn_factory,
+        template=PROMPT_TEMPLATE.internlm2_chat,   # ★ chat 模板
+    ),
+    remove_unused_columns=True,
+    shuffle_before_pack=True,
+    pack_to_max_length=pack_to_max_length,
+)</code></pre>
+
+<table>
+  <thead><tr><th>map_fn</th><th>对应数据格式</th></tr></thead>
+  <tbody>
+    <tr><td>alpaca_map_fn</td><td>instruction/input/output</td></tr>
+    <tr><td>oasst1_map_fn</td><td>OASST1 树</td></tr>
+    <tr><td>code_alpaca_map_fn</td><td>code-alpaca</td></tr>
+    <tr><td>openai_map_fn</td><td>messages（OpenAI 风格）</td></tr>
+    <tr><td>colorist_map_fn</td><td>自定义示例</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">5.5</span>PART 5 Hooks（高频自定义）</h2>
+
+<pre><code>custom_hooks = [
+    dict(type=DatasetInfoHook, tokenizer=tokenizer),
+    dict(
+        type=EvaluateChatHook,
+        tokenizer=tokenizer,
+        every_n_iters=evaluation_freq,
+        evaluation_inputs=evaluation_inputs,
+        system=SYSTEM,
+        prompt_template=prompt_template,
+    ),
+]</code></pre>
+
+<p>EvaluateChatHook 是 XTuner 招牌 hook：训练每 N 步用预设 prompt 跑一次推理输出到日志，让你<strong>实时看效果</strong>。</p>
+
+<h2 class="section"><span class="secnum">5.6</span>这章你需要带走的</h2>
+<ul>
+  <li>XTuner config 五大 PART：超参 / Model / Dataset / Optim &amp; Scheduler / Runtime；</li>
+  <li>SupervisedFinetune 是顶层 model wrapper；</li>
+  <li>process_hf_dataset + map_fn 决定数据格式；</li>
+  <li>EvaluateChatHook 让你实时看训练效果。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch04.html"><div class="direction">← 上一章</div><div class="title">MMEngine Runner</div></a>
+  <a class="next" href="ch06.html"><div class="direction">下一章 →</div><div class="title">数据集与内置格式</div></a>
+</div>
+</main></div></body></html>

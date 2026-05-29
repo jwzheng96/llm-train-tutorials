@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 2 章 · 安装与版本矩阵 · DeepSpeed</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">DeepSpeed</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li class="current"><a data-num="02" href="ch02.html">安装与版本矩阵</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：第一次跑通 DeepSpeed</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：DeepSpeedEngine 与初始化流程</a></li>
+      <li><a data-num="05" href="ch05.html">ZeRO 三阶段拆解：到底分了什么、什么时候 all-…</a></li>
+      <li><a data-num="06" href="ch06.html">Offload：CPU / NVMe 卸载的代价与收益</a></li>
+      <li><a data-num="07" href="ch07.html">DeepSpeed config 全字段词典</a></li>
+      <li><a data-num="08" href="ch08.html">与 HuggingFace Trainer 集成的源码…</a></li>
+      <li><a data-num="09" href="ch09.html">Pipeline 引擎 / 3D 并行 / MoE</a></li>
+      <li><a data-num="10" href="ch10.html">DeepSpeed-Inference 与 DeepS…</a></li>
+      <li><a data-num="11" href="ch11.html">性能调优：bucket size / overlap …</a></li>
+      <li><a data-num="12" href="ch12.html">常见错误与解决：cpu_adam、stage 3 ha…</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：从 deepspeed.initialize…</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">DeepSpeed</a>
+  <span class="sep">›</span>
+  第 2 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 02</div>
+  <h1>安装与版本矩阵</h1>
+  <div class="meta"><span>📌 本章基于 deepspeedai/DeepSpeed · master · commit 510ebe58e4e4 ，仓库自报版本 0.19.1 （见 version.txt ）。</span></div>
+</div>
+
+<h2>2.1 装之前要先承认的事</h2>
+
+<p>DeepSpeed 的依赖关系比 LLaMA-Factory 更挑剔，原因有两点：</p>
+
+<ul>
+  <li>它自己有 <strong>C++/CUDA 扩展</strong>（<code>op_builder/</code>、<code>csrc/</code>）：fused Adam、fused LayerNorm、NVMe swap 等都要编译；</li>
+  <li>它有 <strong>多种构建模式</strong>：JIT（按需编译）/ pre-built（提前编译）/ ds-build（环境变量精细控制）。</li>
+</ul>
+
+<p>不会编译 C++ 也能用 DeepSpeed，但<strong>装不好就只能用 fallback 实现</strong>，性能差一截。本章把"怎么装得对"讲清楚。</p>
+
+<h2>2.2 硬性依赖</h2>
+
+<p>仓库 <code>requirements/requirements.txt</code> 列出的核心依赖：</p>
+
+<pre><code>einops
+hjson
+msgpack
+ninja
+numpy
+packaging&gt;=20.0
+psutil
+py-cpuinfo
+pydantic&gt;=2.0.0
+torch&gt;=2.0.0
+tqdm</code></pre>
+
+<p>除此之外，<strong>编译 CUDA 扩展时还需要</strong>：</p>
+
+<table>
+  <thead><tr><th style="width:170px">条件</th><th>原因</th></tr></thead>
+  <tbody>
+    <tr><td>CUDA toolkit（含 <code>nvcc</code>）</td>     <td>op_builder 调 <code>nvcc</code> 编译 <code>.cu</code> 文件</td></tr>
+    <tr><td>g++ ≥ 9（或 MSVC 兼容）</td>                <td>C++17 特性</td></tr>
+    <tr><td>CUDA toolkit 主版本 = PyTorch 编译时版本</td><td>否则会编译报错；CUDA 12.4 + PyTorch 2.4+ 是当前推荐</td></tr>
+    <tr><td>libaio-dev（NVMe Offload 才需要）</td>      <td>异步 IO，<code>apt install libaio-dev</code></td></tr>
+  </tbody>
+</table>
+
+<h2>2.3 三条安装路线</h2>
+
+<h3>路线 A：纯 pip 安装（JIT 编译）</h3>
+<pre><code># 最简单：装到 site-packages，等用到时按需编译 CUDA op
+pip install deepspeed
+
+# 看版本
+ds_report</code></pre>
+
+<p><code>ds_report</code> 会输出长长一段，告诉你：</p>
+
+<ul>
+  <li>各 op（fused_adam / cpu_adam / fused_lamb ...）是不是已编译；</li>
+  <li>CUDA / PyTorch / NCCL 版本；</li>
+  <li>缺哪个就显示 <code>[NO]</code>。</li>
+</ul>
+
+<p>这条路线<strong>第一次跑训练会卡几分钟编译 CUDA</strong>，之后会缓存。</p>
+
+<h3>路线 B：提前编译指定 op（pre-built）</h3>
+
+<p>跑生产任务前一次性把所有 op 编完，避免训练时被编译时间打扰：</p>
+
+<pre><code># 编译全部 op
+DS_BUILD_OPS=1 pip install deepspeed
+
+# 只编 ZeRO 必要 op，省 60% 编译时间
+DS_BUILD_CPU_ADAM=1 DS_BUILD_FUSED_ADAM=1 DS_BUILD_UTILS=1 \
+  pip install deepspeed
+
+# 看支持的环境变量列表
+python -c "from op_builder import ALL_OPS; print(list(ALL_OPS.keys()))"</code></pre>
+
+<p>仓库 <code>op_builder/</code> 下每个文件对应一个 op。常用的几个环境变量：</p>
+
+<table>
+  <thead><tr><th style="width:230px">变量</th><th>作用</th></tr></thead>
+  <tbody>
+    <tr><td><code>DS_BUILD_OPS=1</code></td>           <td>编译所有 op</td></tr>
+    <tr><td><code>DS_BUILD_CPU_ADAM=1</code></td>      <td>CPU Offload 的 Adam，<strong>用 offload 必须有</strong></td></tr>
+    <tr><td><code>DS_BUILD_FUSED_ADAM=1</code></td>    <td>GPU 上 fused Adam，比 PyTorch 自带快</td></tr>
+    <tr><td><code>DS_BUILD_UTILS=1</code></td>         <td>通用 CUDA 工具函数</td></tr>
+    <tr><td><code>DS_BUILD_AIO=1</code></td>           <td>NVMe Offload（要先装 libaio-dev）</td></tr>
+    <tr><td><code>DS_BUILD_LAMB=1</code></td>          <td>FusedLamb 优化器（大 batch 训练）</td></tr>
+    <tr><td><code>DS_BUILD_LION=1</code></td>          <td>FusedLion 优化器</td></tr>
+    <tr><td><code>DS_BUILD_QUANTIZER=1</code></td>     <td>量化 op（int8 / fp8 推理与训练）</td></tr>
+    <tr><td><code>DS_BUILD_TRANSFORMER=1</code></td>   <td>DS 自己写的 fused transformer（推理用）</td></tr>
+    <tr><td><code>DS_BUILD_SPARSE_ATTN=0</code></td>   <td>明确禁用，sparse attn 编译慢且偶尔报错</td></tr>
+    <tr><td><code>DS_BUILD_GDS=1</code></td>           <td>GPU-Direct Storage（搭 ZeRO-Infinity 时直跳 CPU）</td></tr>
+    <tr><td><code>DS_SKIP_CUDA_CHECK=1</code></td>     <td>跳过 PyTorch vs nvcc CUDA 版本检查（不安全，调试用）</td></tr>
+    <tr><td><code>TORCH_CUDA_ARCH_LIST="8.0;9.0"</code></td><td>只为 A100/H100 编 cuda kernel，省时间</td></tr>
+  </tbody>
+</table>
+
+<p>完整可枚举的 op 列表在 <code>op_builder/all_ops.py</code>（第 30 行的 <code>ALL_OPS = {op.name: op for op in __op_builders__}</code>）。任何时候想知道"这个版本支持哪些 op"，跑：</p>
+
+<pre><code>python -c "from op_builder import ALL_OPS; print(sorted(ALL_OPS.keys()))"</code></pre>
+
+<h3>路线 C：用 NGC / 官方 Docker</h3>
+
+<p>仓库自带 <code>docker/Dockerfile</code>，但更常见做法是直接用 NVIDIA NGC 镜像或 HuggingFace 的镜像（里面已经装好 DeepSpeed）：</p>
+
+<pre><code># NGC PyTorch 容器（已含 DS）
+docker run --gpus all -it --rm nvcr.io/nvidia/pytorch:24.10-py3 bash
+
+# 进容器后确认
+ds_report</code></pre>
+
+<h2>2.4 版本对应矩阵</h2>
+
+<p>DeepSpeed × PyTorch × CUDA 不能乱配。本基线 commit 时的推荐组合：</p>
+
+<table>
+  <thead><tr><th style="width:140px">DeepSpeed</th><th style="width:140px">PyTorch</th><th style="width:130px">CUDA</th><th>Python</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td>0.19.x（本基线）</td>     <td>2.4 / 2.5 / 2.6</td><td>12.1 / 12.4</td><td>3.10–3.12</td><td>当前推荐</td></tr>
+    <tr><td>0.17.x</td>               <td>2.3 / 2.4</td>      <td>12.1</td>        <td>3.10–3.11</td><td>稳定旧版</td></tr>
+    <tr><td>0.14.x</td>               <td>2.1 / 2.2</td>      <td>11.8 / 12.1</td>  <td>3.9–3.10</td> <td>HF 早期 Trainer 默认</td></tr>
+    <tr><td>0.10.x 及更早</td>         <td>1.13 / 2.0</td>     <td>11.x</td>          <td>3.8–3.10</td> <td>不建议新项目用</td></tr>
+  </tbody>
+</table>
+
+<div class="callout warn">
+  <span class="label">陷阱</span>
+  PyTorch 编译时的 CUDA 主版本必须和你本机 <code>nvcc --version</code> 主版本一致。
+  例如装的 PyTorch 是 cu121 wheel，本机 nvcc 是 cu124，<strong>编译 DS op 会失败</strong>。
+  解决：要么换 PyTorch wheel，要么本机装匹配版 CUDA toolkit。
+</div>
+
+<h2>2.5 验证安装</h2>
+
+<p><code>ds_report</code> 是最权威的一招，但还有几个快速检查：</p>
+
+<pre><code># 1. import 不报错
+python -c "import deepspeed; print(deepspeed.__version__)"
+
+# 2. 看哪些 op 已编译
+python -c "from deepspeed.ops.adam import FusedAdam; print('FusedAdam OK')"
+python -c "from deepspeed.ops.adam import DeepSpeedCPUAdam; print('CPUAdam OK')"
+
+# 3. 看 launcher 可用
+deepspeed --help
+
+# 4. 跑最小训练（torchrun 风格）
+deepspeed --num_gpus 1 -- examples/sdma_allgather/test.py
+# 或仓库自带的 tests/unit/runtime/zero/test_zero.py</code></pre>
+
+<p>如果 <code>FusedAdam</code> import 报错但训练能跑，那说明你正在用 fallback PyTorch Adam——能用，但慢。<code>DS_BUILD_FUSED_ADAM=1 pip install --force-reinstall deepspeed --no-build-isolation</code> 重新装一次。</p>
+
+<h3>2.5.1 一份典型的 <code>ds_report</code> 输出该长啥样</h3>
+
+<p>真实输出会很长（几十行），关键是看下面这几块。本节的"应有形态"对照可以帮你迅速定位"我哪儿少装了"：</p>
+
+<pre><code>--------------------------------------------------
+DeepSpeed C++/CUDA extension op report
+--------------------------------------------------
+JIT compiled ops requires ninja
+ninja .................. [OKAY]
+--------------------------------------------------
+op name ................ installed .. compatible
+--------------------------------------------------
+async_io ............... [YES] ...... [OKAY]      ← NVMe offload 必须 [OKAY]
+cpu_adam ............... [YES] ...... [OKAY]      ← CPU offload 必须 [OKAY]
+cpu_adagrad ............ [NO] ....... [OKAY]
+fused_adam ............. [YES] ...... [OKAY]      ← GPU 训练强烈建议 [OKAY]
+fused_lamb ............. [NO] ....... [OKAY]      ← 不用 Lamb 可以 [NO]
+quantizer .............. [NO] ....... [OKAY]      ← 不做量化可以 [NO]
+random_ltd ............. [NO] ....... [OKAY]
+sparse_attn ............ [NO] ....... [NO]        ← 已弃用，不用管
+spatial_inference ...... [NO] ....... [OKAY]
+transformer ............ [NO] ....... [OKAY]      ← v1 推理用；不推理可 [NO]
+stochastic_transformer . [NO] ....... [OKAY]
+transformer_inference .. [NO] ....... [OKAY]      ← DS-Inference v1 要 [OKAY]
+--------------------------------------------------
+DeepSpeed general environment info:
+torch install path ............... ['...']
+torch version .................... 2.5.1
+deepspeed install path ........... ['...']
+deepspeed info ................... 0.19.1, ...</code></pre>
+
+<p>判读规则：</p>
+
+<ul>
+  <li>"installed" = 这个 op 此刻已经在本环境编译好；</li>
+  <li>"compatible" = 当前 CUDA / PyTorch 组合<strong>能不能</strong>编译这个 op；如果是 [NO]，<code>DS_BUILD_</code> 也救不了；</li>
+  <li>训练（无 offload）：只需 <code>fused_adam = [OKAY]</code>；</li>
+  <li>训练 + CPU offload：还需 <code>cpu_adam = [OKAY]</code>；</li>
+  <li>训练 + NVMe offload：再加 <code>async_io = [OKAY]</code>；</li>
+  <li>DS-Inference v1：<code>transformer_inference = [OKAY]</code>。</li>
+</ul>
+
+<h2>2.6 三个最常踩的安装坑</h2>
+
+<table>
+  <thead><tr><th style="width:280px">报错 / 现象</th><th>原因</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td><code>fatal error: cuda_runtime.h: No such file or directory</code></td><td>没装 CUDA toolkit / 路径不对</td><td>装 <code>cuda-toolkit-12-4</code>；或 <code>export CUDA_HOME=/usr/local/cuda</code></td></tr>
+    <tr><td><code>RuntimeError: aio.h not found</code></td>                          <td>libaio-dev 没装</td>                      <td><code>apt install libaio-dev</code>；或 <code>DS_BUILD_AIO=0</code> 关掉</td></tr>
+    <tr><td>编译慢得离谱（30+ 分钟）</td>                                                 <td>没限定 GPU arch，给全 arch 都编</td>        <td><code>export TORCH_CUDA_ARCH_LIST="8.0;9.0"</code></td></tr>
+    <tr><td><code>OSError: libcuda.so.1: cannot open shared object file</code></td>   <td>容器没挂 NVIDIA driver</td>                <td><code>docker run --gpus=all</code></td></tr>
+    <tr><td>JIT 编译 + 多卡：每张卡都重编一次</td>                                       <td>缓存目录冲突</td>                          <td>预先 <code>DS_BUILD_OPS=1</code> 编一次，或用共享缓存路径</td></tr>
+    <tr><td>Windows 装失败</td>                                                       <td>DS 对 Windows 支持差</td>                  <td>用 WSL2 + Ubuntu；或换 FSDP</td></tr>
+    <tr><td>macOS 装失败</td>                                                         <td>无 CUDA</td>                              <td>DeepSpeed 不支持 macOS GPU 训练</td></tr>
+  </tbody>
+</table>
+
+<h2>2.7 装好后该读哪几个文件</h2>
+
+<p>装完别急着跑业务训练，先扫一眼这些文件，省后续大量调试时间：</p>
+
+<table>
+  <thead><tr><th style="width:280px">文件</th><th>看什么</th></tr></thead>
+  <tbody>
+    <tr><td><code>deepspeed/__init__.py</code></td>           <td><code>initialize()</code> 函数签名 → 第 3 章会用</td></tr>
+    <tr><td><code>deepspeed/runtime/config.py</code></td>     <td>所有 JSON 字段的 Python 表示 → 第 7 章字典</td></tr>
+    <tr><td><code>deepspeed/runtime/zero/config.py</code></td><td>ZeRO 专属字段</td></tr>
+    <tr><td><code>op_builder/builder.py</code></td>           <td>编译机制；想加自己的 op 必读</td></tr>
+    <tr><td><code>ds_report</code> 输出</td>                  <td>实际编译了哪些 op，未编译的会标 <code>[NO]</code></td></tr>
+  </tbody>
+</table>
+
+<div class="callout tip">
+  <span class="label">提示</span>
+  <code>ds_report</code> 是 DeepSpeed 项目里一个非常体贴的设计，出 issue 时把它输出贴上去，
+  90% 的安装问题维护者一眼就能定位。<strong>报 bug 前先跑这个</strong>。
+</div>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch01.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">项目背景与定位</div>
+  </a>
+  <a class="next" href="ch03.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">快速上手：第一次跑通 DeepSpeed</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

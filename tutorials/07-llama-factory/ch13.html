@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 13 章 · 源码导读 · LLaMA-Factory</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({
+  startOnLoad: true,
+  theme: 'neutral',
+  themeVariables: {
+    fontFamily: '-apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", sans-serif',
+    fontSize: '14px',
+    primaryColor: '#fbfaf6',
+    primaryTextColor: '#2a2723',
+    primaryBorderColor: '#8b1538',
+    lineColor: '#4d4a44',
+    secondaryColor: '#f3f1e8',
+    tertiaryColor: '#e9e6d9',
+    background: '#fbfaf6',
+    mainBkg: '#fbfaf6',
+    secondBkg: '#f3f1e8',
+    tertiaryTextColor: '#2a2723',
+    nodeBorder: '#c2bea9',
+    clusterBkg: '#f6f4eb',
+    clusterBorder: '#d6d3c4',
+    titleColor: '#8b1538',
+    edgeLabelBackground: '#fbfaf6',
+    textColor: '#2a2723'
+  },
+  flowchart: { htmlLabels: true, curve: 'basis' }
+});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">LLaMA-Factory</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">环境准备与安装</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：跑通你的第一次 LoRA SFT</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：6 类 args / template / …</a></li>
+      <li><a data-num="05" href="ch05.html">配置系统：YAML 全字段拆解</a></li>
+      <li><a data-num="06" href="ch06.html">SFT：全参 / LoRA / QLoRA / 长上下文</a></li>
+      <li><a data-num="07" href="ch07.html">DPO / ORPO / SimPO：偏好对齐</a></li>
+      <li><a data-num="08" href="ch08.html">PPO 与 GRPO：RLHF 全流程</a></li>
+      <li><a data-num="09" href="ch09.html">多模态：LLaVA / Qwen2-VL / Qwen…</a></li>
+      <li><a data-num="10" href="ch10.html">加速集成：DeepSpeed / FSDP / Uns…</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与调试</a></li>
+      <li><a data-num="12" href="ch12.html">模型导出：merge、量化、推理服务</a></li>
+      <li class="current"><a data-num="13" href="ch13.html">源码导读：Trainer 继承链与文件地图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">LLaMA-Factory</a>
+  <span class="sep">›</span>
+  第 13 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 13</div>
+  <h1>源码导读：Trainer 继承链与文件地图</h1>
+  <div class="meta"><span>📌 本章所有路径基于 hiyouga/LlamaFactory · commit 01398eb18dd4 。 目标：读完之后你 给 LLaMA-Factory 提 PR 时知道该改哪个文件 。</span></div>
+</div>
+
+<h2>13.1 源码顶层地图</h2>
+
+<pre><code>src/llamafactory/
+├── cli.py                       ← 命令入口（USE_V1 决定走 v0 / v1）
+├── launcher.py                  ← 9 个子命令调度 + torchrun 自动拉起
+├── hparams/                     ← 6 类 dataclass + parser
+│   ├── model_args.py            ModelArguments（聚合 7 个 mixin）
+│   ├── data_args.py             DataArguments
+│   ├── training_args.py         继承 HF Seq2SeqTrainingArguments
+│   ├── finetuning_args.py       FinetuningArguments（聚合 8 个 mixin）
+│   ├── generating_args.py       GeneratingArguments
+│   ├── evaluation_args.py       EvaluationArguments
+│   └── parser.py                ★ get_train_args / get_infer_args / get_eval_args
+├── data/                        ← template / dataset / mm_plugin / collator
+│   ├── template.py              ★ 全部对话模板（line 487 TEMPLATES）
+│   ├── parser.py                DatasetAttr + dataset_info.json 解析
+│   ├── aligner.py               原始数据 → 标准化格式
+│   ├── processor/               各 stage 的 tokenize 逻辑
+│   ├── mm_plugin.py             多模态插件（Qwen2vlPlugin 等）
+│   ├── loader.py                get_dataset() 入口
+│   └── collator.py              SFTDataCollatorWith4DAttentionMask / Pairwise...
+├── model/
+│   ├── loader.py                load_model / load_tokenizer / load_processor
+│   ├── adapter.py               ★ init_adapter 决策树 (full/freeze/lora/oft)
+│   ├── patcher.py               patch_config / patch_model 自动修复点
+│   └── model_utils/             quantization / liger / longlora / rope / moe /
+│                                 kv_cache / mod / attention / unsloth / visual ...
+├── train/                       ← 训练管线，按 stage 分子目录
+│   ├── tuner.py                 ★ run_exp() 顶层 + export_model()
+│   ├── trainer_utils.py         GaLore / APOLLO / BAdam 优化器接入
+│   ├── callbacks.py             LogCallback / PissaConvertCallback / ...
+│   ├── sft/   pt/   rm/   ppo/   dpo/   kto/   distillation/   mca/   hyper_parallel/
+│   └── 每个 stage 下都有 trainer.py + workflow.py + metric.py
+├── chat/                        ← chat 子命令 + ChatModel
+│   ├── chat_model.py            run_chat() 入口
+│   ├── hf_engine.py / vllm_engine.py / sglang_engine.py
+│   └── base_engine.py
+├── api/                         ← OpenAI 兼容 HTTP server
+│   ├── app.py                   FastAPI 入口
+│   ├── chat.py / completion.py / score.py
+│   └── protocol.py              OpenAI 兼容数据结构
+├── eval/                        ← 评测（MMLU、CEval、CMMLU 等）
+│   ├── evaluator.py
+│   └── template.py              评测 prompt 模板
+├── webui/                       ← Gradio LLaMA Board
+│   ├── interface.py             ★ run_web_ui() / run_web_demo()
+│   ├── engine.py                后端 orchestration
+│   ├── runner.py                训练任务异步执行
+│   ├── manager.py               UI 组件状态注册表
+│   ├── chatter.py               多 engine chat 抽象
+│   └── components/              train / data / chatbot / eval / export / top / footer
+├── extras/                      ← logging / env / packages / plotting
+├── third_party/                 ← unsloth / liger / muon / mca 等封装
+└── v1/                          ← USE_V1=1 启用的新架构（trainers / core / accelerator / plugins）</code></pre>
+
+<p>新手第一次读源码，按 <code>cli.py → launcher.py → train/tuner.py → train/&lt;stage&gt;/workflow.py</code> 的顺序读，<strong>2–3 小时能把"训练一次"的调用栈走通</strong>。</p>
+
+<h2>13.2 从命令行到训练循环的调用栈</h2>
+
+<div class="mermaid">
+flowchart TB
+  CLI["python -m llamafactory.cli train xxx.yaml<br/>(llamafactory-cli train xxx.yaml)"]
+  CLI --> Mn["cli.py · main()"]
+  Mn --> Ln["launcher.py · launch()"]
+  Ln --> SW{"command 分发"}
+  SW -- train --> Tr["tuner.py · _training_function()"]
+  SW -- chat --> Ch["chat/chat_model.py"]
+  SW -- api --> Ap["api/app.py"]
+  SW -- export --> Ex["train/tuner.py · export_model()"]
+
+  Tr --> GA["hparams/parser.py<br/>get_train_args() → 6 个 args"]
+  GA --> Stg{"finetuning_args.stage 是哪个？"}
+  Stg -- pt --> RPt["train/pt/workflow.py · run_pt()"]
+  Stg -- sft --> RSft["train/sft/workflow.py · run_sft()"]
+  Stg -- rm --> RRm["train/rm/workflow.py · run_rm()"]
+  Stg -- ppo --> RPpo["train/ppo/workflow.py · run_ppo()"]
+  Stg -- dpo --> RDpo["train/dpo/workflow.py · run_dpo()"]
+  Stg -- kto --> RKto["train/kto/workflow.py · run_kto()"]
+</div>
+
+<p>每个 <code>workflow.py</code> 都做同样三步：</p>
+
+<ol>
+  <li>调 <code>data/loader.py · get_dataset()</code> 加载并 tokenize；</li>
+  <li>调 <code>model/loader.py · load_model_and_tokenizer()</code> 加载模型 + 挂 LoRA；</li>
+  <li>构造对应 stage 的 <code>Trainer</code> 类（继承自 HF Trainer），调 <code>trainer.train()</code>。</li>
+</ol>
+
+<h2>13.3 Trainer 继承关系</h2>
+
+<div class="mermaid">
+flowchart TB
+  HF["transformers.Trainer<br/>（HuggingFace 官方）"]
+  Seq["transformers.Seq2SeqTrainer"]
+  HF --> Seq
+  Seq --> CSft["sft/trainer.py<br/>CustomSeq2SeqTrainer"]
+  HF --> CDpo["dpo/trainer.py · CustomDPOTrainer<br/>(继承自 trl.DPOTrainer)"]
+  HF --> CKto["kto/trainer.py · CustomKTOTrainer<br/>(继承自 trl.KTOTrainer)"]
+  HF --> CRm["rm/trainer.py · PairwiseTrainer"]
+  HF --> CPpo["ppo/trainer.py · CustomPPOTrainer<br/>(继承自 trl.PPOTrainer)"]
+  HF --> CPt["pt/trainer.py · CustomTrainer"]
+</div>
+
+<p>所有 stage 的 Trainer 都继承自 HF / TRL 已有的 Trainer。LLaMA-Factory 在子类里加这几件事：</p>
+
+<ul>
+  <li>覆盖 <code>compute_loss</code>：把 LoRA / RM / DPO 的特殊 loss 计算挂进去；</li>
+  <li>覆盖 <code>create_optimizer</code>：支持 LoRA+、GaLore、Apollo、BAdam 等特殊优化器；</li>
+  <li>覆盖 <code>_save</code> / <code>_load</code>：处理 adapter / value head 单独存读；</li>
+  <li>插入回调（<code>LogCallback</code>、<code>PissaConvertCallback</code>、<code>ReporterCallback</code>）。</li>
+</ul>
+
+<h2>13.4 模型加载链：<code>model/loader.py</code></h2>
+
+<p><code>load_model_and_tokenizer()</code> 是所有 stage 都会调的入口，主要步骤：</p>
+
+<table>
+  <thead><tr><th style="width:50px">步</th><th style="width:300px">调用</th><th>做什么</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td><code>load_tokenizer()</code></td>                <td>装 tokenizer，按需 resize embedding</td></tr>
+    <tr><td>2</td><td><code>load_config()</code></td>                  <td>读 HF config，注入 rope_scaling / flash_attn 等</td></tr>
+    <tr><td>3</td><td><code>patcher.patch_config()</code></td>          <td>monkey-patch 关键 forward（如长上下文、moe）</td></tr>
+    <tr><td>4</td><td><code>AutoModelForCausalLM.from_pretrained</code></td><td>真正把权重加载到 GPU</td></tr>
+    <tr><td>5</td><td><code>patcher.patch_model()</code></td>           <td>注入 sequence_parallel、quant 钩子</td></tr>
+    <tr><td>6</td><td><code>adapter.init_adapter()</code></td>          <td>按 <code>finetuning_type</code> 挂 LoRA / freeze / full</td></tr>
+    <tr><td>7</td><td>返回 (tokenizer, model)</td>                      <td></td></tr>
+  </tbody>
+</table>
+
+<p><code>model/adapter.py</code> 是 LoRA / freeze / full 三种范式的真正实现，里面调用 PEFT 把 LoRA 挂上去。</p>
+
+<h2>13.5 数据加载链：<code>data/loader.py</code></h2>
+
+<div class="mermaid">
+flowchart LR
+  Y[YAML dataset 字段] --> Par["parser.py<br/>读 dataset_info.json"]
+  Par --> Cnv["converter.py<br/>统一成 sharegpt 格式"]
+  Cnv --> Tpl["template.py<br/>按模板拼 prompt"]
+  Tpl --> Tok["processor/<br/>tokenize + 多模态处理"]
+  Tok --> Pk["packing? neat?"]
+  Pk --> Coll["collator.py<br/>组 batch"]
+  Coll --> DL[DataLoader]
+</div>
+
+<table>
+  <thead><tr><th style="width:240px">文件</th><th>职责</th></tr></thead>
+  <tbody>
+    <tr><td><code>data/parser.py</code></td>     <td>从 <code>dataset_info.json</code> 读注册项</td></tr>
+    <tr><td><code>data/converter.py</code></td>  <td>把不同格式（alpaca / sharegpt）统一到内部 schema</td></tr>
+    <tr><td><code>data/template.py</code></td>   <td>所有模型对话模板的注册表（第 4 章重点）</td></tr>
+    <tr><td><code>data/processor/</code></td>    <td>分 stage 的 tokenize 逻辑（sft、pairwise、unsupervised 等）</td></tr>
+    <tr><td><code>data/mm_plugin.py</code></td>  <td>多模态插件（第 9 章重点）</td></tr>
+    <tr><td><code>data/collator.py</code></td>   <td>动态 padding / packing 后的 batch 组装</td></tr>
+  </tbody>
+</table>
+
+<h2>13.6 LoRA 在框架内的真实生命周期</h2>
+
+<div class="mermaid">
+flowchart TB
+  A["YAML: finetuning_type=lora,<br/>lora_rank=8, lora_target=all"]
+  A --> B["model/loader.py 加载基座<br/>(可能 4-bit 量化)"]
+  B --> C["model/adapter.py · init_adapter()"]
+  C --> D["调 peft.get_peft_model()<br/>注入 LoRA 旁支"]
+  D --> E["train/&lt;stage&gt;/workflow.py<br/>构 Trainer"]
+  E --> F["Trainer.train()"]
+  F --> G["每 save_steps 触发:<br/>只 save LoRA adapter"]
+  G --> H["训练结束:<br/>output_dir 下有 adapter_model.safetensors"]
+  H --> I["可选: llamafactory-cli export<br/>= load base + adapter, merge_and_unload(), save"]
+</div>
+
+<h2>13.7 想给 LLaMA-Factory 提 PR？建议从这些地方入手</h2>
+
+<table>
+  <thead><tr><th style="width:240px">改动类型</th><th>对应文件</th></tr></thead>
+  <tbody>
+    <tr><td>支持一个新模型 / 新模板</td>                <td><code>data/template.py</code> 加 <code>_register_template</code></td></tr>
+    <tr><td>支持新数据集格式</td>                       <td><code>data/converter.py</code> + <code>data/parser.py</code></td></tr>
+    <tr><td>新 PEFT 算法</td>                          <td><code>model/adapter.py</code> 加分支；可能要等 peft 上游先 merge</td></tr>
+    <tr><td>新训练 stage（如自定义 RL）</td>            <td>新建 <code>train/&lt;new_stage&gt;/</code> 目录，模仿现有 stage 结构</td></tr>
+    <tr><td>新 loss / 新 pref_loss</td>                <td><code>train/dpo/trainer.py · _compute_loss()</code></td></tr>
+    <tr><td>新多模态架构</td>                          <td><code>data/mm_plugin.py</code> 加 Plugin 类</td></tr>
+    <tr><td>新加速后端（如 vAttention）</td>           <td><code>third_party/</code> 加封装，<code>model/loader.py</code> 加开关</td></tr>
+    <tr><td>修复 Web UI 一个字段不更新</td>            <td><code>webui/</code></td></tr>
+  </tbody>
+</table>
+
+<h2>13.8 阅读路线总结</h2>
+
+<p>把"读完这本书"作为目标，建议这样推进：</p>
+
+<ol>
+  <li><strong>跑通最小例子</strong>（本书 ch03）：建立感觉；</li>
+  <li><strong>把 6 类 args 文件全看一遍</strong>（<code>hparams/*.py</code>）：每个字段加注释；</li>
+  <li><strong>看一份完整 stage workflow</strong>，推荐 <code>train/sft/workflow.py</code>：约 100 行，覆盖"加载 → tokenize → Trainer → save"全链；</li>
+  <li><strong>对比看 <code>train/dpo/workflow.py</code></strong>：感受 RLHF 的双模型 / value-head 差异；</li>
+  <li><strong>读一遍 <code>model/adapter.py</code></strong>：理解 LoRA / freeze / full 是怎么挂上去的；</li>
+  <li><strong>读一遍 <code>data/template.py</code></strong>：理解模板系统怎么处理新模型；</li>
+  <li><strong>动手提一个 PR</strong>（哪怕只是文档修一条），跑一遍 contribution 流程。</li>
+</ol>
+
+<h2>13.9 延伸阅读</h2>
+
+<table>
+  <thead><tr><th style="width:280px">资源</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td>GitHub <code>hiyouga/LlamaFactory</code></td>           <td>主仓库 issues / PRs</td></tr>
+    <tr><td><code>docs.llamafactory.net</code></td>                  <td>官方文档站</td></tr>
+    <tr><td>知乎专栏 hiyouga / LLaMA-Factory tag</td>                <td>作者第一手讲解</td></tr>
+    <tr><td>HuggingFace <code>transformers</code> Trainer 源码</td>  <td>本书所有 Trainer 的母类</td></tr>
+    <tr><td><code>huggingface/peft</code></td>                       <td>LoRA / DoRA 等算法本体</td></tr>
+    <tr><td><code>huggingface/trl</code></td>                        <td>DPO / KTO / PPO Trainer 上游</td></tr>
+    <tr><td><a href="../15-peft/index.html">本目录 PEFT 那本书</a></td><td>低层 LoRA 实现深读</td></tr>
+    <tr><td><a href="../12-trl/index.html">本目录 TRL 那本书</a></td>  <td>对齐算法的母库深读</td></tr>
+  </tbody>
+</table>
+
+<h2>13.10 6 类 args 的真实 file:line 锚点（升级版）</h2>
+
+<p>ch04.9 已经给过一遍；这里给"配套调用关系"的速查：</p>
+
+<table>
+  <thead><tr><th style="width:240px">符号</th><th>位置</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>ModelArguments</code></td>           <td><code>hparams/model_args.py:542</code></td>      <td>聚合 7 mixin</td></tr>
+    <tr><td><code>DataArguments</code></td>             <td><code>hparams/data_args.py:23</code></td>       <td><code>__post_init__</code> 在 line 189 自动 packing</td></tr>
+    <tr><td><code>FinetuningArguments</code></td>        <td><code>hparams/finetuning_args.py:444</code></td><td>聚合 8 mixin；<code>__post_init__</code> 在 line 560 派生 use_ref_model / lora_alpha 等</td></tr>
+    <tr><td><code>TrainingArguments</code></td>          <td><code>hparams/training_args.py:143</code></td> <td>继承 HF Seq2SeqTrainingArguments（或 USE_MCA=1 时的 Mca 版）</td></tr>
+    <tr><td><code>GeneratingArguments</code></td>        <td><code>hparams/generating_args.py:22</code></td><td><code>to_dict(obey_generation_config)</code> 在 line 70</td></tr>
+    <tr><td><code>EvaluationArguments</code></td>        <td><code>hparams/evaluation_args.py</code></td>   <td>—</td></tr>
+    <tr><td><code>get_train_args()</code></td>           <td><code>hparams/parser.py:304</code></td>        <td>YAML → 5 个 dataclass，含派生字段计算（line 512–519）</td></tr>
+    <tr><td><code>read_args()</code></td>                <td><code>hparams/parser.py:85</code></td>          <td>OmegaConf 解析 + CLI override</td></tr>
+    <tr><td><code>run_exp()</code></td>                  <td><code>train/tuner.py:139</code></td>            <td>顶层入口</td></tr>
+    <tr><td><code>_training_function()</code></td>       <td><code>train/tuner.py:68</code></td>             <td>按 stage 派发到 run_pt / run_sft / ...</td></tr>
+    <tr><td><code>export_model()</code></td>             <td><code>train/tuner.py:234</code></td>            <td>merge + 量化 + 导出</td></tr>
+  </tbody>
+</table>
+
+<h2>13.11 <code>examples/</code> 目录详解</h2>
+
+<p>仓库的 <code>examples/</code> 是<strong>读 YAML 学用法</strong>的最高密度资源。按目录列：</p>
+
+<table>
+  <thead><tr><th style="width:200px">目录</th><th>示范了什么</th><th>典型 YAML</th></tr></thead>
+  <tbody>
+    <tr><td><code>train_lora/</code></td>          <td>LoRA SFT / DPO / KTO / reward / pretrain，~32 份</td><td><code>qwen3_lora_sft.yaml</code> / <code>qwen3_lora_dpo.yaml</code> / <code>qwen3vl_lora_sft.yaml</code></td></tr>
+    <tr><td><code>train_qlora/</code></td>         <td>4-bit 量化 + LoRA（BNB / HQQ / EETQ / GPTQ / AWQ / AQLM）</td><td><code>qwen3_lora_sft_otfq.yaml</code> / <code>llama3_lora_sft_gptq.yaml</code></td></tr>
+    <tr><td><code>train_full/</code></td>          <td>全参 SFT，含 FSDP2</td><td><code>qwen3_full_sft.yaml</code> / <code>qwen3_full_sft_fsdp2.yaml</code></td></tr>
+    <tr><td><code>merge_lora/</code></td>          <td>LoRA merge / GPTQ 导出 / Ollama 包</td><td><code>qwen3_lora_sft.yaml</code>（注意是 merge 的，不是训练）</td></tr>
+    <tr><td><code>inference/</code></td>           <td>chat / api 推理</td><td><code>vllm.yaml</code> / <code>sglang.yaml</code></td></tr>
+    <tr><td><code>deepspeed/</code></td>           <td>ZeRO-0/2/3 + FP16/BF16/FP8 ds_config</td><td><code>ds_z3_config.json</code></td></tr>
+    <tr><td><code>accelerate/</code></td>          <td>HF Accelerate 配置（DDP / 设备映射）</td><td>—</td></tr>
+    <tr><td><code>extras/</code></td>              <td>GaLore / BAdam / APOLLO / Muon / LoRA+ / PiSSA / OFT / NEFTune</td><td>各算法独立 YAML</td></tr>
+    <tr><td><code>ktransformers/</code></td>       <td>CPU-GPU 混合训练 / 推理</td><td>—</td></tr>
+    <tr><td><code>megatron/</code></td>            <td>Megatron-core 后端（2025-10 新）</td><td><code>strategy: megatron</code></td></tr>
+    <tr><td><code>ascend/</code></td>              <td>华为 NPU 训练</td><td>—</td></tr>
+    <tr><td><code>v1/</code></td>                  <td>实验性 v1 架构示例</td><td>—</td></tr>
+  </tbody>
+</table>
+
+<p>新人最值得先打开的三份：<code>train_lora/qwen3_lora_sft.yaml</code> → <code>merge_lora/qwen3_lora_sft.yaml</code> → <code>train_qlora/qwen3_lora_sft_otfq.yaml</code>。这三份覆盖了 90% 的常见场景。</p>
+
+<h2>13.12 v0 vs v1 架构对比</h2>
+
+<p>仓库正在用 <code>src/llamafactory/v1/</code> 重构内部架构。<strong>v0（默认）和 v1 都共存于同一份代码</strong>，靠 <code>USE_V1</code> 环境变量切。本书所有章节讲的都是 v0；新手别动 v1。下表给"两者怎么不一样"的速查：</p>
+
+<table>
+  <thead><tr><th style="width:200px">维度</th><th>v0（默认）</th><th>v1（实验）</th></tr></thead>
+  <tbody>
+    <tr><td>启用方式</td>           <td>默认</td>                                                  <td><code>USE_V1=1</code> 或 v1/ 目录下子命令</td></tr>
+    <tr><td>架构</td>                <td>HF Trainer 子类继承链</td>                                <td><code>BaseTrainer</code> → SFT/DPO/KTO 子类，pluggable engine</td></tr>
+    <tr><td>配置入口</td>             <td><code>hparams/parser.py</code></td>                       <td>v1/config 模块</td></tr>
+    <tr><td>数据 pipeline</td>        <td>monolithic</code> data/loader.py</code></td>                <td>v1/core/data_engine.py 解耦</td></tr>
+    <tr><td>稳定性</td>               <td>★★★★★ 生产推荐</td>                                       <td>★★ 实验，接口可能变</td></tr>
+    <tr><td>是否在演进</td>           <td>只接 bugfix + 新模型 / 新方法</td>                          <td>新架构演进焦点</td></tr>
+  </tbody>
+</table>
+
+<p>读 v1 源码时不要拿 v0 的字段名去对——v1 的 BaseTrainer 抽象重写了配置层。<strong>跟踪 v1 进度</strong>：定期看 <code>src/llamafactory/v1/</code> 下的 README 和近期 PR。</p>
+
+<h2>13.13 API / WebUI / Chat 入口速查</h2>
+
+<p>本书 ch12 提了导出后部署，这里把 <strong>"代码层入口"</strong> 串起来：</p>
+
+<table>
+  <thead><tr><th style="width:200px">子命令</th><th>入口函数</th><th>关键文件</th></tr></thead>
+  <tbody>
+    <tr><td><code>train</code></td>     <td><code>tuner.run_exp()</code></td>            <td><code>train/tuner.py:139</code></td></tr>
+    <tr><td><code>chat</code></td>      <td><code>chat_model.run_chat()</code></td>      <td><code>chat/chat_model.py</code></td></tr>
+    <tr><td><code>api</code></td>       <td><code>api.run_api()</code></td>              <td><code>api/app.py</code>（FastAPI + uvicorn，默认 :8000）</td></tr>
+    <tr><td><code>export</code></td>    <td><code>tuner.export_model()</code></td>       <td><code>train/tuner.py:234</code></td></tr>
+    <tr><td><code>webui</code></td>     <td><code>interface.run_web_ui()</code></td>     <td><code>webui/interface.py</code>（Gradio，默认 :7860）</td></tr>
+    <tr><td><code>webchat</code></td>   <td><code>interface.run_web_demo()</code></td>    <td>同上</td></tr>
+    <tr><td><code>eval</code></td>      <td><code>evaluator.run_eval()</code></td>        <td><code>eval/evaluator.py</code></td></tr>
+  </tbody>
+</table>
+
+<p>API server 的关键事实：</p>
+
+<ul>
+  <li><strong>FastAPI + OpenAI 兼容</strong>：endpoints 是 <code>/v1/models / /v1/chat/completions / /v1/score/evaluation</code>；</li>
+  <li><strong>API key 鉴权</strong>：env <code>API_KEY=xxx</code> 即开 Bearer Token 校验；</li>
+  <li><strong>Lifespan</strong>：每 300s 自动 sweep GPU memory；</li>
+  <li><strong>infer_backend</strong>：HF / vLLM / SGLang 三选一，运行时切换不需要重启。</li>
+</ul>
+
+<h2>13.14 WebUI 组件清单（<code>webui/components/</code>）</h2>
+
+<table>
+  <thead><tr><th style="width:200px">组件</th><th>tab</th><th>主要功能</th></tr></thead>
+  <tbody>
+    <tr><td><code>train.py</code></td>     <td>Train</td>          <td>FinetuningArguments / TrainingArguments 表单生成，"Preview command" 出 YAML / CLI</td></tr>
+    <tr><td><code>data.py</code></td>      <td>Train / Eval</td>   <td>dataset_info.json 下拉 + 数据预览</td></tr>
+    <tr><td><code>chatbot.py</code></td>    <td>Chat</td>           <td>chat 流式界面</td></tr>
+    <tr><td><code>infer.py</code></td>     <td>Chat</td>           <td>infer_backend 切换（HF / vLLM / SGLang）</td></tr>
+    <tr><td><code>eval.py</code></td>      <td>Evaluate</td>       <td>MMLU / CEval / CMMLU 跑分 UI</td></tr>
+    <tr><td><code>export.py</code></td>    <td>Export</td>         <td>merge / quantize / Ollama 导出 UI</td></tr>
+    <tr><td><code>top.py</code></td>       <td>顶部</td>            <td>语言切换（en / zh / ru / ko / ja）</td></tr>
+    <tr><td><code>footer.py</code></td>    <td>底部</td>            <td>版本 / license</td></tr>
+  </tbody>
+</table>
+
+<p>WebUI 的<strong>哲学</strong>：UI 表单 → 内部生成 YAML / 命令 → subprocess 调 CLI。所以"WebUI 能做的，CLI 都能做"。差异仅在<strong>方便度</strong>。</p>
+
+<h2>13.15 跟着测试读 API</h2>
+
+<table>
+  <thead><tr><th style="width:340px">测试</th><th>示范了什么</th></tr></thead>
+  <tbody>
+    <tr><td><code>tests/data/test_template.py</code></td>          <td>template 注册 + encode_oneturn / encode_multiturn</td></tr>
+    <tr><td><code>tests/data/test_processor.py</code></td>         <td>SupervisedDatasetProcessor / PairwiseDatasetProcessor</td></tr>
+    <tr><td><code>tests/data/test_collator.py</code></td>          <td>4D attention mask collator</td></tr>
+    <tr><td><code>tests/model/test_adapter.py</code></td>          <td>init_adapter 四条路径</td></tr>
+    <tr><td><code>tests/model/test_patcher.py</code></td>          <td>各 model-specific patch</td></tr>
+    <tr><td><code>tests/eval/test_eval.py</code></td>              <td>MMLU 评测最小例</td></tr>
+    <tr><td><code>tests_v1/</code></td>                             <td>v1 架构的全部 tests，结构和 v0 不同</td></tr>
+  </tbody>
+</table>
+
+<div class="callout tip">
+  <span class="label">恭喜</span>
+  到这里你已经读完了 LLaMA-Factory 中文 tutorial 的全部 13 章。
+  剩下的就是<strong>用它，在用的过程中持续读源码 / 提 issue / 提 PR</strong>。
+  本书在浅克隆的 <code>commit 01398eb18dd4</code> 上是精确的；若你升级了仓库，记得对照 CHANGELOG。
+</div>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch12.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">模型导出：merge、量化、推理服务</div>
+  </a>
+  <span></span>
+</div>
+</main>
+</div>
+</body>
+</html>

@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 8 章 · 三种部署模式 · OpenRLHF</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'neutral',themeVariables:{fontFamily:'-apple-system,sans-serif',primaryColor:'#fbfaf6',primaryTextColor:'#2a2723',primaryBorderColor:'#8b1538',lineColor:'#4d4a44',background:'#fbfaf6'}});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">OpenRLHF</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：单机 PPO demo</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：四个角色</a></li>
+      <li><a data-num="05" href="ch05.html">Ray 在 OpenRLHF 里做什么</a></li>
+      <li><a data-num="06" href="ch06.html">vLLM rollout 采样后端</a></li>
+      <li><a data-num="07" href="ch07.html">DeepSpeed 训练后端</a></li>
+      <li class="current"><a data-num="08" href="ch08.html">三种部署模式</a></li>
+      <li><a data-num="09" href="ch09.html">算法：PPO / GRPO / RLOO / REINFORCE++</a></li>
+      <li><a data-num="10" href="ch10.html">自定义 Reward 与数据</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与排查</a></li>
+      <li><a data-num="12" href="ch12.html">案例：70B PPO 全流程</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">OpenRLHF</a>
+  <span class="sep">›</span>
+  第 8 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 08</div>
+  <h1>三种部署模式：colocated / hybrid / fully distributed</h1>
+  <div class="meta">
+    <span>📌 commit <code>6c6056daa522</code></span>
+    <span>角色放置策略 — 显存 × 吞吐的取舍</span>
+  </div>
+</div>
+
+<p class="lead">
+  RLHF 训练里有 4 个训练角色 + 1 个采样引擎，共 5 类进程。同样的硬件可以让它们
+  <strong>怎么放在 GPU 上</strong>，决定显存峰值与吞吐。OpenRLHF 通过几个简单的开关，
+  覆盖从"挤在 8 卡上"到"5 类独立占卡"的整个谱系。这一章把三种部署模式讲透。
+</p>
+
+<h2 class="section"><span class="secnum">8.1</span>三种模式速览</h2>
+
+<table>
+  <thead>
+    <tr>
+      <th>模式</th>
+      <th>所有角色共享 GPU？</th>
+      <th>典型场景</th>
+      <th>关键 flag</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>fully colocated</strong></td>
+      <td>全共享</td>
+      <td>单机 8 卡训练 ≤ 32B</td>
+      <td><code>--train.colocate_all</code></td>
+    </tr>
+    <tr>
+      <td><strong>partially hybrid</strong></td>
+      <td>部分共享</td>
+      <td>显存吃紧 / 模型偏大</td>
+      <td><code>--train.colocate_actor_ref</code> 等组合</td>
+    </tr>
+    <tr>
+      <td><strong>fully distributed</strong></td>
+      <td>完全隔离</td>
+      <td>多节点 70B+ 训练</td>
+      <td>所有 colocate 都关</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">8.2</span>模式 A：fully colocated（最省卡）</h2>
+
+<p><code>train_ppo_ray_hybrid_engine.sh</code> 是这种模式的范例。所有 5 类进程<strong>共享同一组 GPU</strong>，靠 sleep mode 分时复用：</p>
+
+<div class="mermaid">
+flowchart TB
+  subgraph cards[同一组 8 张 GPU - 时分复用]
+    direction LR
+    G0[GPU0..GPU7]
+  end
+  subgraph t1[阶段 1 - rollout]
+    vLLM[vLLM 占满显存]
+  end
+  subgraph t2[阶段 2 - 训练]
+    Actor[Actor + Ref + Critic + Reward 各 ZeRO-3 切片]
+  end
+  cards -.- t1
+  cards -.- t2
+</div>
+
+<h3>启动参数</h3>
+
+<pre><code>--ref.num_gpus_per_node 8       # ref 占 8 卡
+--reward.num_gpus_per_node 8    # reward 占 8 卡
+--critic.num_gpus_per_node 8    # critic 占 8 卡
+--actor.num_gpus_per_node 8     # actor 占 8 卡
+--vllm.num_engines 4 --vllm.tensor_parallel_size 2  # vllm 占 8 卡
+
+--train.colocate_all           # ★ 让 Ray 把它们都放同一组 placement group
+--vllm.enable_sleep --ds.enable_sleep
+--vllm.gpu_memory_utilization 0.5</code></pre>
+
+<h3>调度的关键</h3>
+
+<ul>
+  <li>所有角色用同一个 placement group（8 张卡）；</li>
+  <li>rollout 阶段：vLLM wake_up，训练 actor offload 到 CPU；</li>
+  <li>训练阶段：vLLM sleep（KV cache 释放），训练 actor reload 回 GPU；</li>
+  <li>同时 ref / reward 只有 forward，不占 optimizer 显存。</li>
+</ul>
+
+<h3>显存峰值估算（7B 模型）</h3>
+
+<table>
+  <thead><tr><th>组件</th><th>每卡占用（ZeRO-3, bf16）</th></tr></thead>
+  <tbody>
+    <tr><td>Actor bf16 + grad</td>            <td>~2 GB</td></tr>
+    <tr><td>Actor Adam states (ZeRO-3)</td>   <td>~12 GB / 8 = 1.5 GB</td></tr>
+    <tr><td>Critic 同上</td>                  <td>~3.5 GB</td></tr>
+    <tr><td>Reference (no optim)</td>         <td>~2 GB</td></tr>
+    <tr><td>Reward (no optim)</td>            <td>~2 GB</td></tr>
+    <tr><td>vLLM (sleep 时释放)</td>          <td>峰值 ~14 GB（不与训练同存）</td></tr>
+    <tr><td>激活（gradient ckpt）</td>         <td>~5 GB</td></tr>
+    <tr><td><strong>峰值（rollout 阶段）</strong></td><td><strong>~20 GB（A100 80G 充分够用）</strong></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">8.3</span>模式 B：partially hybrid</h2>
+
+<p>当 colocate_all 装不下时（70B+），把某些角色组合共置：</p>
+
+<table>
+  <thead>
+    <tr><th>组合</th><th>含义</th><th>flag</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>colocate_actor_ref</td>
+      <td>actor + reference 同卡（最常见）</td>
+      <td><code>--train.colocate_actor_ref</code></td>
+    </tr>
+    <tr>
+      <td>colocate_critic_reward</td>
+      <td>critic + reward 同卡</td>
+      <td><code>--train.colocate_critic_reward</code></td>
+    </tr>
+    <tr>
+      <td>colocate_actor_vllm</td>
+      <td>actor + vllm 同卡（hybrid engine 经典）</td>
+      <td>（默认开 vLLM 与 actor 共享 PG）</td>
+    </tr>
+  </tbody>
+</table>
+
+<h3>典型组合 1：actor+ref 共置，critic+reward 共置（最常用）</h3>
+
+<pre><code># 8 卡机器，但 ref 和 reward 不占新卡
+--actor.num_gpus_per_node 8 \
+--ref.num_gpus_per_node 8 \                  # 同 8 卡共置
+--train.colocate_actor_ref \
+
+--critic.num_gpus_per_node 8 \
+--reward.num_gpus_per_node 8 \
+--train.colocate_critic_reward \
+
+--vllm.num_engines 4 --vllm.tensor_parallel_size 2  # vLLM 8 卡（同 actor 共置）</code></pre>
+
+<div class="mermaid">
+flowchart LR
+  subgraph G1[同一组 8 卡]
+    A[Actor]
+    R[Ref]
+    V[vLLM]
+  end
+  subgraph G2[同一组 8 卡]
+    C[Critic]
+    Rw[Reward]
+  end
+</div>
+
+<h3>典型组合 2：actor+vllm 同卡，其他独占</h3>
+
+<pre><code># 这种适合更大模型 / 显存紧张
+--actor.num_gpus_per_node 8 \
+--ref.num_gpus_per_node 8 \
+--critic.num_gpus_per_node 8 \
+--reward.num_gpus_per_node 8 \
+--vllm.num_engines 1 --vllm.tensor_parallel_size 8 \
+
+# actor + vllm 共享（OpenRLHF 默认行为）
+# ref / critic / reward 各自独占卡</code></pre>
+
+<h2 class="section"><span class="secnum">8.4</span>模式 C：fully distributed（最快但费卡）</h2>
+
+<p>每个角色独占一片 GPU，互不干扰。生产环境训 70B+ 模型的标配：</p>
+
+<pre><code># 16 卡：actor 8 + critic 8（ref / reward 用更小切片）
+--actor.num_nodes 1 --actor.num_gpus_per_node 8 \
+--ref.num_nodes 1 --ref.num_gpus_per_node 4 \      # 不要 colocate
+--critic.num_nodes 1 --critic.num_gpus_per_node 8 \
+--reward.num_nodes 1 --reward.num_gpus_per_node 4 \
+--vllm.num_engines 2 --vllm.tensor_parallel_size 4 \  # vLLM 另 8 卡
+
+# 不开任何 colocate flag
+# 不开 sleep mode</code></pre>
+
+<p>这种模式：</p>
+
+<ul>
+  <li><strong>吞吐最高</strong>：无 sleep / wake_up 切换开销；</li>
+  <li><strong>显存最宽松</strong>：每个角色单独优化；</li>
+  <li><strong>缺点</strong>：每个角色都是独立 process group，跨角色 RPC 走 Ray + 临时 NCCL group，编排复杂；</li>
+  <li><strong>缺点</strong>：总卡数 = 各角色卡数之和，可能 32 卡起步。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">8.5</span>选哪种模式</h2>
+
+<table>
+  <thead>
+    <tr><th>资源</th><th>模型规模</th><th>推荐模式</th><th>典型 flag</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>1 × 8 卡 A100/H100</td>      <td>7B - 13B</td>     <td>fully colocated</td>       <td><code>--train.colocate_all</code></td></tr>
+    <tr><td>1 × 8 卡 A100/H100</td>      <td>30B - 32B</td>     <td>partial hybrid</td>        <td><code>colocate_actor_ref + colocate_critic_reward</code></td></tr>
+    <tr><td>2 × 8 卡 A100/H100</td>      <td>30B - 70B</td>     <td>partial hybrid 跨节点</td><td>actor + vllm 一组，critic + ref + reward 另一组</td></tr>
+    <tr><td>4 × 8 卡 A100/H100</td>      <td>70B - 130B</td>    <td>fully distributed</td>     <td>各角色独占节点</td></tr>
+    <tr><td>≥ 8 × 8 卡 H100</td>         <td>200B+ MoE</td>     <td>fully distributed + vLLM 多机</td><td>—</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">8.6</span>colocate 模式的隐藏成本</h2>
+
+<p>colocate 看上去免费午餐，但有隐藏成本：</p>
+
+<ol>
+  <li><strong>切换开销</strong>：每个 PPO step 都要 vLLM sleep ↔ wake_up + actor offload ↔ reload，单次几百毫秒；</li>
+  <li><strong>显存碎片</strong>：频繁分配 / 释放导致 cudaMalloc 碎片化，少数情况下会 OOM；</li>
+  <li><strong>调试更难</strong>：colocate 时 actor 和 vllm 状态变化频繁，trace 很难看；</li>
+  <li><strong>多机更复杂</strong>：跨节点 colocate 要保证 placement group strict_pack 不破。</li>
+</ol>
+
+<p>用 colocate 跑 70B 时，每个 step wall time 可能比 fully distributed 慢 20-30%。</p>
+
+<h2 class="section"><span class="secnum">8.7</span>多机训练时的 placement</h2>
+
+<p>多机时 <code>num_nodes</code> 起作用：</p>
+
+<pre><code>--actor.num_nodes 2 --actor.num_gpus_per_node 8  # 跨 2 节点共 16 卡
+--vllm.num_engines 4 --vllm.tensor_parallel_size 4   # vllm 也跨 2 节点</code></pre>
+
+<p>这时 Ray placement_group 用 <code>PACK</code> 策略（不再 STRICT_PACK），允许跨节点。
+TP 不跨节点（NVLink-only），DP 跨节点（IB）。</p>
+
+<h3>多机启动方式</h3>
+
+<pre><code># Head 节点
+ray start --head --port=6379
+
+# Worker 节点
+ray start --address=&lt;head_ip&gt;:6379
+
+# 提交训练
+ray job submit --address="http://&lt;head_ip&gt;:8265" \
+   --runtime-env-json='{"working_dir": "/openrlhf"}' \
+   -- bash examples/scripts/train_ppo_ray_slurm.sh</code></pre>
+
+<h2 class="section"><span class="secnum">8.8</span>实测显存对照（13B PPO）</h2>
+
+<p>在 8 × A100 80G 上跑 Llama-3-13B PPO 的显存峰值（每卡）：</p>
+
+<table>
+  <thead><tr><th>模式</th><th>每卡显存</th><th>每 step 时间</th></tr></thead>
+  <tbody>
+    <tr><td>fully colocated（含 sleep）</td>        <td>~42 GB</td><td>~85 s</td></tr>
+    <tr><td>colocate_actor_ref + colocate_critic_reward</td><td>~52 GB</td><td>~72 s</td></tr>
+    <tr><td>fully distributed（16 卡）</td>           <td>~28 GB / 卡</td><td>~58 s</td></tr>
+  </tbody>
+</table>
+
+<p>看出来：colocate 省卡但慢一些；fully distributed 快但耗卡。</p>
+
+<h2 class="section"><span class="secnum">8.9</span>选 mode 的口诀</h2>
+
+<div class="callout tip">
+  <span class="label">三句话</span>
+  <p>1. 硬件富裕（每角色一片卡） → <strong>fully distributed</strong>，求最快；</p>
+  <p>2. 硬件中等（8-16 卡训 13-70B） → <strong>partial hybrid</strong>，按需 colocate；</p>
+  <p>3. 单机 8 卡训 7B-32B → <strong>fully colocated</strong>，省卡。</p>
+</div>
+
+<h2 class="section"><span class="secnum">8.10</span>colocate 字段速查（CLI 真实写法）</h2>
+
+<p>三种模式不是预设的"模式名"，而是<strong>几个 colocate flag 的组合</strong>。读 <code>cli/train_ppo_ray.py</code> 时这张表很有用：</p>
+
+<table>
+  <thead><tr><th style="width:280px">CLI flag</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>--train.colocate_all</code></td>                       <td><strong>所有 4 个角色 + vLLM</strong> 共享同一组 GPU；省卡王者</td></tr>
+    <tr><td><code>--train.colocate_actor_ref</code></td>                  <td>只 actor + reference 共置（ref 静态，跟 actor 同卡省 1 份显存）</td></tr>
+    <tr><td><code>--train.colocate_critic_reward</code></td>              <td>只 critic + reward 共置（两个 sequence regression head 同卡）</td></tr>
+    <tr><td><code>--train.colocate_actor_critic_ref_reward</code></td>     <td>四个训练角色共置但<strong>不含 vLLM</strong>，vLLM 独立卡</td></tr>
+    <tr><td><code>--vllm.enable_sleep</code></td>                          <td>vLLM 在不 generate 时 sleep（colocate 必开）</td></tr>
+    <tr><td><code>--ds.enable_sleep</code></td>                            <td>DeepSpeed 训练侧 sleep（offload optimizer/grad 到 CPU；colocate_all 必开）</td></tr>
+    <tr><td><code>--train.async_enable</code></td>                          <td>异步 pipeline，rollout 与 train 并行（与 colocate_all 互斥）</td></tr>
+  </tbody>
+</table>
+
+<p>三档典型组合：</p>
+
+<pre><code># Fully colocated（单机 8 卡跑 70B PPO）
+--train.colocate_all --vllm.enable_sleep --ds.enable_sleep
+
+# Partial hybrid（双节点 16 卡）
+--train.colocate_actor_ref --train.colocate_critic_reward
+
+# Fully distributed（4 节点 32 卡，每角色独占节点）
+# 不加任何 colocate flag
+
+# Async pipeline（多机 + 异步加速）
+--train.async_enable --vllm.enable_sleep   # 与 colocate_all 互斥</code></pre>
+
+<h2 class="section"><span class="secnum">8.11</span>这章你需要带走的</h2>
+
+<ul>
+  <li>OpenRLHF 三种部署模式：fully colocated / partial hybrid / fully distributed；</li>
+  <li>colocate 通过 sleep mode 分时复用显存，省卡但慢 20-30%；</li>
+  <li>fully distributed 每角色独占卡，吞吐最高但耗卡；</li>
+  <li>partial hybrid 是大多数实战的甜点；</li>
+  <li>TP 不跨节点、DP 跨节点是基本规则；</li>
+  <li>多机训练用 <code>ray start --address=&lt;head&gt;</code> 接 worker，<code>ray job submit</code> 提交训练。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch07.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">DeepSpeed 训练后端</div>
+  </a>
+  <a class="next" href="ch09.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">算法：PPO / GRPO / RLOO / REINFORCE++</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

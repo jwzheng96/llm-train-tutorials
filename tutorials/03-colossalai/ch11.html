@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 11 章 · 调试与常见错误 · ColossalAI</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">ColossalAI</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手:单卡到 8 卡</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念</a></li>
+      <li><a data-num="05" href="ch05.html">Gemini 异构显存</a></li>
+      <li><a data-num="06" href="ch06.html">HybridParallelPlugin</a></li>
+      <li><a data-num="07" href="ch07.html">ShardFormer 自动切模型</a></li>
+      <li><a data-num="08" href="ch08.html">实战:Colossal-LLaMA 中文增强</a></li>
+      <li><a data-num="09" href="ch09.html">实战:ColossalChat RLHF</a></li>
+      <li><a data-num="10" href="ch10.html">性能优化</a></li>
+      <li class="current"><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+      <li><a data-num="12" href="ch12.html">Checkpoint 与 HF 互转</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读与生态</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">ColossalAI</a>
+  <span class="sep">›</span>
+  第 11 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 11</div>
+  <h1>调试与常见错误</h1>
+  <div class="meta">
+    <span>📌 commit <code>4f9953be335e</code></span>
+    <span>从启动失败、OOM、NaN、NCCL hang 到 checkpoint 加载错的清单</span>
+  </div>
+</div>
+
+<p class="lead">
+  分布式训练大半时间都是在调环境和处理诡异问题。本章汇总在 ColossalAI 上踩过的高频坑、定位思路和处理方法。
+</p>
+
+<h2 class="section"><span class="secnum">11.1</span>启动类问题</h2>
+
+<table>
+  <thead><tr><th style="width:240px">现象</th><th>原因</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr>
+      <td><code>RuntimeError: CUDA error: invalid device ordinal</code></td>
+      <td><code>CUDA_VISIBLE_DEVICES</code> 与 <code>--nproc_per_node</code> 不一致</td>
+      <td>对齐：8 个 GPU 就两者都设 8</td>
+    </tr>
+    <tr>
+      <td><code>colossalai run</code> 卡 init 不动</td>
+      <td>master_port 被占；或 NCCL 网络无法选出</td>
+      <td>换端口；<code>export NCCL_SOCKET_IFNAME=eth0</code></td>
+    </tr>
+    <tr>
+      <td><code>BUILD_EXT</code> 编译失败</td>
+      <td>CUDA / gcc / torch 版本不匹配</td>
+      <td>看 <code>op_builder/builder.py</code> 报错；优先用 nightly wheel</td>
+    </tr>
+    <tr>
+      <td><code>ImportError: libcudart.so.12</code></td>
+      <td>CUDA toolkit 与 torch 编译期版本不一致</td>
+      <td><code>conda install cudatoolkit=12.1</code> 或换 torch 版</td>
+    </tr>
+    <tr>
+      <td>多机时 worker 0 启动后立刻退出</td>
+      <td><code>MASTER_ADDR</code> 写成了主机自身的 hostname</td>
+      <td>用 worker 0 的实际 IP；防火墙开端口</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.2</span>OOM</h2>
+
+<p>看到 <code>torch.OutOfMemoryError: CUDA out of memory</code>，先看是哪个阶段：</p>
+
+<ul>
+  <li><strong>第 0 步就 OOM</strong>：模型本身没装下 → 加 TP / 加 Gemini offload；</li>
+  <li><strong>第 1 步 OOM</strong>：activation 太大 → 开 gradient_checkpoint；</li>
+  <li><strong>第 N 步突然 OOM</strong>：内存碎片或泄漏 → <code>torch.cuda.empty_cache()</code> 看是否复发；</li>
+  <li><strong>Generate 时 OOM</strong>（PPO 场景）：kv cache 太大 → 降 max_new_tokens 或开 PagedAttention。</li>
+</ul>
+
+<h3>快速降显存清单</h3>
+
+<ol>
+  <li>开 bf16；</li>
+  <li>开 gradient_checkpointing_ratio=0.5；</li>
+  <li>降 micro_batch_size，开梯度累积；</li>
+  <li>开 ZeRO-2 / ZeRO-1；</li>
+  <li>开 Gemini + offload_optim_frac=1.0；</li>
+  <li>加 TP。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">11.3</span>NaN / loss spike</h2>
+
+<table>
+  <thead><tr><th style="width:200px">出现位置</th><th>常见原因</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>第 0–1 步就 NaN</td>
+        <td>fp16 的 initial_scale 太大；或数据中有特殊 token</td>
+        <td>换 bf16；或 initial_scale 降到 2^10</td></tr>
+    <tr><td>训到中途突然 NaN</td>
+        <td>lr 过高；或某 batch 数据异常</td>
+        <td>降 lr 一半重试；保存复现 batch；开 anomaly detection</td></tr>
+    <tr><td>反向后 weight 包含 NaN</td>
+        <td>grad clip 没生效，或 reduce 中数值越界</td>
+        <td><code>torch.nn.utils.clip_grad_norm_(params, 1.0)</code></td></tr>
+    <tr><td>load checkpoint 后 NaN</td>
+        <td>ckpt 是用不同 TP/PP shard 保存的；加载时切法不一致</td>
+        <td>用 <code>booster.load_model</code> 而不是 <code>model.load_state_dict</code></td></tr>
+  </tbody>
+</table>
+
+<p>定位 NaN 来源的小工具：</p>
+
+<pre><code>torch.autograd.set_detect_anomaly(True)   # backward 时自动定位
+# 或自己挂 hook
+for name, p in model.named_parameters():
+    p.register_hook(lambda g, n=name: print(n, g.isnan().any().item()))</code></pre>
+
+<h2 class="section"><span class="secnum">11.4</span>NCCL hang / 死锁</h2>
+
+<p>多卡训练里最难调的就是 NCCL hang——程序不报错，就是不动了。常见原因：</p>
+
+<table>
+  <thead><tr><th>现象</th><th>原因</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>部分 rank stuck 在 backward</td>
+        <td>不同 rank 走了不同 branch（if rank == 0 ...）</td>
+        <td>确保所有 rank 走相同 graph；通信前同步</td></tr>
+    <tr><td>每隔 N step hang 一次</td>
+        <td>data loader 给不同 rank 不同长度的 batch（导致 micro_batch 数不一致）</td>
+        <td>用 packing；或 attention_mask 对齐</td></tr>
+    <tr><td>多机时启动后无任何输出 hang</td>
+        <td>IB 网络段路由错；NCCL 走 socket fallback 但端口不通</td>
+        <td><code>NCCL_DEBUG=INFO</code> 看选了哪条网卡</td></tr>
+    <tr><td>save_checkpoint 时 hang</td>
+        <td>某些 rank 没参与 save 但其他 rank 在等</td>
+        <td>用 booster API（自带 barrier）</td></tr>
+  </tbody>
+</table>
+
+<p>调试 NCCL：</p>
+
+<pre><code>export NCCL_DEBUG=INFO            # 详细日志
+export NCCL_DEBUG_SUBSYS=ALL
+export NCCL_ASYNC_ERROR_HANDLING=1   # hang 一定时间后抛错而不是死等
+export TORCH_NCCL_BLOCKING_WAIT=1   # PyTorch 端等待时也抛错
+export TORCH_DISTRIBUTED_DEBUG=DETAIL</code></pre>
+
+<h2 class="section"><span class="secnum">11.5</span>plugin 特定的坑</h2>
+
+<h3>Gemini</h3>
+<ul>
+  <li><strong>第 0 步 OOM</strong>：chunk 太大；调小 <code>search_range_m</code> 到 64；</li>
+  <li><strong>save 后再 load 报 chunk size mismatch</strong>：必须用同样的 <code>chunk_config_dict</code> 加载；</li>
+  <li><strong>CPU OOM</strong>：<code>offload_optim_frac=1</code> 占满 RAM；降到 0.5。</li>
+</ul>
+
+<h3>HybridParallel</h3>
+<ul>
+  <li><strong>tp_size 不整除 num_heads</strong>：报 assertion；调整 tp_size 或换模型；</li>
+  <li><strong>num_microbatches 太少导致 PP 气泡占满</strong>：micro_batch 数应 ≥ 4 × pp_size；</li>
+  <li><strong>save ckpt 后用 transformers 加载失败</strong>：用 <code>sharded_strategy='hf'</code>。</li>
+</ul>
+
+<h3>LowLevelZero</h3>
+<ul>
+  <li><strong>cpu_offload 后训练巨慢</strong>：Optimizer 在 CPU 上 step；考虑用 Gemini 的 HybridAdam；</li>
+  <li><strong>stage=2 时显存仍很高</strong>：activation 没切；考虑 grad ckpt 或加 TP。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">11.6</span>性能类问题</h2>
+
+<table>
+  <thead><tr><th style="width:240px">现象</th><th>定位</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>GPU 利用率（nvidia-smi）只有 40-50%</td>
+        <td>data loader 喂不上</td>
+        <td>加 num_workers；用 packing；用 streaming dataset</td></tr>
+    <tr><td>第一个 step 慢，后续正常</td>
+        <td>JIT / fused kernel 第一次 compile</td>
+        <td>warmup 一两步丢掉</td></tr>
+    <tr><td>某些 step 偶尔慢 5×</td>
+        <td>data loader prefetch 用完；或 save_ckpt 触发</td>
+        <td>调 prefetch_factor；async save</td></tr>
+    <tr><td>多机比单机慢得多</td>
+        <td>跨机带宽 &lt;&lt; NVLink</td>
+        <td>减 tp_size、多用 PP；或 IB 网络</td></tr>
+    <tr><td>开了 gradient_checkpoint 反而变慢</td>
+        <td>显存已经够，重算白白浪费</td>
+        <td>把 ratio 降到 0 或关掉</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.7</span>checkpoint 加载问题</h2>
+
+<table>
+  <thead><tr><th style="width:260px">现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>"state_dict has missing keys"</td>
+        <td>说明 ckpt 是 PEFT/LoRA 增量；先 load base 再 load lora</td></tr>
+    <tr><td>切 TP 后加载 1-TP 的 ckpt 报 shape mismatch</td>
+        <td>用 <code>booster.load_model(model, ckpt_path)</code>，框架会自动 re-shard</td></tr>
+    <tr><td>HF 转 Colossal 后 loss 异常</td>
+        <td>q_proj/k_proj/v_proj 的 fused 顺序错；用官方转换脚本</td></tr>
+    <tr><td>ZeRO-3 切的 ckpt 在单卡 inference 加载失败</td>
+        <td>先 <code>booster.save_model(shard=False)</code> 合并成单文件</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.8</span>定位思路（通用）</h2>
+
+<ol>
+  <li><strong>先单卡跑通</strong>：去掉 colossalai run，用 python 直接跑（plugin 选 TorchDDP），看是否能跑；</li>
+  <li><strong>再两卡跑通</strong>：先 TP=2，再加 PP；</li>
+  <li><strong>对比已知 baseline</strong>：跑官方 example 验证 ColossalAI 装对了；</li>
+  <li><strong>开 verbose</strong>：<code>COLOSSALAI_LOG_LEVEL=DEBUG NCCL_DEBUG=INFO</code>；</li>
+  <li><strong>压力测试隔离</strong>：去掉 fused / flash / ckpt 等开关，最朴素 plugin 跑，逐个加回；</li>
+  <li><strong>读源码报错位置</strong>：ColossalAI 注释还算友善，多半能在 Plugin/__init__ 里找到原因。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">11.9</span>这章你需要带走的</h2>
+
+<ul>
+  <li>OOM 优先按 6 步降显存清单走；</li>
+  <li>NaN 优先换 bf16 + clip_grad_norm；</li>
+  <li>NCCL hang 必看 <code>NCCL_DEBUG=INFO</code> + 检查 if-else 分支是否所有 rank 一致；</li>
+  <li>ckpt 加载尽量用 <code>booster.load_model</code> 而不是 PyTorch 原生 API；</li>
+  <li>跑不通先回退到 TorchDDP plugin 验证 ColossalAI 安装；</li>
+  <li>开 <code>TORCH_DISTRIBUTED_DEBUG=DETAIL</code> 是分布式调试的标配。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch10.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">性能优化</div>
+  </a>
+  <a class="next" href="ch12.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">Checkpoint 与 HF 互转</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

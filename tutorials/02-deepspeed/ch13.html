@@ -1,0 +1,423 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 13 章 · 源码导读 · DeepSpeed</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({
+  startOnLoad: true,
+  theme: 'neutral',
+  themeVariables: {
+    fontFamily: '-apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", sans-serif',
+    fontSize: '14px',
+    primaryColor: '#fbfaf6',
+    primaryTextColor: '#2a2723',
+    primaryBorderColor: '#8b1538',
+    lineColor: '#4d4a44',
+    secondaryColor: '#f3f1e8',
+    tertiaryColor: '#e9e6d9',
+    background: '#fbfaf6',
+    mainBkg: '#fbfaf6',
+    secondBkg: '#f3f1e8',
+    tertiaryTextColor: '#2a2723',
+    nodeBorder: '#c2bea9',
+    clusterBkg: '#f6f4eb',
+    clusterBorder: '#d6d3c4',
+    titleColor: '#8b1538',
+    edgeLabelBackground: '#fbfaf6',
+    textColor: '#2a2723'
+  },
+  flowchart: { htmlLabels: true, curve: 'basis' }
+});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">DeepSpeed</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与版本矩阵</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：第一次跑通 DeepSpeed</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：DeepSpeedEngine 与初始化流程</a></li>
+      <li><a data-num="05" href="ch05.html">ZeRO 三阶段拆解：到底分了什么、什么时候 all-…</a></li>
+      <li><a data-num="06" href="ch06.html">Offload：CPU / NVMe 卸载的代价与收益</a></li>
+      <li><a data-num="07" href="ch07.html">DeepSpeed config 全字段词典</a></li>
+      <li><a data-num="08" href="ch08.html">与 HuggingFace Trainer 集成的源码…</a></li>
+      <li><a data-num="09" href="ch09.html">Pipeline 引擎 / 3D 并行 / MoE</a></li>
+      <li><a data-num="10" href="ch10.html">DeepSpeed-Inference 与 DeepS…</a></li>
+      <li><a data-num="11" href="ch11.html">性能调优：bucket size / overlap …</a></li>
+      <li><a data-num="12" href="ch12.html">常见错误与解决：cpu_adam、stage 3 ha…</a></li>
+      <li class="current"><a data-num="13" href="ch13.html">源码导读：从 deepspeed.initialize…</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">DeepSpeed</a>
+  <span class="sep">›</span>
+  第 13 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 13</div>
+  <h1>源码导读：从 deepspeed.initialize() 开始</h1>
+  <div class="meta"><span>📌 所有路径基于 deepspeedai/DeepSpeed · commit 510ebe58e4e4 。 目标：读完之后你 给 DeepSpeed 提 PR 时知道改哪个文件 。</span></div>
+</div>
+
+<h2>13.1 顶层目录地图</h2>
+
+<pre><code>DeepSpeed/
+├── deepspeed/                       ← Python 主代码（本章重点）
+│   ├── __init__.py                  入口，导出 initialize / init_inference / tp_model_init
+│   ├── runtime/                     训练 runtime
+│   │   ├── engine.py                DeepSpeedEngine（forward / backward / step / save）
+│   │   ├── config.py                顶层 ds_config 解析
+│   │   ├── bf16_optimizer.py        BF16 wrapper（loss scaling、master fp32）
+│   │   ├── fp16/                    FP16 dynamic loss scaler
+│   │   ├── zero/                    ZeRO 全套（stage_1_and_2.py、stage3.py、partitioned_param_coordinator.py、parameter_offload.py、offload_config.py、muon/）
+│   │   ├── pipe/                    Pipeline 训练引擎（engine.py、schedule.py、topology.py、p2p.py）
+│   │   ├── tensor_parallel/         DS 原生 TP（与 Megatron 互操作）
+│   │   ├── sequence_parallel/       序列并行（Ulysses）
+│   │   ├── comm/                    通信原语包装
+│   │   ├── superoffload/            2026-03 SuperOffload
+│   │   ├── zenflow/                 2025-10 选择性梯度更新
+│   │   ├── domino/                  2024-11 异步 TP
+│   │   ├── data_pipeline/           data efficiency / curriculum
+│   │   ├── hybrid_engine.py         DS-Chat / RLHF 用
+│   │   └── activation_checkpointing/
+│   ├── inference/                   推理 runtime（v1 engine.py、v2/）
+│   ├── ops/                         Python 封装的 fused op（adam / lamb / lion / muon / quantizer）
+│   ├── moe/                         layer.py / sharded_moe.py / experts.py
+│   ├── nvme/                        NVMe IO
+│   ├── pipe/                        PipelineModule / LayerSpec 公开入口
+│   ├── launcher/                    deepspeed CLI 启动器
+│   ├── module_inject/               推理 kernel 替换（auto_tp.py、replace_policy.py）
+│   ├── monitor/                     TensorBoard / WandB / CSV / Comet
+│   ├── compression/                 量化 / 剪枝 / 蒸馏
+│   ├── elasticity/                  弹性扩缩容
+│   ├── compile/                     2025-04 DeepCompile（torch.compile 集成）
+│   ├── sequence/                    Ulysses + ALST（fpdt_layer.py、auto_sp.py）
+│   ├── checkpoint/                  shard 合并 / universal checkpoint
+│   ├── linear/                      TP 化的 Linear
+│   ├── autotuning/                  config 自动搜索
+│   ├── utils/                       工具（含 zero_to_fp32.py 转换脚本）
+│   └── ...
+├── op_builder/                      C++/CUDA op 编译规则（每个 op 一个 .py）
+├── csrc/                            CUDA / C++ 源码
+├── tests/                           单元测试（unit/runtime/zero/ 是读懂 ZeRO 的好入口）
+├── docs/                            API doc 源码
+├── benchmarks/                      性能基准
+├── blogs/                           官方博客（很多技术细节藏在这里）
+├── docker/                          Dockerfile
+├── requirements/                    各组依赖
+└── setup.py                         package + ds_report 入口</code></pre>
+
+<h2>13.2 三条主线代码</h2>
+
+<table>
+  <thead><tr><th style="width:240px">主线</th><th>核心文件</th></tr></thead>
+  <tbody>
+    <tr><td><strong>训练初始化</strong></td>     <td><code>deepspeed/__init__.py · initialize()</code> → <code>runtime/engine.py</code></td></tr>
+    <tr><td><strong>ZeRO 分片</strong></td>       <td><code>runtime/zero/stage_1_and_2.py</code>、<code>runtime/zero/stage3.py</code></td></tr>
+    <tr><td><strong>推理引擎</strong></td>         <td><code>inference/engine.py</code>、<code>inference/v2/</code></td></tr>
+  </tbody>
+</table>
+
+<h2>13.3 训练调用栈（rank 0 视角）</h2>
+
+<div class="mermaid">
+flowchart TB
+  CLI["deepspeed --num_gpus N train.py"]
+  CLI --> Launcher["launcher/runner.py → launch.py<br/>拉起 N 个进程，注入 ENV"]
+  Launcher --> Py["train.py 调 deepspeed.initialize()"]
+  Py --> Init["__init__.initialize()"]
+  Init --> Cfg["DeepSpeedConfig 解析 ds_config.json<br/>(runtime/config.py)"]
+  Init --> Dist["init_process_group<br/>(runtime/comm/comm.py)"]
+  Init --> Pick{"按 zero stage<br/>选优化器"}
+  Pick -- 0/1/2 --> Z12["DeepSpeedZeroOptimizer<br/>runtime/zero/stage_1_and_2.py"]
+  Pick -- 3 --> Z3["DeepSpeedZeroOptimizer_Stage3<br/>runtime/zero/stage3.py"]
+  Z12 --> Eng["DeepSpeedEngine 构造<br/>runtime/engine.py · DeepSpeedEngine.__init__()"]
+  Z3  --> Eng
+  Eng --> Hook["注册各类 hook（grad / param / pre-step / post-step）"]
+  Eng --> Ret[(返回 engine, optimizer,<br/>loader, scheduler)]
+  Ret --> Loop[训练循环: engine.backward / engine.step]
+</div>
+
+<h2>13.4 runtime/engine.py：DeepSpeedEngine 的 5 块</h2>
+
+<p><code>DeepSpeedEngine</code> 这个类大约 3000+ 行，分块阅读：</p>
+
+<table>
+  <thead><tr><th style="width:50px">块</th><th>关键方法</th><th>做什么</th></tr></thead>
+  <tbody>
+    <tr><td>A</td><td><code>__init__()</code> + <code>_configure_*()</code></td><td>读 config、init 分布式、选 stage、装 hook</td></tr>
+    <tr><td>B</td><td><code>forward()</code></td>                                <td>包 forward；处理 fp16/bf16 cast</td></tr>
+    <tr><td>C</td><td><code>backward()</code></td>                               <td>触发梯度切分、reduce-scatter</td></tr>
+    <tr><td>D</td><td><code>step()</code></td>                                   <td>触发 optimizer.step、参数广播、scheduler.step</td></tr>
+    <tr><td>E</td><td><code>save_checkpoint()</code> / <code>load_checkpoint()</code></td><td>多 rank shard 协同保存 / 恢复</td></tr>
+  </tbody>
+</table>
+
+<h2>13.5 runtime/zero/stage3.py：ZeRO-3 状态机</h2>
+
+<p>这是整个 DS 最难读的文件之一（~2500 行）。建议这样读：</p>
+
+<ol>
+  <li>先读 <code>PartitionedParamCoordinator</code>：参数状态机 NOT_AVAILABLE / INFLIGHT / AVAILABLE；</li>
+  <li>再读 <code>DeepSpeedZeRoOffload</code>：参数 offload 到 CPU / NVMe 的实现；</li>
+  <li>再读 <code>DeepSpeedZeroOptimizer_Stage3</code> 的 <code>backward / step</code>：怎么触发 reduce-scatter；</li>
+  <li>最后看 <code>parameter_offload.py</code>：hook 怎么挂的，何时 release 别人那 (N-1)/N 的参数。</li>
+</ol>
+
+<h2>13.6 launcher/：deepspeed CLI 的实现</h2>
+
+<table>
+  <thead><tr><th style="width:240px">文件</th><th>角色</th></tr></thead>
+  <tbody>
+    <tr><td><code>runner.py</code></td>     <td><code>deepspeed</code> 命令的 main，解析 args，分发到单机 / 多机 runner</td></tr>
+    <tr><td><code>launch.py</code></td>     <td>实际启动 N 个 Python 子进程，相当于自家版本的 <code>torchrun</code></td></tr>
+    <tr><td><code>multinode_runner.py</code></td><td>多机时通过 SSH / pdsh / mpirun 跨机拉起</td></tr>
+    <tr><td><code>launcher_helper.py</code></td><td>解析 hostfile / include / exclude</td></tr>
+  </tbody>
+</table>
+
+<h2>13.7 op_builder/ + csrc/：怎么编出 fused kernel</h2>
+
+<table>
+  <thead><tr><th style="width:240px">目录</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>op_builder/builder.py</code></td><td>基类 <code>OpBuilder</code>，子类用于 JIT 编译 .cu/.cpp</td></tr>
+    <tr><td><code>op_builder/cpu_adam.py</code></td><td>CPUAdam op 编译规则</td></tr>
+    <tr><td><code>op_builder/fused_adam.py</code></td><td>FusedAdam GPU op</td></tr>
+    <tr><td><code>op_builder/async_io.py</code></td><td>NVMe libaio</td></tr>
+    <tr><td><code>csrc/adam/</code></td>             <td>Adam fused kernel 真实 .cu 文件</td></tr>
+    <tr><td><code>csrc/aio/</code></td>              <td>libaio 实现</td></tr>
+    <tr><td><code>csrc/cpu_adam/</code></td>         <td>CPU Adam（AVX-512 优化）</td></tr>
+  </tbody>
+</table>
+
+<p>想加一个自己的 fused op？模板：在 <code>csrc/myop/</code> 写 .cu 和 binding，<code>op_builder/myop.py</code> 写编译规则，<code>op_builder/__init__.py</code> 注册到 ALL_OPS。</p>
+
+<h2>13.8 inference/：两套推理引擎</h2>
+
+<table>
+  <thead><tr><th style="width:260px">文件 / 目录</th><th>角色</th></tr></thead>
+  <tbody>
+    <tr><td><code>inference/engine.py</code></td>      <td>v1：<code>init_inference</code> 实现</td></tr>
+    <tr><td><code>inference/v2/</code></td>             <td>v2 / FastGen 全栈</td></tr>
+    <tr><td><code>module_inject/</code></td>            <td>把 HF 模型里的 LlamaAttention 等替换成 DS fused 版的 patch 实现</td></tr>
+    <tr><td><code>inference/quantization/</code></td>   <td>int8 / fp8 量化推理</td></tr>
+  </tbody>
+</table>
+
+<h2>13.9 checkpoint/：从 ZeRO shard 到 HF 模型</h2>
+
+<table>
+  <thead><tr><th style="width:260px">脚本</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>checkpoint/utils.py</code></td>                <td>shard 拼合工具</td></tr>
+    <tr><td><code>checkpoint/zero_to_fp32.py</code></td>          <td><strong>最常用</strong>：把 ZeRO checkpoint 转 fp32 HF</td></tr>
+    <tr><td><code>checkpoint/universal_checkpoint.py</code></td>  <td>跨硬件 / 跨配置的"通用 checkpoint"</td></tr>
+  </tbody>
+</table>
+
+<h2>13.10 阅读路线总结</h2>
+
+<p>"读完 DeepSpeed"是个庞大目标，建议这样推进：</p>
+
+<ol>
+  <li><strong>跑通最小例子</strong>（本书 ch03）：建立感觉；</li>
+  <li>读 <code>__init__.py</code> + <code>runtime/config.py</code>：理解配置驱动；</li>
+  <li>顺着 <code>DeepSpeedEngine.__init__</code> 看一遍：理解初始化；</li>
+  <li>挑 <code>stage_1_and_2.py</code> 读 backward / step：先看简单 stage；</li>
+  <li>再啃 <code>stage3.py</code> + <code>parameter_offload.py</code>：ZeRO-3 状态机；</li>
+  <li>顺手看一下 <code>launcher/runner.py</code>：理解多机；</li>
+  <li>有 fused op 兴趣再看 <code>op_builder/</code> + <code>csrc/</code>；</li>
+  <li>动手提一个 PR（哪怕修 doc），跑通 contribution 流程。</li>
+</ol>
+
+<h2>13.11 想提 PR？从这里入手</h2>
+
+<table>
+  <thead><tr><th style="width:240px">改动类型</th><th>对应文件</th></tr></thead>
+  <tbody>
+    <tr><td>新优化器</td>                       <td><code>ops/&lt;new&gt;/</code> + <code>runtime/zero/stage_*.py</code> 注册</td></tr>
+    <tr><td>新 ZeRO 字段</td>                   <td><code>runtime/zero/config.py</code></td></tr>
+    <tr><td>新 monitor 后端</td>                <td><code>monitor/</code> 加 backend</td></tr>
+    <tr><td>新硬件 accelerator</td>             <td><code>accelerator/</code></td></tr>
+    <tr><td>新 launcher 后端（k8s 等）</td>      <td><code>launcher/multinode_runner.py</code></td></tr>
+    <tr><td>修 doc</td>                          <td><code>docs/</code> + <code>blogs/</code></td></tr>
+    <tr><td>fused kernel</td>                    <td><code>csrc/</code> + <code>op_builder/</code></td></tr>
+    <tr><td>推理 kernel inject 支持新模型</td>    <td><code>module_inject/&lt;model&gt;.py</code></td></tr>
+  </tbody>
+</table>
+
+<h2>13.12 延伸阅读</h2>
+
+<table>
+  <thead><tr><th style="width:300px">资源</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td>GitHub <code>deepspeedai/DeepSpeed</code></td>      <td>主仓库 issues / PRs</td></tr>
+    <tr><td><code>deepspeed.ai</code></td>                       <td>官方文档站</td></tr>
+    <tr><td>论文 ZeRO (1910.02054)</td>                          <td>ZeRO 数学基石</td></tr>
+    <tr><td>论文 ZeRO-Offload (2101.06840)</td>                  <td>CPU offload</td></tr>
+    <tr><td>论文 ZeRO-Infinity (2104.07857)</td>                 <td>NVMe offload</td></tr>
+    <tr><td>论文 ZeRO++ (2306.10209)</td>                        <td>分层通信</td></tr>
+    <tr><td><code>blogs/</code> 目录</td>                         <td>SuperOffload / ZenFlow / Muon / DeepCompile 等最新进展</td></tr>
+    <tr><td>HuggingFace transformers <code>trainer.py</code></td><td>HF 集成端的实现</td></tr>
+    <tr><td><a href="../01-megatron-lm/index.html">本目录 Megatron-LM 那本书</a></td><td>对比 ZeRO 与 TP/PP 的差异</td></tr>
+    <tr><td><a href="../07-llama-factory/ch10.html">本目录 LLaMA-Factory ch10</a></td><td>看上层框架怎么把 DS 当后端用</td></tr>
+  </tbody>
+</table>
+
+<h2>13.13 Stage 3 状态机的"读源码顺序"</h2>
+
+<p>ch05 已经讲清了 <code>PartitionedParameterCoordinator</code> 的语义。这里给一个最少行数的读源码路径——按顺序读，能完整理解 stage 3 一个 step 内 GPU 上的参数怎么动：</p>
+
+<ol>
+  <li><code>runtime/zero/partition_parameters.py:40–72</code> — <code>ZeROOrderedDict.__getitem__</code>，看入口拦截；</li>
+  <li><code>runtime/zero/parameter_offload.py:114</code> — <code>DeepSpeedZeRoOffload.__init__</code>，注入这个 dict、构造 Coordinator；</li>
+  <li><code>runtime/zero/partitioned_param_coordinator.py:44–50</code> — <code>ZeRoTraceMode</code> 枚举；</li>
+  <li><code>runtime/zero/partitioned_param_coordinator.py:64–149</code> — <code>__init__</code> 与所有内部字段；</li>
+  <li><code>runtime/zero/partitioned_param_coordinator.py:159–196</code> — <code>trace_prologue</code>、状态切换逻辑；</li>
+  <li><code>runtime/zero/stage3.py:136–250</code> — <code>DeepSpeedZeroOptimizer_Stage3.__init__</code>，组装；</li>
+  <li><code>runtime/zero/stage3.py</code> 内的 <code>backward / step</code> 实现 — 找 <code>reduce_partitioned_gradients</code>、<code>independent_gradient_partition_epilogue</code>；</li>
+  <li>最后回头看 <code>runtime/engine.py:2351 / 2615 / 2790</code> 的 <code>forward / backward / step</code>，理解上层包装。</li>
+</ol>
+
+<p>读完这 8 步，你对 stage 3 的脑中模型应该和源码 1:1。</p>
+
+<h2>13.14 op_builder ↔ csrc 对照</h2>
+
+<p>每个 op 的 Python 编译脚本在 <code>op_builder/</code>，实际 C++/CUDA 源码在 <code>csrc/</code>。两者一一对应：</p>
+
+<table>
+  <thead><tr><th style="width:220px">op_builder/</th><th>csrc/</th><th>用途</th><th><code>DS_BUILD_</code></th></tr></thead>
+  <tbody>
+    <tr><td><code>cpu_adam.py</code></td>           <td><code>adam/cpu_adam.cpp + adam/cpu_adam_impl.cpp</code></td><td>CPU offload 的 Adam（AVX-512）</td><td><code>CPU_ADAM</code></td></tr>
+    <tr><td><code>fused_adam.py</code></td>         <td><code>adam/fused_adam_frontend.cpp + adam/multi_tensor_adam.cu</code></td><td>GPU fused Adam</td><td><code>FUSED_ADAM</code></td></tr>
+    <tr><td><code>async_io.py</code></td>            <td><code>aio/</code>（11 个文件，线程池 + libaio）</td><td>NVMe 异步 IO</td><td><code>AIO</code></td></tr>
+    <tr><td><code>gds.py</code></td>                 <td><code>gds/</code></td>                                  <td>GPU-Direct Storage</td><td><code>GDS</code></td></tr>
+    <tr><td><code>fused_lamb.py</code></td>          <td><code>lamb/</code></td>                                 <td>FusedLamb（大 batch）</td><td><code>LAMB</code></td></tr>
+    <tr><td><code>fused_lion.py</code></td>          <td><code>lion/</code></td>                                 <td>FusedLion</td><td><code>LION</code></td></tr>
+    <tr><td><code>quantizer.py</code></td>           <td><code>quantization/</code></td>                         <td>int8 / fp8 量化</td><td><code>QUANTIZER</code></td></tr>
+    <tr><td><code>fp_quantizer.py</code></td>        <td><code>fp_quantizer/</code></td>                          <td>浮点量化</td><td><code>FP_QUANTIZER</code></td></tr>
+    <tr><td><code>transformer.py</code></td>          <td><code>transformer/</code></td>                          <td>v1 推理 fused transformer</td><td><code>TRANSFORMER</code></td></tr>
+    <tr><td><code>transformer_inference.py</code></td><td><code>transformer/inference/</code></td>                <td>v1 推理专用 kernel</td><td><code>TRANSFORMER_INFERENCE</code></td></tr>
+    <tr><td><code>sparse_attn.py</code></td>          <td><code>sparse_attention/</code></td>                     <td>已弃用</td><td>—</td></tr>
+    <tr><td><code>random_ltd.py</code></td>           <td><code>random_ltd/</code></td>                            <td>Random token dropping</td><td>—</td></tr>
+    <tr><td><code>utils.py</code></td>                <td><code>utils/</code></td>                                 <td>通用 CUDA 工具</td><td><code>UTILS</code></td></tr>
+  </tbody>
+</table>
+
+<p>注册中心：<code>op_builder/all_ops.py:30</code> 的 <code>ALL_OPS = {op.name: op for op in __op_builders__}</code>。新增 op 时往 <code>__op_builders__</code> 里加自己的 builder 就会自动出现在 <code>ds_report</code>。</p>
+
+<p>"自己加一个 op" 的步骤：</p>
+
+<ol>
+  <li>在 <code>csrc/myop/</code> 写 <code>.cu</code> + pybind11 binding；</li>
+  <li>在 <code>op_builder/myop.py</code> 写一个 <code>MyOpBuilder(OpBuilder)</code> 子类，实现 <code>sources()</code>、<code>include_paths()</code>、<code>absolute_name()</code>；</li>
+  <li>在 <code>op_builder/__init__.py</code> 把 <code>MyOpBuilder</code> 加进 <code>__op_builders__</code>；</li>
+  <li>在 <code>deepspeed/ops/myop/__init__.py</code> 写 Python wrapper；</li>
+  <li>跑 <code>DS_BUILD_MYOP=1 pip install -e .</code> 编一次。<code>ds_report</code> 里应该能看到 <code>myop ............... [YES] ...... [OKAY]</code>。</li>
+</ol>
+
+<h2>13.15 2024–2026 新子系统源码地图</h2>
+
+<p>这些目录是新的，老书 / 老 blog 里不会提，但都已经在 master：</p>
+
+<table>
+  <thead><tr><th style="width:280px">目录 / 文件</th><th>关键符号 (file:line)</th><th>对应章节</th></tr></thead>
+  <tbody>
+    <tr><td><code>deepspeed/runtime/superoffload/</code></td>     <td><code>superoffload_stage3.py:27</code> SuperOffloadOptimizer_Stage3；<code>superoffload_utils.py:19/38</code> IPC 协议 + worker 进程</td><td>ch05.15 / ch06.10</td></tr>
+    <tr><td><code>deepspeed/runtime/zenflow/</code></td>          <td><code>zenflow_config.py:12</code> ZenFlowConfig；<code>zenflow_stage_1_and_2.py:47/82</code> 基类 + factory</td><td>ch05.14 / ch12.12</td></tr>
+    <tr><td><code>deepspeed/runtime/zero/muon/</code></td>        <td><code>muon_optimizer.py:14/26</code> MuonWithAuxAdam / step</td><td>ch07.15 / ch12.13</td></tr>
+    <tr><td><code>deepspeed/runtime/domino/</code></td>            <td><code>async_linear.py:11</code> DominoAsyncColumnParallelLinear；<code>transformer.py:34/50</code> HANDLE_DIC / NoOper</td><td>ch09.15</td></tr>
+    <tr><td><code>deepspeed/compile/</code></td>                  <td><code>backend.py:44/79/95</code> GraphOrder / register_compile_pass / launch_compile_passes；<code>list_schedule.py</code> pass 调度</td><td>ch11.12</td></tr>
+    <tr><td><code>deepspeed/sequence/</code></td>                  <td><code>layer.py:19/93/111</code> _generate_layout_params / apply_rotary_pos_emb / uneven_heads_all2all；<code>fpdt_layer.py</code> 60 KB ALST 分块 attention；<code>auto_sp.py</code> 自动 SP 插入</td><td>ch09.14</td></tr>
+    <tr><td><code>deepspeed/runtime/tensor_parallel/</code></td>   <td>DS 原生 TP（与 AutoTP 配合）</td><td>ch09.13</td></tr>
+    <tr><td><code>deepspeed/inference/v2/</code></td>              <td><code>engine_v2.py:30/107/158/184</code> InferenceEngineV2 / put / query / can_schedule；<code>state_manager.py</code> KV cache</td><td>ch10.10</td></tr>
+  </tbody>
+</table>
+
+<h2>13.16 跟着测试读 API</h2>
+
+<p>不知道一个新 feature 怎么用最快的方法：grep 它的测试。下面这几份测试堪称"API 教科书"：</p>
+
+<table>
+  <thead><tr><th style="width:340px">测试文件</th><th>示范了什么</th></tr></thead>
+  <tbody>
+    <tr><td><code>tests/unit/runtime/zero/test_zero_context.py</code></td>          <td><code>deepspeed.zero.Init()</code> context manager，模型加载时即按 ZeRO-3 切</td></tr>
+    <tr><td><code>tests/unit/runtime/zero/test_zero_leaf_module.py</code></td>      <td>用 <code>z3_leaf_module</code> / <code>z3_leaf_parameter</code> 标注某些 module 不被 stage 3 切</td></tr>
+    <tr><td><code>tests/unit/runtime/zero/test_zeropp.py</code></td>                <td>ZeRO++ HPZ partition + 量化通信组合用法</td></tr>
+    <tr><td><code>tests/unit/runtime/zero/test_zero_tensor_fragment.py</code></td>  <td>访问 stage 3 切片后参数的 <code>.ds_tensor</code></td></tr>
+    <tr><td><code>tests/unit/runtime/zero/test_offload_states.py</code></td>        <td>动态 offload/reload 优化器状态、param（ch06.8 的运行时接口）</td></tr>
+    <tr><td><code>tests/unit/ops/muon/test_muon.py</code></td>                       <td>Muon 优化器最小调用</td></tr>
+    <tr><td><code>tests/unit/inference/test_inference.py</code></td>                <td><code>init_inference</code> + kernel inject 的 e2e</td></tr>
+    <tr><td><code>tests/unit/checkpoint/test_zero_optimizer.py</code></td>          <td>ZeRO checkpoint 保存恢复</td></tr>
+  </tbody>
+</table>
+
+<p>读测试的好处：每个测试自带最小 config 与最小模型，不用先读上下游就能跑起来。<strong>怀疑某个 config 字段的真实行为时，去 tests/ 里 grep 字段名比看 doc 快</strong>。</p>
+
+<h2>13.17 <code>zero_to_fp32.py</code> 完整 CLI</h2>
+
+<p>这个脚本几乎是每个 DS 用户最终都会用一次的：把 ZeRO checkpoint 的多个 shard 合并成一份 PyTorch / HuggingFace 可加载的 fp32 / safetensors 权重。位置 <code>deepspeed/utils/zero_to_fp32.py</code>。完整签名：</p>
+
+<pre><code>python -m deepspeed.utils.zero_to_fp32 \
+    &lt;checkpoint_dir&gt; \                  # ZeRO 保存的目录，里面有 global_step100/ 这种子目录
+    &lt;output_dir&gt; \                       # 输出位置；得到 pytorch_model.bin 或 model.safetensors
+    [--max_shard_size 5GB] \             # HF shard 切分大小（保存超大模型时用）
+    [--safe_serialization] \             # 输出 safetensors 格式，不是 .bin
+    [--tag global_step100] \             # 选用哪个 step 的 checkpoint（默认最后一个）
+    [--exclude_frozen_parameters] \      # PEFT 场景下不导出冻结参数（只导 LoRA）
+    [-d] [--debug]                       # 多打日志</code></pre>
+
+<p>关键函数（同文件内）：</p>
+
+<ul>
+  <li><code>convert_zero_checkpoint_to_fp32_state_dict()</code> — 公开 API；返回标准 PyTorch state_dict；</li>
+  <li><code>_get_fp32_state_dict_from_zero_checkpoint()</code> — 主体逻辑；</li>
+  <li><code>parse_optim_states()</code> — 从 shard 里读 fp32 master weights。</li>
+</ul>
+
+<p>下游加载：</p>
+
+<pre><code># HF 模型加载
+model = AutoModelForCausalLM.from_pretrained("output_dir/")
+
+# 或者裸 PyTorch
+state = torch.load("output_dir/pytorch_model.bin")
+model.load_state_dict(state)</code></pre>
+
+<div class="callout tip">
+  <span class="label">恭喜</span>
+  到这里你已经读完了 DeepSpeed 中文 tutorial 的全部 13 章。
+  这本书在 commit <code>510ebe58e4e4</code> 上是精确的；
+  DeepSpeed 高速演进，每隔 3-6 个月对照 CHANGELOG 翻新一遍是值得的。
+</div>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch12.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">常见错误与解决：cpu_adam、stage 3 hang、bf16 NaN</div>
+  </a>
+  <span></span>
+</div>
+</main>
+</div>
+</body>
+</html>

@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 12 章 · 导出与 LMDeploy 部署 · XTuner</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">XTuner</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 XTuner CLI</a></li>
+    <li><a data-num="04" href="ch04.html">MMEngine Runner</a></li>
+    <li><a data-num="05" href="ch05.html">配置文件结构</a></li>
+    <li><a data-num="06" href="ch06.html">数据集与内置格式</a></li>
+    <li><a data-num="07" href="ch07.html">训练算法</a></li>
+    <li><a data-num="08" href="ch08.html">LoRA / QLoRA / 全参</a></li>
+    <li><a data-num="09" href="ch09.html">DeepSpeed 与 sequence parallel</a></li>
+    <li><a data-num="10" href="ch10.html">多模态 InternVL</a></li>
+    <li><a data-num="11" href="ch11.html">常见错误</a></li>
+    <li class="current"><a data-num="12" href="ch12.html">导出与 LMDeploy 部署</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">XTuner</a><span class="sep">›</span>第 12 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 12</div>
+  <h1>模型导出与 LMDeploy 部署</h1>
+  <div class="meta"><span>📌 commit <code>964f70e</code></span><span>上海 AI Lab 的推理引擎</span></div>
+</div>
+
+<p class="lead">XTuner 的"原配"推理是 LMDeploy（同公司）。本章把 XTuner → HF → LMDeploy → 服务化链路过一遍。</p>
+
+<h2 class="section"><span class="secnum">12.1</span>导出链路</h2>
+
+<pre><code>XTuner .pth  ──▶  HF adapter  ──▶  HF merged  ──▶  LMDeploy turbomind format
+   (训练)        (xtuner convert pth_to_hf)  (xtuner convert merge)   (lmdeploy convert)</code></pre>
+
+<h2 class="section"><span class="secnum">12.2</span>convert pth_to_hf</h2>
+
+<pre><code>xtuner convert pth_to_hf \
+    ./cfg.py \
+    ./work_dirs/.../epoch_3.pth \
+    ./hf_adapter
+
+# 产物
+./hf_adapter/
+├── adapter_config.json
+├── adapter_model.safetensors
+└── xtuner_config.py     # 记录用了什么 config</code></pre>
+
+<h2 class="section"><span class="secnum">12.3</span>convert merge</h2>
+
+<pre><code>xtuner convert merge \
+    internlm/internlm2-chat-7b \
+    ./hf_adapter \
+    ./merged
+
+# 产物：标准 HF 目录，可以直接 from_pretrained</code></pre>
+
+<h2 class="section"><span class="secnum">12.4</span>LMDeploy 部署</h2>
+
+<pre><code># 装
+pip install lmdeploy
+
+# 直接服务化（PyTorch 后端）
+lmdeploy serve api_server ./merged \
+    --server-port 23333 \
+    --tp 1
+
+# 或先转 turbomind 格式（更快）
+lmdeploy convert internlm2 ./merged \
+    --dst-path ./tm_format
+
+lmdeploy serve api_server ./tm_format \
+    --backend turbomind \
+    --tp 2 \
+    --server-port 23333</code></pre>
+
+<h2 class="section"><span class="secnum">12.5</span>LMDeploy vs vLLM</h2>
+
+<table>
+  <thead><tr><th></th><th>LMDeploy</th><th>vLLM</th></tr></thead>
+  <tbody>
+    <tr><td>开发方</td><td>上海 AI Lab</td><td>UC Berkeley + 商业</td></tr>
+    <tr><td>核心引擎</td><td>turbomind（C++/CUDA）</td><td>PagedAttention（Python+CUDA）</td></tr>
+    <tr><td>InternLM 系优化</td><td>★★★★★</td><td>★★★</td></tr>
+    <tr><td>通用模型覆盖</td><td>★★★★</td><td>★★★★★</td></tr>
+    <tr><td>OpenAI API 兼容</td><td>✅</td><td>✅</td></tr>
+    <tr><td>多 LoRA</td><td>✅</td><td>✅</td></tr>
+  </tbody>
+</table>
+
+<p>InternLM / InternVL 模型用 LMDeploy 通常更快；其他模型 vLLM 兼容性更好。</p>
+
+<h2 class="section"><span class="secnum">12.6</span>量化部署</h2>
+
+<pre><code># AWQ 量化
+lmdeploy lite auto_awq ./merged \
+    --calib-dataset 'ptb' \
+    --calib-samples 128 \
+    --w-bits 4 \
+    --w-group-size 128 \
+    --work-dir ./merged-awq
+
+# 部署量化版
+lmdeploy serve api_server ./merged-awq \
+    --backend turbomind \
+    --model-format awq</code></pre>
+
+<h2 class="section"><span class="secnum">12.7</span>VL 模型部署</h2>
+
+<pre><code>lmdeploy serve api_server ./merged_internvl \
+    --backend turbomind \
+    --vision-max-batch-size 8
+
+# 测试
+curl http://localhost:23333/v1/chat/completions \
+    -H "Content-Type: application/json" \
+    -d '{
+      "model": "internvl",
+      "messages": [{
+        "role": "user",
+        "content": [
+          {"type": "text", "text": "描述图片"},
+          {"type": "image_url", "image_url": {"url": "https://..."}}
+        ]
+      }]
+    }'</code></pre>
+
+<h2 class="section"><span class="secnum">12.8</span>性能基线</h2>
+
+<p>InternLM2-7B、A100-80GB、bs=32、prompt=512、output=128：</p>
+
+<table>
+  <thead><tr><th>方案</th><th>tok/s</th></tr></thead>
+  <tbody>
+    <tr><td>HF transformers</td><td>~3,500</td></tr>
+    <tr><td>vLLM</td><td>~12,000</td></tr>
+    <tr><td>LMDeploy turbomind</td><td>~15,000</td></tr>
+    <tr><td>LMDeploy + AWQ</td><td>~28,000</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">12.9</span>常见错误</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>convert merge 后效果变差</td><td>QLoRA dequant 有 1pp 损失；可接受</td></tr>
+    <tr><td>LMDeploy 不认识模型</td><td>用 turbomind 时要 convert；或用 pytorch 后端</td></tr>
+    <tr><td>VL 推理速度慢</td><td>VL 主要瓶颈在 ViT；增 vision_max_batch_size</td></tr>
+    <tr><td>AWQ 量化后乱码</td><td>calib 数据跟训练域不一致；换 calib</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">12.10</span>这章你需要带走的</h2>
+<ul>
+  <li>导出链路：pth → adapter → merge → (optional) turbomind / awq；</li>
+  <li>InternLM / InternVL 模型用 LMDeploy 最优，其他用 vLLM；</li>
+  <li>AWQ 量化能再 2× 加速；</li>
+  <li>OpenAI 兼容 API 用 <code>lmdeploy serve api_server</code>。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch11.html"><div class="direction">← 上一章</div><div class="title">常见错误</div></a>
+  <a class="next" href="ch13.html"><div class="direction">下一章 →</div><div class="title">源码导读</div></a>
+</div>
+</main></div></body></html>

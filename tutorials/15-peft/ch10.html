@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 10 章 · 多 adapter 高级用法 · PEFT</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'neutral',themeVariables:{fontFamily:'-apple-system,sans-serif',primaryColor:'#fbfaf6',primaryTextColor:'#2a2723',primaryBorderColor:'#8b1538',lineColor:'#4d4a44',background:'#fbfaf6'}});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">PEFT</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与最小 LoRA 例子</a></li>
+      <li><a data-num="03" href="ch03.html">QLoRA 4bit 最小例子</a></li>
+      <li><a data-num="04" href="ch04.html">三大抽象</a></li>
+      <li><a data-num="05" href="ch05.html">LoRA 深挖</a></li>
+      <li><a data-num="06" href="ch06.html">QLoRA 深挖</a></li>
+      <li><a data-num="07" href="ch07.html">AdaLoRA / DoRA</a></li>
+      <li><a data-num="08" href="ch08.html">IA³ 与其他低成本方法</a></li>
+      <li><a data-num="09" href="ch09.html">Prompt / Prefix / P-Tuning</a></li>
+      <li class="current"><a data-num="10" href="ch10.html">多 adapter 高级用法</a></li>
+      <li><a data-num="11" href="ch11.html">调试与踩坑</a></li>
+      <li><a data-num="12" href="ch12.html">写一个新的 PEFT 方法</a></li>
+      <li><a data-num="13" href="ch13.html">源码走读路线图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">PEFT</a>
+  <span class="sep">›</span>
+  第 10 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 10</div>
+  <h1>多 adapter 高级用法：加载 / 切换 / 合并 / 混合</h1>
+  <div class="meta">
+    <span>📌 commit <code>a106ff4c7061</code></span>
+    <span>一个 base 挂多个 LoRA 的全套操作</span>
+  </div>
+</div>
+
+<p class="lead">
+  PEFT 把"adapter"做成了一等公民：你可以在同一个 base 上挂任意多个 LoRA，运行时按需切换、按权重融合、甚至合成新的 adapter。
+  本章把这套机制讲透。
+</p>
+
+<h2 class="section"><span class="secnum">10.1</span>多 adapter 在 PEFT 里的内部表示</h2>
+
+<p>回顾第 4 章：每个 LoRA layer 的 <code>lora_A</code> / <code>lora_B</code> 都是 <code>nn.ModuleDict</code>，按 <code>adapter_name</code> 索引：</p>
+
+<pre><code>self.lora_A: nn.ModuleDict = nn.ModuleDict({})
+self.lora_B: nn.ModuleDict = nn.ModuleDict({})
+self.scaling: dict = {}
+self.active_adapter: Union[str, List[str]] = "default"</code></pre>
+
+<p>所以"加 adapter"= 给 ModuleDict 加一项；"切 adapter"= 改 <code>active_adapter</code>；"开关"= 改 <code>disable_adapters</code> 标志。</p>
+
+<h2 class="section"><span class="secnum">10.2</span>加多个 adapter</h2>
+
+<pre><code>from peft import LoraConfig, PeftModel, get_peft_model
+
+# 1. 第一次：用 get_peft_model 注册第一个
+cfg_a = LoraConfig(r=8, target_modules=["q_proj","v_proj"])
+model = get_peft_model(base_model, cfg_a, adapter_name="task_a")
+
+# 2. 加第二个
+cfg_b = LoraConfig(r=16, target_modules=["q_proj","v_proj","k_proj"])
+model.add_adapter(adapter_name="task_b", peft_config=cfg_b)
+
+# 3. 加第三个（从磁盘加载已训好的）
+model.load_adapter("./trained_lora_task_c", adapter_name="task_c")
+
+print(model.peft_config)         # 显示三个 adapter
+print(model.active_adapter)       # 'task_a'（add 后不自动切）</code></pre>
+
+<h2 class="section"><span class="secnum">10.3</span>切换 active adapter</h2>
+
+<pre><code>model.set_adapter("task_b")
+out_b = model.generate(input_ids)
+
+model.set_adapter("task_a")
+out_a = model.generate(input_ids)
+
+# 同时激活多个 → forward 时各自 LoRA 输出相加
+model.set_adapter(["task_a", "task_b"])
+out_combined = model.generate(input_ids)</code></pre>
+
+<p>实现：<code>PeftModel.set_adapter</code> 会递归调每个 LoraLayer 的 <code>set_adapter</code>，把 <code>active_adapter</code> 改成对应字符串/列表。</p>
+
+<h2 class="section"><span class="secnum">10.4</span>整体禁用 / 启用 adapter</h2>
+
+<pre><code># 临时禁用所有 adapter（推理时想看 base 输出）
+with model.disable_adapter():
+    out_base = model.generate(input_ids)
+
+# 等价的手动版本
+model.disable_adapter_layers()
+out_base = model.generate(input_ids)
+model.enable_adapter_layers()</code></pre>
+
+<h2 class="section"><span class="secnum">10.5</span>多 adapter 权重合成</h2>
+
+<p>PEFT 提供 <code>add_weighted_adapter</code> 把多个 adapter 合成成一个新 adapter（不修改原始）：</p>
+
+<pre><code>model.add_weighted_adapter(
+    adapters=["task_a", "task_b", "task_c"],
+    weights=[0.5, 0.3, 0.2],
+    adapter_name="merged_abc",
+    combination_type="linear",      # ★ 合成方式
+)
+model.set_adapter("merged_abc")</code></pre>
+
+<h3>combination_type 选项</h3>
+
+<table>
+  <thead><tr><th>type</th><th>含义</th><th>典型场景</th></tr></thead>
+  <tbody>
+    <tr><td><code>linear</code></td>     <td>$\Delta W = \sum_i w_i B_i A_i$</td>                       <td>简单加权融合</td></tr>
+    <tr><td><code>cat</code></td>        <td>$B = [B_1 | B_2]$, $A = [A_1; A_2]$（rank 累加）</td>     <td>不损失任何信息</td></tr>
+    <tr><td><code>svd</code></td>        <td>合成后做 truncated SVD 重新降秩</td>                      <td>多 adapter 融合且保 r</td></tr>
+    <tr><td><code>ties</code></td>        <td>TIES-Merging（去冗余 + 符号选举）</td>                   <td>多任务融合避免冲突</td></tr>
+    <tr><td><code>dare_linear</code></td><td>DARE（随机 drop + 线性融合）</td>                          <td>融合冲突任务</td></tr>
+    <tr><td><code>magnitude_prune</code></td><td>按 magnitude 剪枝再融</td>                            <td>稀疏融合</td></tr>
+  </tbody>
+</table>
+
+<p>TIES / DARE 是<strong>2024 年流行的多任务融合算法</strong>，效果通常比 linear 好 1-2 pp。</p>
+
+<h2 class="section"><span class="secnum">10.6</span>删除 adapter / 释放显存</h2>
+
+<pre><code>model.delete_adapter("task_b")        # 不再需要 task_b
+# 此时 lora_A["task_b"] / lora_B["task_b"] 都被 del</code></pre>
+
+<h2 class="section"><span class="secnum">10.7</span>不同 batch 用不同 adapter（mixed-batch routing）</h2>
+
+<p>多任务推理时常见需求：同一个 batch 里不同 sample 想用不同 adapter。看 <code>PeftModel.forward</code> 支持的 <code>adapter_names</code> 参数：</p>
+
+<pre><code># batch_size = 4，每个 sample 指定一个 adapter
+adapter_names = ["task_a", "task_b", "task_a", "task_c"]
+
+out = model(
+    input_ids=batch_ids,
+    attention_mask=batch_mask,
+    adapter_names=adapter_names,    # ★ 关键
+)</code></pre>
+
+<p>实现：<code>BaseTunerLayer._mixed_batch_forward</code> 会把 batch 按 adapter 切片，分别走对应 adapter，再合回输出。<strong>注意</strong>：</p>
+<ul>
+  <li>只有部分 tuner 支持（LoRA / IA3 / DoRA 支持，Prompt 系不支持）；</li>
+  <li>会损失 batch 内并行（每个 adapter 单独跑一次小 batch）；</li>
+  <li>所有指定的 adapter 必须先 add 进 model。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">10.8</span>多 adapter 推理服务化场景</h2>
+
+<div class="mermaid">
+flowchart LR
+  Req["请求<br/>(user_id=A)"] --> Router
+  Req2["请求<br/>(user_id=B)"] --> Router
+  Router --> Model["共享 Base Model"]
+  Model -.-> LoRA_A["LoRA A"]
+  Model -.-> LoRA_B["LoRA B"]
+  Model -.-> LoRA_C["LoRA C"]
+  LoRA_A --> Out1[Response A]
+  LoRA_B --> Out2[Response B]
+</div>
+
+<p>vLLM、TGI、SGLang 等推理引擎都支持<strong>"多 LoRA 共享 base"</strong>的服务模式。一台 80GB GPU 装一个 base + N 个 LoRA（每个 ~10MB），N 可以上百。</p>
+
+<h2 class="section"><span class="secnum">10.9</span>持久化：每个 adapter 各自一份目录</h2>
+
+<pre><code>model.save_pretrained("./multi_adapter/")  # 默认只保存 active
+model.save_pretrained("./multi_adapter/", selected_adapters=["task_a","task_b"])
+
+# 加载时
+base = AutoModelForCausalLM.from_pretrained(MODEL)
+model = PeftModel.from_pretrained(base, "./multi_adapter/", adapter_name="task_a")
+model.load_adapter("./multi_adapter/task_b", adapter_name="task_b")
+model.load_adapter("./multi_adapter/task_c", adapter_name="task_c")</code></pre>
+
+<h2 class="section"><span class="secnum">10.10</span>多 adapter 混合训练（不常用但能做）</h2>
+
+<p>用 PEFT 的 <code>PeftMixedModel</code> 可以在同一个 base 上同时挂 LoRA 和 IA³ 一起训：</p>
+
+<pre><code>from peft import PeftMixedModel, LoraConfig, IA3Config
+
+lora_cfg = LoraConfig(target_modules=["q_proj","v_proj"])
+ia3_cfg  = IA3Config(target_modules=["k_proj","down_proj"],
+                     feedforward_modules=["down_proj"])
+
+model = PeftMixedModel(base, lora_cfg, adapter_name="lora")
+model.add_adapter("ia3", ia3_cfg)
+model.set_adapter(["lora", "ia3"])      # 两者同时激活，一起训</code></pre>
+
+<p>实际用得不多——LoRA 已经够好，混合反而调超参困难。</p>
+
+<h2 class="section"><span class="secnum">10.11</span>常见错误</h2>
+
+<table>
+  <thead><tr><th style="width:240px">现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>add_adapter 后没生效</td>
+        <td>记得 <code>set_adapter</code> 切到新的</td></tr>
+    <tr><td>add_weighted_adapter 报"adapter_names not in module"</td>
+        <td>三个 adapter 的 <code>target_modules</code> 必须一致（不一致时 cat 模式可绕过）</td></tr>
+    <tr><td>mixed batch routing 失败</td>
+        <td>某些 sample 指定的 adapter 不存在；先把所有 adapter add 上</td></tr>
+    <tr><td>save 后体积比预期大</td>
+        <td>默认保 active，其他 adapter 也想保用 <code>selected_adapters</code></td></tr>
+    <tr><td>delete_adapter 后显存没降</td>
+        <td><code>torch.cuda.empty_cache()</code> 释放缓存</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">10.12</span>7 种 <code>combination_type</code> 全表</h2>
+
+<p>本章前面提到 <code>add_weighted_adapter</code> 支持多种融合策略。完整 7 种（实现位置 <code>tuners/lora/model.py:652–900</code> + <code>utils/merge_utils.py</code>）：</p>
+
+<table>
+  <thead><tr><th style="width:200px">combination_type</th><th>实现</th><th>什么时候用</th></tr></thead>
+  <tbody>
+    <tr><td><code>"linear"</code></td>             <td>简单加权和（task_arithmetic, <code>merge_utils.py:144</code>）</td>     <td>多 adapter 等权融合，最稳</td></tr>
+    <tr><td><code>"cat"</code></td>                <td>沿 rank 维拼接 lora_A 和 lora_B（<code>model.py:870</code>）</td>      <td>保留全部表达力；新 rank = sum(各 rank)</td></tr>
+    <tr><td><code>"svd"</code></td>                <td>cat + SVD 降回 target_rank（<code>model.py:880</code>）</td>            <td>cat 太厚时压缩</td></tr>
+    <tr><td><code>"ties"</code></td>               <td>magnitude prune → 多数符号 mask → disjoint merge（<code>merge_utils.py:185</code>）</td><td>多 adapter 冲突大时（论文 2306.01708）</td></tr>
+    <tr><td><code>"dare_linear"</code></td>        <td>random prune (DARE) → 加权和（<code>merge_utils.py:217</code>）</td>   <td>稀疏融合，减少冗余（论文 2311.03099）</td></tr>
+    <tr><td><code>"dare_ties"</code></td>          <td>random prune + 多数符号（<code>merge_utils.py:239</code>）</td>         <td>DARE + TIES 组合，最稳的融合</td></tr>
+    <tr><td><code>"magnitude_prune"</code></td>     <td>按 magnitude 剪后加权（<code>merge_utils.py:163</code>）</td>          <td>只保留每个 adapter 最重要的更新</td></tr>
+  </tbody>
+</table>
+
+<p>"该选哪个？"决策树：</p>
+
+<ol>
+  <li><strong>2-3 个 adapter / 任务接近</strong> → <code>"linear"</code>（最简单）；</li>
+  <li><strong>不损失表达力</strong> → <code>"cat"</code>（rank 翻倍但 0 信息损失）；</li>
+  <li><strong>cat 后 rank 太大</strong> → <code>"svd"</code>（再压回 target_rank）；</li>
+  <li><strong>多 adapter 冲突明显</strong>（比如代码 + 数学 + 写作） → <code>"ties"</code> 或 <code>"dare_ties"</code>。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">10.13</span>底层 merge 三件工具（<code>utils/merge_utils.py</code>）</h2>
+
+<p>TIES / DARE 不是单独算法，而是 3 个工具的组合：</p>
+
+<table>
+  <thead><tr><th style="width:280px">函数</th><th>位置</th><th>作用</th></tr></thead>
+  <tbody>
+    <tr><td><code>magnitude_based_pruning(tensor, density)</code></td>      <td>line 37–53</td>     <td>保留 top-k abs 值，其余清零</td></tr>
+    <tr><td><code>random_pruning(tensor, density, rescale)</code></td>      <td>line 56–72</td>     <td>Bernoulli mask + 期望保持的 rescale（DARE 用）</td></tr>
+    <tr><td><code>calculate_majority_sign_mask(task_tensors, method)</code></td><td>line 103–125</td><td>多 task 的"多数符号"投票（<code>"total"</code> 或 <code>"frequency"</code>）</td></tr>
+    <tr><td><code>disjoint_merge(task_tensors, mask)</code></td>            <td>line 128–141</td>    <td>按 mask 求和并归一</td></tr>
+    <tr><td><code>task_arithmetic(task_tensors, weights)</code></td>         <td>line 144–160</td>    <td>纯加权和（linear baseline）</td></tr>
+  </tbody>
+</table>
+
+<p>组合关系：</p>
+
+<ul>
+  <li><strong>TIES</strong> = <code>magnitude_based_pruning</code> + <code>calculate_majority_sign_mask</code> + <code>disjoint_merge</code></li>
+  <li><strong>DARE-Linear</strong> = <code>random_pruning(rescale=True)</code> + <code>task_arithmetic</code></li>
+  <li><strong>DARE-TIES</strong> = <code>random_pruning(rescale=True)</code> + <code>calculate_majority_sign_mask</code> + <code>disjoint_merge</code></li>
+</ul>
+
+<p>这 3 个工具是<strong>"模型合并"领域 model soup / model fusion 的标准砖块</strong>，不只用在 PEFT。LLM 模型融合（mergekit 之类工具）的逻辑大同小异。</p>
+
+<h2 class="section"><span class="secnum">10.14</span><code>LoraPlus</code> 优化器：分组学习率</h2>
+
+<p>训 LoRA 时 lora_A（基底）和 lora_B（任务向量）的最优学习率<strong>差一个数量级</strong>——B 应该大、A 应该小。<code>src/peft/optimizers/loraplus.py</code> 的 <code>create_loraplus_optimizer</code> 自动分组：</p>
+
+<table>
+  <thead><tr><th style="width:200px">参数组</th><th>学习率</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td>lora_A 矩阵</td>             <td>base lr</td>                                                       <td>低</td></tr>
+    <tr><td>lora_B 矩阵</td>             <td>base lr × <code>loraplus_lr_ratio</code>（默认 2-16）</td>          <td>高（任务方向）</td></tr>
+    <tr><td>embedding LoRA</td>          <td><code>loraplus_lr_embedding</code>（默认 1e-6）</td>                <td>极低（embedding 容易过拟合）</td></tr>
+    <tr><td>weight_decay</td>            <td>只作用于非 bias / 非 norm 参数</td>                                <td>—</td></tr>
+  </tbody>
+</table>
+
+<p>用法：</p>
+
+<pre><code>from peft.optimizers import create_loraplus_optimizer
+
+optimizer = create_loraplus_optimizer(
+    model=peft_model,
+    optimizer_cls=torch.optim.AdamW,
+    lr=5e-5,
+    loraplus_lr_ratio=8.0,       # B 矩阵 LR = lr × 8 = 4e-4
+    loraplus_lr_embedding=1e-6,
+    weight_decay=0.01,
+)</code></pre>
+
+<p>实测在 7B-32B 模型上 LoraPlus 比 AdamW 单一 LR 收敛快 1.5-3×，最终精度也高一点。<strong>没成本就能用，强烈建议</strong>。</p>
+
+<h2 class="section"><span class="secnum">10.15</span>这章你需要带走的</h2>
+
+<ul>
+  <li>所有 LoRA 参数都按 <code>adapter_name</code> 索引存 ModuleDict，多 adapter 是一等公民；</li>
+  <li>三个核心动词：<code>add_adapter / set_adapter / delete_adapter</code>；</li>
+  <li><code>add_weighted_adapter</code> 支持 linear / cat / svd / ties / dare 等 6 种融合策略；</li>
+  <li>多 adapter 推理服务化用 vLLM / TGI / SGLang 都已经支持；</li>
+  <li>同 batch 不同 adapter 通过 <code>forward(adapter_names=[...])</code> 实现；</li>
+  <li>不同算法（LoRA + IA³）混挂用 <code>PeftMixedModel</code>。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch09.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">Prompt / Prefix / P-Tuning</div>
+  </a>
+  <a class="next" href="ch11.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">调试与踩坑</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

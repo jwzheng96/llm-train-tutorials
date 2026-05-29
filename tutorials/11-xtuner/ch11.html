@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 11 章 · 常见错误 · XTuner</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">XTuner</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 XTuner CLI</a></li>
+    <li><a data-num="04" href="ch04.html">MMEngine Runner</a></li>
+    <li><a data-num="05" href="ch05.html">配置文件结构</a></li>
+    <li><a data-num="06" href="ch06.html">数据集与内置格式</a></li>
+    <li><a data-num="07" href="ch07.html">训练算法</a></li>
+    <li><a data-num="08" href="ch08.html">LoRA / QLoRA / 全参</a></li>
+    <li><a data-num="09" href="ch09.html">DeepSpeed 与 sequence parallel</a></li>
+    <li><a data-num="10" href="ch10.html">多模态 InternVL</a></li>
+    <li class="current"><a data-num="11" href="ch11.html">常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">导出与 LMDeploy 部署</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">XTuner</a><span class="sep">›</span>第 11 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 11</div>
+  <h1>常见错误</h1>
+  <div class="meta"><span>📌 commit <code>964f70e</code></span><span>config / 训练 / 转换 / 推理四类</span></div>
+</div>
+
+<p class="lead">XTuner 错误大多在 MMEngine config 语法、数据格式、转换工具上。本章按高频列。</p>
+
+<h2 class="section"><span class="secnum">11.1</span>config 类</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>"KeyError: 'type'"</td><td>dict 没写 type；或导入路径错</td></tr>
+    <tr><td>"cannot find module xxx in Registry"</td><td>没注册或拼写错；用 <code>xtuner list-cfg</code> 对照</td></tr>
+    <tr><td>config 改了不生效</td><td>跑的是内置 config，改不影响；用 copy-cfg 复制到本地</td></tr>
+    <tr><td>chat_template 拼错</td><td>看 <code>xtuner/utils/templates.py</code> 的 PROMPT_TEMPLATE 全清单</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.2</span>训练类</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>OOM 第 0 step</td><td>开 gradient_checkpointing；改 QLoRA；增 accumulative_counts</td></tr>
+    <tr><td>FlashAttention 报错</td><td>装 flash-attn；或 <code>use_varlen_attn=False</code></td></tr>
+    <tr><td>loss 不降</td><td>chat template 错；用 EvaluateChatHook 看实际输出</td></tr>
+    <tr><td>NaN</td><td>QLoRA 必须用 fp16 compute_dtype；全参试 bf16</td></tr>
+    <tr><td>多卡只用 1 张</td><td>没设 NPROC_PER_NODE</td></tr>
+    <tr><td>DeepSpeed 启动失败</td><td><code>pip install xtuner[deepspeed]</code>；ds_report 检查</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.3</span>转换类</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>pth_to_hf 报 shape mismatch</td><td>config 路径和 pth 不匹配；用对应 config</td></tr>
+    <tr><td>merge 后效果差</td><td>QLoRA base 自动 dequant，但跟 fp16 推理会有微小差；可接受</td></tr>
+    <tr><td>HF 加载报 missing adapter_config</td><td>pth_to_hf 输出 dir 完整；检查 adapter_config.json</td></tr>
+    <tr><td>InternVL convert 报 weights 不全</td><td>InternVL 有自己 convert 子命令；不要用通用 pth_to_hf</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.4</span>推理 / 部署类</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>chat 输出乱码</td><td>prompt_template 不对；用对应模型的 template</td></tr>
+    <tr><td>chat 加 adapter 慢</td><td>正常，每次都按 LoRA + base 算；用 merge 后版本</td></tr>
+    <tr><td>vLLM / LMDeploy 加载 merge 后 模型失败</td><td>tokenizer 一起保；检查 chat_template</td></tr>
+    <tr><td>VL 推理无图输出</td><td>检查 image_token_index 和占位符</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.5</span>多卡 / 多机</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>NCCL hang</td><td>查 NCCL_SOCKET_IFNAME；多机要 IB</td></tr>
+    <tr><td>HF cache 多机冲突</td><td>每节点单独 cache；或共用 NFS</td></tr>
+    <tr><td>ZeRO-3 + LoRA 训不动</td><td>升 peft &gt;= 0.11、transformers &gt;= 4.45</td></tr>
+    <tr><td>sequence parallel 没生效</td><td>命令行 <code>--seq-parallel-size N</code> + config 里 SequenceParallelSampler</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.6</span>调试技巧</h2>
+
+<pre><code># 1) 小模型先跑通
+pretrained_model_name_or_path = "internlm/internlm2-chat-1_8b"
+
+# 2) 短跑
+max_epochs = 1
+save_steps = 50
+
+# 3) verbose
+export MMENGINE_LOG_LEVEL=DEBUG
+
+# 4) 用 EvaluateChatHook 实时看输出
+custom_hooks = [
+    dict(type=EvaluateChatHook,
+         tokenizer=tokenizer,
+         every_n_iters=50,
+         evaluation_inputs=["你好", "请介绍 Python"]),
+]</code></pre>
+
+<h2 class="section"><span class="secnum">11.7</span>这章你需要带走的</h2>
+<ul>
+  <li>config 类问题查 Registry / type 拼写；</li>
+  <li>OOM 优先 QLoRA + grad_ckpt；</li>
+  <li>转换出问题用对应 config + 对应 pth；VL 走专用 convert；</li>
+  <li>EvaluateChatHook 是 XTuner 招牌调试工具。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch10.html"><div class="direction">← 上一章</div><div class="title">多模态 InternVL</div></a>
+  <a class="next" href="ch12.html"><div class="direction">下一章 →</div><div class="title">导出与 LMDeploy 部署</div></a>
+</div>
+</main></div></body></html>

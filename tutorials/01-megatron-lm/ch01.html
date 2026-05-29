@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 1 章 · 项目背景与定位 · Megatron-LM</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Megatron-LM</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li class="current"><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">环境准备与安装</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：跑通最小可见的训练循环</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：rank / parallel state …</a></li>
+      <li><a data-num="05" href="ch05.html">配置系统：arguments.py 全字段拆解</a></li>
+      <li><a data-num="06" href="ch06.html">数据流水线：indexed dataset 与 mmap</a></li>
+      <li><a data-num="07" href="ch07.html">张量并行 TP 与列并行 / 行并行的实现</a></li>
+      <li><a data-num="08" href="ch08.html">流水线并行 PP 与 interleaved sche…</a></li>
+      <li><a data-num="09" href="ch09.html">序列并行 SP / 上下文并行 CP</a></li>
+      <li><a data-num="10" href="ch10.html">性能优化：fused kernel / flash-a…</a></li>
+      <li><a data-num="11" href="ch11.html">OOM、NCCL hang、loss spike 排查…</a></li>
+      <li><a data-num="12" href="ch12.html">Checkpoint：Megatron ↔ Huggi…</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：从 pretrain_gpt.py 顺藤摸瓜</a></li>
+      <li><a data-num="A" href="appendix-a.html">论文与延伸阅读</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">Megatron-LM</a>
+  <span class="sep">›</span>
+  第 1 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 01</div>
+  <h1>项目背景与定位</h1>
+  <div class="meta"><span>📌 本章基于 NVIDIA/Megatron-LM · commit 432d76b2b8bf （2026-05-26）。详见 版本基线 。</span></div>
+</div>
+
+<h2>1.1 一句话定位</h2>
+<p>Megatron-LM 是 NVIDIA 出品的、<strong>专门为千亿参数级别 Transformer 在 GPU 集群上高效预训练</strong>而设计的代码库。它不是一个开箱即用的"训练 SaaS"，而更像 NVIDIA 自己用来跑论文、跑客户案例、再不断把"我们当时这样写最快"沉淀回 GitHub 的工程参考实现。</p>
+<p>如果你看过 GPT-3、Megatron-Turing NLG 530B、Llama 2、Mixtral、Nemotron、Grok-1 等模型的技术报告，里面频繁出现的"我们采用 TP=8、PP=16、SP、selective activation recomputation……"这些术语，<strong>绝大多数都是 Megatron-LM 这一行行代码里冒出来的</strong>。它的影响力体现在两个层面：一是直接被使用，二是被其他框架（DeepSpeed-Megatron、Megatron-DeepSpeed、Megatron-Core、NeMo、ColossalAI 的部分模块）当作底座或抄作业的目标。</p>
+
+<h2>1.2 为什么要存在这样一个项目</h2>
+<p>要回答"为什么要专门写一个 Megatron-LM"，得回到 2019 年的时间点。当时业界的常态是：</p>
+<ul>
+  <li>PyTorch DDP（数据并行）已经成熟，可以把同一个模型复制到很多张卡上，每张卡看不同的数据；</li>
+  <li>但 GPT-2 1.5B 那一代模型，<strong>单卡显存已经塞不下完整模型</strong>了，更别说优化器状态和激活值；</li>
+  <li>直接用 ZeRO 还很初期，PyTorch 自带的并行能力非常有限。</li>
+</ul>
+
+<p>Megatron 当时给出的核心答案是"<strong>沿着 Transformer 自身的结构去切</strong>"：</p>
+<ol>
+  <li>Attention 的 QKV 投影和 MLP 的两层 Linear 可以按列 / 按行切到不同 GPU，靠 <code>AllReduce</code> 拼起来 —— 这就是<strong>张量并行 (Tensor Parallelism, TP)</strong>；</li>
+  <li>不同 Transformer Layer 可以拆到不同 GPU 上，让流水线推着 micro-batch 走 —— 这就是<strong>流水线并行 (Pipeline Parallelism, PP)</strong>；</li>
+  <li>再叠加传统的<strong>数据并行 (DP)</strong>，构成"3D 并行"。</li>
+</ol>
+
+<p>所谓 3D 并行的总卡数 $W$ 满足：</p>
+<p>$$W = \mathrm{TP} \times \mathrm{PP} \times \mathrm{DP}$$</p>
+<p>例如 GPT-3 175B 的标准配置（见 <code>examples/gpt3/train_gpt3_175b_distributed.sh</code>）就是 $\mathrm{TP}=8,\;\mathrm{PP}=16,\;\mathrm{DP}=12$，即 $W = 8\times16\times12 = 1536$ 张卡。</p>
+
+<p>之后几年里，Megatron-LM 又陆续把 Sequence Parallelism（SP）、Context Parallelism（CP）、Expert Parallelism（EP）、Selective Activation Recomputation、Distributed Optimizer 等新点子加了进来。可以说，<strong>当下大模型工业训练里能听到的所有"并行词汇"，几乎都能在它的代码里找到对应实现</strong>。</p>
+
+<h2>1.3 它和这些项目是什么关系</h2>
+<p>初学者最容易混淆的就是几个"长得很像"的名字：</p>
+
+<table>
+  <thead>
+    <tr><th style="width:180px">名字</th><th style="width:110px">关系</th><th>一句话区别</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><strong>Megatron-LM</strong></td>      <td>本书主角</td>     <td>NVIDIA 的预训练代码库，单仓库内可直接跑端到端 GPT/BERT/T5</td></tr>
+    <tr><td><strong>Megatron-Core</strong></td>    <td>同一团队</td>     <td>Megatron-LM 内部抽出来的"并行基础库"，被 NeMo、Megatron-LM 共享</td></tr>
+    <tr><td><strong>Megatron-DeepSpeed</strong></td><td>微软分叉</td>     <td>Microsoft 把 DeepSpeed 的 ZeRO / pipeline 引擎接到 Megatron 上的 fork，曾用来训 MT-NLG 530B</td></tr>
+    <tr><td><strong>NeMo</strong></td>             <td>同一团队</td>     <td>NVIDIA 端到端框架，封装 Megatron-Core 之上，多模态全包</td></tr>
+    <tr><td><strong>TransformerEngine</strong></td><td>同一团队</td>     <td>NVIDIA 的 FP8 / FP16 优化算子库，被 Megatron 调用</td></tr>
+  </tbody>
+</table>
+
+<div class="callout tip">
+  <span class="label">学习路径</span>
+  先 Megatron-LM 把概念吃透，再去看 Megatron-Core 抽象，最后看 NeMo 怎么把这套能力做成"配置文件即一切"。
+</div>
+
+<h2>1.4 设计哲学：硬件友好优先</h2>
+<p>通读 Megatron 源码会感觉到非常浓的"NVIDIA 工程师味"：</p>
+<ul>
+  <li><strong>不掩盖硬件细节</strong>。NCCL、CUDA stream、tensor 形状、通信拓扑全都写在代码里能看见的位置，没有过度的中间抽象层。</li>
+  <li><strong>优先 H100/A100，其次才是其他</strong>。fused RMSNorm、fused softmax、FlashAttention-3、TransformerEngine FP8 这些算子在 H100 上一路开到顶。</li>
+  <li><strong>追求可复现的极限性能</strong>。仓库里到处是"用 X 个 GPU 训这个尺寸的模型每秒能算多少 tokens"的硬基准，PR 合并前都要跑性能 regression。</li>
+  <li><strong>不追求"封装漂亮"</strong>。函数签名经常 20+ 个参数；同一个概念在不同地方有不同名字；CLI flag 数量惊人。它接受这一切，换来的是"读到代码就知道在哪条 stream 上算什么"。</li>
+</ul>
+
+<p>这意味着两件事：你想用它，必须接受<strong>陡峭的上手曲线</strong>；但<strong>只要你愿意读，它愿意把所有事情告诉你</strong>。这恰恰是写一本中文 tutorial 的价值所在 —— 帮你跨过那条陡峭的曲线。</p>
+
+<h2>1.5 它适合用来做什么、不适合做什么</h2>
+
+<table>
+  <thead>
+    <tr><th style="width:90px">判断</th><th>典型场景</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><strong>✅ 适合</strong></td><td>千亿参数级别的从零预训练（GPT 风格 / Llama 风格 / Mixtral MoE）</td></tr>
+    <tr><td></td><td>几十亿到百亿模型的"工业级继续预训练"，需要吃满 H100 集群的场景</td></tr>
+    <tr><td></td><td>想用 FP8 / FlashAttention-3 / Distributed Optimizer 等前沿优化</td></tr>
+    <tr><td></td><td>想看看"千亿模型工业训练代码长什么样"的学习者</td></tr>
+    <tr><td><strong>❌ 不适合</strong></td><td>单卡 / 几张消费级卡的微调 —— LLaMA-Factory、Axolotl、Unsloth 更合适</td></tr>
+    <tr><td></td><td>想 5 分钟跑通 demo —— Megatron 的最小复现至少需要几小时上手</td></tr>
+    <tr><td></td><td>跑非标准结构 / 非 NVIDIA GPU 的训练</td></tr>
+    <tr><td></td><td>大量 RLHF —— 它有相关功能但不是首选，可以看 OpenRLHF / verl / TRL</td></tr>
+  </tbody>
+</table>
+
+<h2>1.6 本书将怎么带你走完这趟旅程</h2>
+<p>接下来的章节会按这样的顺序展开：</p>
+<ul>
+  <li><strong>第 2–3 章</strong>先把环境搭起来、跑通一个 345M 参数的小 GPT 预训练，让你有"这东西在我电脑上动起来了"的实感；</li>
+  <li><strong>第 4 章</strong>把整本书后面会反复出现的关键词（rank、parallel group、micro-batch、pipeline stage）讲清楚，是后续所有章节的术语字典；</li>
+  <li><strong>第 5–9 章</strong>是"硬核区"：配置系统、数据流水线、三种并行的实现细节；</li>
+  <li><strong>第 10 章</strong>讲那些让你"训得起也训得快"的优化技巧；</li>
+  <li><strong>第 11–12 章</strong>是工程师最关心的"出事了怎么办"以及"模型练好了怎么放出去用"；</li>
+  <li><strong>第 13 章</strong>给你一张代码地图，下次自己读源码不再迷路。</li>
+</ul>
+
+<p>读完这本书的目标，<strong>不是你能"从零写一个 Megatron-LM"，而是当 Megatron-LM 出现在你的项目里时，你敢动它、读得懂它、改得了它</strong>。这就够了。</p>
+
+<h2>1.7 2024–2026 重要更新时间线</h2>
+
+<p>Megatron-LM 不是 2020 那个 "GPT-3 论文配套代码" 了；最近两年加了一堆新东西。下表按时间倒序，每行附本书后续讨论位置：</p>
+
+<table>
+  <thead><tr><th style="width:120px">时间</th><th>更新</th><th>本书位置</th></tr></thead>
+  <tbody>
+    <tr><td>2026-Q1</td>  <td>Kitchen Quantization 训练时量化（<code>arguments.py:3335</code>）</td>          <td>第 10 章</td></tr>
+    <tr><td>2025-Q4</td>  <td>异构模型（Heterogeneous）支持（<code>arguments.py:3194</code>）</td>            <td>第 9 章</td></tr>
+    <tr><td>2025-Q4</td>  <td>Multi-Token Prediction（MTP）训练目标</td>                                     <td>第 4 章 / 第 10 章</td></tr>
+    <tr><td>2025-Q3</td>  <td>Mamba SSM + Context Parallel 联合（<code>core/ssm/mamba_context_parallel.py</code>）</td><td>第 9 章</td></tr>
+    <tr><td>2025-Q3</td>  <td>Multi-head Latent Attention（MLA）（<code>arguments.py:3150</code>、<code>multi_latent_attention.py:1437</code>）</td><td>第 7 章 / 第 10 章</td></tr>
+    <tr><td>2025-Q2</td>  <td>Async dist-checkpointing（<code>dist_checkpointing/strategies/filesystem_async.py</code>）</td><td>第 12 章</td></tr>
+    <tr><td>2025-Q2</td>  <td>Hybrid CP schedule（<code>pipeline_parallel/hybrid_cp_schedule.py</code>）</td>  <td>第 8 章 / 第 9 章</td></tr>
+    <tr><td>2025-Q1</td>  <td>Packed sequence 支持（<code>datasets/packed_seq_params.py</code>）</td>         <td>第 6 章 / 第 10 章</td></tr>
+    <tr><td>2024-Q4</td>  <td>RL 子系统（<code>megatron/rl/</code>、<code>arguments.py:2355</code>）</td>      <td>第 4 章</td></tr>
+    <tr><td>2024-Q4</td>  <td>MoE Flex Token Dispatcher（<code>moe/token_dispatcher.py:1395</code>）</td>      <td>第 10 章</td></tr>
+    <tr><td>2024-Q3</td>  <td>FP8 训练（TransformerEngine 深度集成）</td>                                      <td>第 10 章</td></tr>
+    <tr><td>2024-Q2</td>  <td>MCore（<code>megatron/core/</code>）成为推荐接口，老 <code>megatron/legacy/</code> 进入维护</td><td>第 13 章</td></tr>
+  </tbody>
+</table>
+
+<h2>1.8 Megatron-LM / Megatron-Core / NeMo：谁是谁</h2>
+
+<p>这三个名字经常混用，搞清楚不绕弯：</p>
+
+<table>
+  <thead><tr><th style="width:200px">名字</th><th>定位</th><th>仓库位置</th></tr></thead>
+  <tbody>
+    <tr><td><strong>Megatron-LM</strong></td>             <td>顶层训练框架（含数据 / launcher / args / pretrain 脚本）</td>  <td><code>NVIDIA/Megatron-LM</code></td></tr>
+    <tr><td><strong>Megatron-Core (MCore)</strong></td>   <td>底层并行 + 算子库（Transformer / 并行 / 优化器 / dist-ckpt）</td><td>同仓库的 <code>megatron/core/</code> 目录；也单独 pip 发布 <code>megatron-core</code></td></tr>
+    <tr><td><strong>NeMo / NeMo-Framework</strong></td>   <td>用 MCore 搭的高层产品框架（多模态 / 语音 / LLM 一站式）</td>   <td><code>NVIDIA/NeMo</code></td></tr>
+    <tr><td><strong>NeMo-RL / NeMo-Skills</strong></td>   <td>NeMo 之上的 RL / 评测扩展</td>                                <td><code>NVIDIA/NeMo-RL</code></td></tr>
+    <tr><td><strong>Megatron-Bridge</strong></td>         <td>Megatron ↔ HuggingFace checkpoint 互转工具</td>              <td>独立仓库</td></tr>
+  </tbody>
+</table>
+
+<p>本书主线是 <strong>Megatron-LM 仓库本体 + 其 <code>core/</code> 目录</strong>。后面提到 "MCore" 时指的就是 <code>megatron/core/</code>。</p>
+
+<div class="chapter-foot">
+  <a class="prev" href="index.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">本书目录</div>
+  </a>
+  <a class="next" href="ch02.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">环境准备与安装</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

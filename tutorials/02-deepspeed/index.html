@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>DeepSpeed · 中文 Tutorial 入门书</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">DeepSpeed</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与版本矩阵</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：第一次跑通 DeepSpeed</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：DeepSpeedEngine 与初始化流程</a></li>
+      <li><a data-num="05" href="ch05.html">ZeRO 三阶段拆解：到底分了什么、什么时候 all-…</a></li>
+      <li><a data-num="06" href="ch06.html">Offload：CPU / NVMe 卸载的代价与收益</a></li>
+      <li><a data-num="07" href="ch07.html">DeepSpeed config 全字段词典</a></li>
+      <li><a data-num="08" href="ch08.html">与 HuggingFace Trainer 集成的源码…</a></li>
+      <li><a data-num="09" href="ch09.html">Pipeline 引擎 / 3D 并行 / MoE</a></li>
+      <li><a data-num="10" href="ch10.html">DeepSpeed-Inference 与 DeepS…</a></li>
+      <li><a data-num="11" href="ch11.html">性能调优：bucket size / overlap …</a></li>
+      <li><a data-num="12" href="ch12.html">常见错误与解决：cpu_adam、stage 3 ha…</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：从 deepspeed.initialize…</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  DeepSpeed
+</div>
+
+<div class="hero">
+  <h1>DeepSpeed</h1>
+  <p class="tagline">中文 Tutorial 入门书</p>
+</div>
+
+<div class="chapter-meta">
+  <strong>📌 版本基线：</strong> <code>deepspeedai/DeepSpeed</code> · <code>master</code> · commit <code>510ebe58e4e4</code> (2026-05-25) · 详见 <a href="../../VERSIONS.html">版本基线表</a>。
+</div>
+
+<blockquote>
+  <p><strong>面向</strong>：用 HuggingFace Trainer 时见过 <code>--deepspeed ds_config.json</code> 不知道这文件里到底在写什么的开发者。</p>
+  <p><strong>前置</strong>：PyTorch DDP 用过，知道"梯度同步"是怎么回事；理解 fp16/bf16 混合精度。</p>
+</blockquote>
+
+<h2>本书的目标</h2>
+<ul>
+  <li>看到一份 <code>ds_config.json</code>，能立即说出每一项在控制什么硬件资源；</li>
+  <li>在 ZeRO-1 / 2 / 3 / Offload 之间根据 GPU 数量和模型大小做出合理选择；</li>
+  <li>用 HF Trainer + DeepSpeed 跑通从 SFT 到全量预训练的常见场景。</li>
+</ul>
+
+<h2>目录</h2>
+<table class="toc-table">
+  <thead><tr><th style="width:78px">章节</th><th>标题</th><th style="width:90px">状态</th></tr></thead>
+  <tbody>
+    <tr><td>序</td>      <td>为什么 ZeRO 改变了一切</td><td>✅</td></tr>
+    <tr><td>第 1 章</td> <td><a href="ch01.html">项目背景与定位</a></td><td>✅</td></tr>
+    <tr><td>第 2 章</td> <td><a href="ch02.html">安装与版本矩阵（CUDA / PyTorch / DS 兼容表）</a></td><td>✅</td></tr>
+    <tr><td>第 3 章</td> <td><a href="ch03.html">快速上手：第一次跑通 DeepSpeed</a></td><td>✅</td></tr>
+    <tr><td>第 4 章</td> <td><a href="ch04.html">核心概念：<code>DeepSpeedEngine</code> 与初始化流程</a></td><td>✅</td></tr>
+    <tr><td>第 5 章</td> <td><a href="ch05.html">ZeRO 三阶段拆解：到底分了什么、什么时候 all-gather</a></td><td>✅</td></tr>
+    <tr><td>第 6 章</td> <td><a href="ch06.html">Offload：CPU / NVMe 卸载的代价与收益</a></td><td>✅</td></tr>
+    <tr><td>第 7 章</td> <td><a href="ch07.html">DeepSpeed config 全字段词典</a></td><td>✅</td></tr>
+    <tr><td>第 8 章</td> <td><a href="ch08.html">与 HuggingFace Trainer 集成的源码路径</a></td><td>✅</td></tr>
+    <tr><td>第 9 章</td> <td><a href="ch09.html">Pipeline 引擎 / 3D 并行 / MoE</a></td><td>✅</td></tr>
+    <tr><td>第 10 章</td><td><a href="ch10.html">DeepSpeed-Inference 与 DeepSpeed-MII</a></td><td>✅</td></tr>
+    <tr><td>第 11 章</td><td><a href="ch11.html">性能调优：bucket size / overlap / fused optimizer</a></td><td>✅</td></tr>
+    <tr><td>第 12 章</td><td><a href="ch12.html">常见错误与解决：cpu_adam、stage 3 hang、bf16 NaN</a></td><td>✅</td></tr>
+    <tr><td>第 13 章</td><td><a href="ch13.html">源码导读：从 <code>deepspeed.initialize()</code> 开始</a></td><td>✅</td></tr>
+  </tbody>
+</table>
+
+<div class="chapter-meta">📁 配套源码：<code>../../repos/deepspeed/</code> &nbsp;·&nbsp; 🔗 上一级：<a href="../../index.html">总目录</a></div>
+
+</main>
+</div>
+</body>
+</html>

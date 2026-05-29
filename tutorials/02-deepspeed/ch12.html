@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 12 章 · 常见错误与解决 · DeepSpeed</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">DeepSpeed</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与版本矩阵</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：第一次跑通 DeepSpeed</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：DeepSpeedEngine 与初始化流程</a></li>
+      <li><a data-num="05" href="ch05.html">ZeRO 三阶段拆解：到底分了什么、什么时候 all-…</a></li>
+      <li><a data-num="06" href="ch06.html">Offload：CPU / NVMe 卸载的代价与收益</a></li>
+      <li><a data-num="07" href="ch07.html">DeepSpeed config 全字段词典</a></li>
+      <li><a data-num="08" href="ch08.html">与 HuggingFace Trainer 集成的源码…</a></li>
+      <li><a data-num="09" href="ch09.html">Pipeline 引擎 / 3D 并行 / MoE</a></li>
+      <li><a data-num="10" href="ch10.html">DeepSpeed-Inference 与 DeepS…</a></li>
+      <li><a data-num="11" href="ch11.html">性能调优：bucket size / overlap …</a></li>
+      <li class="current"><a data-num="12" href="ch12.html">常见错误与解决：cpu_adam、stage 3 ha…</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：从 deepspeed.initialize…</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">DeepSpeed</a>
+  <span class="sep">›</span>
+  第 12 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 12</div>
+  <h1>常见错误与解决：cpu_adam、stage 3 hang、bf16 NaN</h1>
+  <div class="meta"><span>📌 本章基于 GitHub issues 高频问题与本基线 commit 510ebe58e4e4 。 调试 DeepSpeed 的第一句口诀： 先跑 ds_report ，把输出贴 issue。</span></div>
+</div>
+
+<h2>12.1 调试链路总览</h2>
+
+<table>
+  <thead><tr><th style="width:50px">序</th><th>第一步要看的</th><th>看什么</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td><code>ds_report</code></td>                                  <td>op 是否编译、CUDA / PyTorch / NCCL 版本</td></tr>
+    <tr><td>2</td><td><code>nvidia-smi</code></td>                                  <td>显存余量、GPU 利用率</td></tr>
+    <tr><td>3</td><td><code>NCCL_DEBUG=INFO ./train.sh 2&gt;&amp;1 | tee log</code></td><td>多机 hang 时尤其重要</td></tr>
+    <tr><td>4</td><td><code>wall_clock_breakdown: true</code></td>                  <td>看 fwd/bwd/step 谁慢</td></tr>
+    <tr><td>5</td><td>ds_config 的 pydantic 校验报错</td>                              <td>JSON 字段错</td></tr>
+  </tbody>
+</table>
+
+<h2>12.2 安装期错误（参见第 2 章 2.6 节）</h2>
+
+<table>
+  <thead><tr><th style="width:300px">现象</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td><code>nvcc fatal: unsupported gpu architecture</code></td><td><code>export TORCH_CUDA_ARCH_LIST="8.0;9.0"</code></td></tr>
+    <tr><td><code>FusedAdam: [NO]</code></td>                          <td><code>DS_BUILD_FUSED_ADAM=1 pip install -U --force-reinstall deepspeed --no-build-isolation</code></td></tr>
+    <tr><td><code>CPUAdam: [NO]</code></td>                            <td><code>DS_BUILD_CPU_ADAM=1 pip ...</code></td></tr>
+    <tr><td><code>aio not built</code></td>                            <td><code>apt install libaio-dev</code> 后 <code>DS_BUILD_AIO=1</code></td></tr>
+  </tbody>
+</table>
+
+<h2>12.3 启动期错误</h2>
+
+<table>
+  <thead><tr><th style="width:300px">报错</th><th>原因</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td><code>pydantic.ValidationError: ... train_batch_size</code></td><td>三个 batch 字段不一致</td><td>留两个 + 一个 "auto"</td></tr>
+    <tr><td><code>bf16 and fp16 cannot both be enabled</code></td>          <td>同时开 bf16/fp16</td><td>二选一</td></tr>
+    <tr><td><code>RuntimeError: Address already in use</code></td>          <td>master_port 占用</td><td>换端口 / kill 残留进程</td></tr>
+    <tr><td><code>NCCL Error: unhandled cuda error</code></td>              <td>多卡 driver 版本不一致 / NVLink 故障</td><td>升 / 一致化 driver；查 <code>nvidia-smi topo -m</code></td></tr>
+    <tr><td><code>FileNotFoundError: ds_config.json</code></td>             <td>路径问题</td><td>绝对路径 / 在脚本所在目录运行</td></tr>
+    <tr><td><code>RuntimeError: missing required env: LOCAL_RANK</code></td><td>用了 python 直接跑，没走 launcher</td><td>用 <code>deepspeed</code> 或 <code>torchrun</code></td></tr>
+  </tbody>
+</table>
+
+<h2>12.4 ZeRO-3 hang（最难调）</h2>
+
+<p>典型表现：训练启动后 GPU 利用率 0，stdout 无新输出，几分钟后 NCCL timeout。可能原因：</p>
+
+<table>
+  <thead><tr><th style="width:300px">原因</th><th>诊断方法</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td>某 rank forward 没碰到的层，<br/>别人在 all-gather</td><td>开 <code>NCCL_DEBUG=INFO</code>，看 rank 间通信不对称</td><td>检查模型是否有 <code>if rank==0</code> 等分支；统一控制流</td></tr>
+    <tr><td>一个 rank 早 return 了</td>                                    <td>同上</td>                                       <td>模型 forward 中所有 rank 必须执行同样数量的 module</td></tr>
+    <tr><td>数据 sampler 不一致</td>                                       <td>各 rank 打印 batch shape</td>                   <td>用 <code>DistributedSampler</code>；不要自己 shuffle</td></tr>
+    <tr><td>参数初始化没分布式 broadcast</td>                                <td>各 rank 打印 model 参数 hash</td>                <td>初始化在 rank 0 → <code>broadcast</code>；或用 DS context manager</td></tr>
+    <tr><td>用 PyTorch 调度 + DS 同时存在</td>                              <td>看你是不是手写 <code>backward()</code></td>      <td>必须用 <code>engine.backward()</code></td></tr>
+  </tbody>
+</table>
+
+<p>调 hang 的杀手锏：</p>
+
+<pre><code># 1. 打开 NCCL 详细日志
+export NCCL_DEBUG=INFO
+export TORCH_DISTRIBUTED_DEBUG=DETAIL
+
+# 2. 把 timeout 调大，让 hang 暴露出来而不是直接 fail
+export NCCL_TIMEOUT=3600   # 1 小时
+
+# 3. 打开 DS 自己的 wall clock breakdown，看哪一步卡住
+# ds_config.json: "wall_clock_breakdown": true</code></pre>
+
+<h2>12.5 bf16 / fp16 NaN</h2>
+
+<table>
+  <thead><tr><th style="width:280px">现象</th><th>多半原因</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td>训了几十步 loss 突变 NaN</td>            <td>fp16 数值溢出</td>                <td>改 bf16；降 LR；改 <code>gradient_clipping</code></td></tr>
+    <tr><td>loss 一开始就 NaN</td>                   <td>数据预处理坏了</td>                <td>查 dataloader 给的 input 是否有 NaN / overflow token</td></tr>
+    <tr><td>bf16 训得稳但 eval 时 NaN</td>           <td>eval 没切 bf16</td>                <td>HF Trainer 同时设 <code>bf16=True, bf16_full_eval=True</code></td></tr>
+    <tr><td>loss scale 频繁缩水</td>                  <td>fp16 边界</td>                    <td>升 <code>initial_scale_power</code>；或切 bf16</td></tr>
+    <tr><td>grad norm 爆涨</td>                       <td>样本 outlier / LR 过大</td>        <td>开 <code>gradient_clipping: 1.0</code>；剔脏样本</td></tr>
+  </tbody>
+</table>
+
+<h2>12.6 内存不足</h2>
+
+<table>
+  <thead><tr><th style="width:280px">现象</th><th>修复路线</th></tr></thead>
+  <tbody>
+    <tr><td>第 1 步就 CUDA OOM</td>                      <td>开 <code>activation_checkpointing</code>、bf16；降 batch；改 ZeRO-2 → ZeRO-3</td></tr>
+    <tr><td>训几百步后 OOM</td>                          <td>碰到长样本；开 packing 或卡 cutoff_len；样本长度 sort</td></tr>
+    <tr><td>save_checkpoint 时 OOM</td>                  <td>开 <code>stage3_gather_16bit_weights_on_model_save</code> 时要小心：保存的是 rank 0 上 gather 后完整模型；CPU offload</td></tr>
+    <tr><td>多卡某张 OOM 别张没事</td>                    <td>用了 DataParallel？换 DDP / DS 模式；检查 <code>--num_gpus</code> 是否一致</td></tr>
+    <tr><td>NVMe offload 时反复 OOM</td>                  <td>检查 <code>offload_param.max_in_cpu</code>；nvme_path 路径是否真 NVMe</td></tr>
+  </tbody>
+</table>
+
+<h2>12.7 checkpoint / 保存恢复问题</h2>
+
+<table>
+  <thead><tr><th style="width:300px">现象</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td>ZeRO-3 保存后 <code>pytorch_model.bin</code> 不存在</td><td>config 必须有 <code>stage3_gather_16bit_weights_on_model_save: true</code></td></tr>
+    <tr><td>ZeRO-3 保存的是 shard，怎么合？</td>                  <td>用仓库自带 <code>zero_to_fp32.py</code>：<code>python deepspeed/utils/zero_to_fp32.py CHECKPOINT_DIR OUTPUT_DIR [--max_shard_size 5GB] [--safe_serialization] [--tag global_step100] [--exclude_frozen_parameters]</code></td></tr>
+    <tr><td>resume 训练 step 不连续</td>                          <td><code>load_checkpoint</code> 返回 (path, client_state)，要从 client_state 取 step / epoch 接着跑</td></tr>
+    <tr><td>多卡数 / 配置改了之后 resume 失败</td>                 <td>DS checkpoint 强绑定 ZeRO stage + DP 数；改了要重新预训</td></tr>
+    <tr><td>checkpoint 文件极大（占盘几百 GB）</td>                <td>保存频率太高 / 没限制；设 <code>save_total_limit</code>；ZeRO-3 + offload 时只保存 16bit</td></tr>
+  </tbody>
+</table>
+
+<h2>12.8 推理 / merge 错误</h2>
+
+<table>
+  <thead><tr><th style="width:300px">现象</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td><code>init_inference: tensor parallel not divisible</code></td><td>hidden_size / num_heads / vocab 不是 tp_size 倍数</td></tr>
+    <tr><td>推理输出乱码</td>                                           <td>kernel_inject 替换错；试 <code>replace_with_kernel_inject=False</code></td></tr>
+    <tr><td>训完想 merge LoRA 但模型是 ZeRO-3 切的</td>                  <td>先 <code>zero_to_fp32.py</code> 合一份完整 HF 权重再 merge</td></tr>
+  </tbody>
+</table>
+
+<h2>12.9 多机训练特有问题</h2>
+
+<table>
+  <thead><tr><th style="width:300px">现象</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td>ssh 跨机连不上</td>                                       <td>配 ssh 免密；<code>~/.ssh/config</code> 写好 Host；hostfile 用主机名 / 别名</td></tr>
+    <tr><td>所有进程读 ds_config.json 时 race</td>                    <td>config 放共享文件系统，所有节点路径一致</td></tr>
+    <tr><td>NCCL 卡在 init</td>                                       <td>查防火墙是否开放 <code>NCCL_PORT_RANGE</code>；查 <code>NCCL_SOCKET_IFNAME</code> 是不是选对网卡</td></tr>
+    <tr><td>训练慢 5 倍</td>                                          <td>没启用 InfiniBand；<code>NCCL_IB_DISABLE=0</code>，确认 <code>nvidia-smi topo</code> 显示 NVLink/IB</td></tr>
+    <tr><td>跨机 hostfile 写法不熟</td>                                <td><code>worker-1 slots=8</code> 每行一台；slots 即 GPU 数</td></tr>
+    <tr><td>有的机器编译过 op，有的没编</td>                            <td>提前 <code>DS_BUILD_OPS=1</code> 统一编；或共享 wheel 缓存</td></tr>
+  </tbody>
+</table>
+
+<h2>12.10 提交 issue 的最小信息清单</h2>
+
+<p>遇到 DS 自身 bug 时（不是配置 / 数据问题），给 GitHub 提 issue 前准备这些：</p>
+
+<ol>
+  <li><code>ds_report</code> 完整输出；</li>
+  <li><code>pip list | grep -i 'torch\|deepspeed\|transformers\|accelerate\|peft\|bitsandbytes\|flash'</code>；</li>
+  <li>OS 信息：<code>uname -a</code>，CUDA 版本：<code>nvcc --version</code>，driver 版本：<code>nvidia-smi</code>；</li>
+  <li>能复现的最小脚本（≤ 50 行）；</li>
+  <li>完整 ds_config.json；</li>
+  <li>完整报错堆栈（<code>NCCL_DEBUG=INFO + TORCH_DISTRIBUTED_DEBUG=DETAIL</code> 时的）；</li>
+  <li>用 <code>deepspeed --num_gpus N script.py</code> 时的 N、是否多机；</li>
+  <li>如果是 HF Trainer + DS，提供 TrainingArguments 的 dict 化输出。</li>
+</ol>
+
+<h2>12.11 Stage 3 "悄悄变慢"：trace cache 进入 INVALID</h2>
+
+<p>ch05.11 提过 <code>PartitionedParameterCoordinator</code> 的三态 trace 机制。INVALID 状态<strong>不会报错</strong>，只是 Coordinator 退化为同步 all-gather，整个训练时间会几倍恶化。常见触发原因：</p>
+
+<table>
+  <thead><tr><th style="width:300px">触发</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td>模型 forward 里有 <code>if rank == 0: ...</code> 这类 rank 分支</td><td>把所有 rank 的 module 访问序列对齐；rank 特定逻辑挪到训练循环里做</td></tr>
+    <tr><td>动态控制流（不同样本走不同 module）</td>                       <td>用 <code>if/else</code> 但确保所有 rank 走同一分支；否则不要 stage 3</td></tr>
+    <tr><td>非全 rank 访问的外部参数没注册</td>                            <td>调 <code>deepspeed.zero.register_external_parameter(consumer_module, param)</code></td></tr>
+    <tr><td>动态构图（torch.compile / dynamic shape）频繁触发 recompile</td><td>关闭 dynamic shape；用 packing 让 seq 长度齐整</td></tr>
+  </tbody>
+</table>
+
+<p>诊断方法：</p>
+
+<pre><code># Coordinator 内部有这个 flag，但默认不输出 warning
+# 临时改源码：partitioned_param_coordinator.py 找 __log_trace_cache_warnings = True
+
+# 或简单地：跑 5 步，断点看 coordinator.__trace_mode 的值
+# COMPLETE = 健康；INVALID = 已退化</code></pre>
+
+<h2>12.12 ZenFlow 启用条件错误</h2>
+
+<table>
+  <thead><tr><th style="width:300px">现象</th><th>原因</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td><code>ZenFlow requires PyTorch >= 2.1</code></td>     <td>老 PyTorch</td>             <td>升 PyTorch 或换 SuperOffload</td></tr>
+    <tr><td><code>ZenFlow requires cpu offload enabled</code></td><td>没开 <code>offload_optimizer.device=cpu</code></td><td>补上 offload 字段，ZenFlow 只在 offload 路径下有意义</td></tr>
+    <tr><td>开了 ZenFlow + fused optimizer 第一步报错</td>          <td><code>FusedAdam</code> 与 <code>ZenFlowSelectiveAdamW</code> 冲突</td><td>config 不要写 <code>"optimizer": {"type": "AdamW"}</code>，让 DS 自动选 ZenFlow 版</td></tr>
+    <tr><td>ZenFlow 训练 loss 很慢才下降</td>                       <td><code>full_warm_up_rounds</code> 太长</td><td>调小 warmup；或 <code>topk_ratio</code> 调到 0.2+</td></tr>
+  </tbody>
+</table>
+
+<h2>12.13 Muon 优化器：fallback 与首步慢</h2>
+
+<table>
+  <thead><tr><th style="width:300px">现象</th><th>原因</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td>用 Muon 训练但发现 loss 第一步就 NaN</td>            <td>embedding / LM head 用了 Muon（Muon 对小张量不稳定）</td><td>给这些 param_group 写 <code>"use_muon": false</code>，走 AuxAdam 兜底</td></tr>
+    <tr><td>Muon 第一个 step 卡 30 秒</td>                       <td>Newton-Schulz 矩阵正交化迭代要 warm-up GPU kernel</td><td>正常，不是 bug；后续步会快</td></tr>
+    <tr><td>多 GPU 时 Muon 训练吞吐反而比 AdamW 低</td>           <td>Muon 自己的分布式版本需要 DS 包装 (<code>MuonWithAuxAdam</code>)</td><td>确认 <code>optimizer.type = "muon"</code> 写在 ds_config 里，不要自己 <code>import torch_muon</code></td></tr>
+    <tr><td>Muon checkpoint 加载到非 Muon 训练时报错</td>          <td>Muon optimizer state 有自定义字段</td><td>resume 必须保持优化器一致；不能 Muon 训一半切 AdamW</td></tr>
+  </tbody>
+</table>
+
+<div class="callout tip">
+  <span class="label">心法</span>
+  DS 这种"训练框架 + 系统软件"边界模糊的库，<strong>错误信息往往离根因很远</strong>。
+  调试时永远多问一句"我所看到的，真的是真相吗"；
+  打开 NCCL/Distributed/DS 三层 verbose 日志，比猜半天有用 100 倍。
+</div>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch11.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">性能调优：bucket size / overlap / fused optimizer</div>
+  </a>
+  <a class="next" href="ch13.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">源码导读：从 deepspeed.initialize() 开始</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

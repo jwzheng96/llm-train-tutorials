@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 8 章 · PPO 与 GRPO · LLaMA-Factory</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({
+  startOnLoad: true,
+  theme: 'neutral',
+  themeVariables: {
+    fontFamily: '-apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", sans-serif',
+    fontSize: '14px',
+    primaryColor: '#fbfaf6',
+    primaryTextColor: '#2a2723',
+    primaryBorderColor: '#8b1538',
+    lineColor: '#4d4a44',
+    secondaryColor: '#f3f1e8',
+    tertiaryColor: '#e9e6d9',
+    background: '#fbfaf6',
+    mainBkg: '#fbfaf6',
+    secondBkg: '#f3f1e8',
+    tertiaryTextColor: '#2a2723',
+    nodeBorder: '#c2bea9',
+    clusterBkg: '#f6f4eb',
+    clusterBorder: '#d6d3c4',
+    titleColor: '#8b1538',
+    edgeLabelBackground: '#fbfaf6',
+    textColor: '#2a2723'
+  },
+  flowchart: { htmlLabels: true, curve: 'basis' }
+});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">LLaMA-Factory</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">环境准备与安装</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：跑通你的第一次 LoRA SFT</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：6 类 args / template / …</a></li>
+      <li><a data-num="05" href="ch05.html">配置系统：YAML 全字段拆解</a></li>
+      <li><a data-num="06" href="ch06.html">SFT：全参 / LoRA / QLoRA / 长上下文</a></li>
+      <li><a data-num="07" href="ch07.html">DPO / ORPO / SimPO：偏好对齐</a></li>
+      <li class="current"><a data-num="08" href="ch08.html">PPO 与 GRPO：RLHF 全流程</a></li>
+      <li><a data-num="09" href="ch09.html">多模态：LLaVA / Qwen2-VL / Qwen…</a></li>
+      <li><a data-num="10" href="ch10.html">加速集成：DeepSpeed / FSDP / Uns…</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与调试</a></li>
+      <li><a data-num="12" href="ch12.html">模型导出：merge、量化、推理服务</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：Trainer 继承链与文件地图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">LLaMA-Factory</a>
+  <span class="sep">›</span>
+  第 8 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 08</div>
+  <h1>PPO 与 GRPO：RLHF 全流程</h1>
+  <div class="meta"><span>📌 本章基于 src/llamafactory/train/ppo/ 与 src/llamafactory/train/rm/ · commit 01398eb18dd4 。</span></div>
+</div>
+
+<h2>8.1 经典 RLHF 三阶段回顾</h2>
+
+<p>当 DPO 系算法不够用（多步推理、有可验证 reward）时，仍然要走经典 RLHF：</p>
+
+<div class="mermaid">
+flowchart LR
+  S0([Base 模型]) --> S1[Stage 1: SFT<br/>stage=sft, finetuning_type=lora]
+  S1 --> S2[Stage 2: Reward Model<br/>stage=rm]
+  S2 --> S3[Stage 3: PPO<br/>stage=ppo<br/>reward_model=saves/.../rm]
+  S3 --> Done([对齐模型])
+</div>
+
+<p>LLaMA-Factory 三阶段都用同一份 CLI，只换 YAML。</p>
+
+<h2>8.2 Stage 2：Reward Model 训练</h2>
+
+<p>仓库自带 <code>examples/train_lora/qwen3_lora_reward.yaml</code>：</p>
+
+<pre><code>### method
+stage: rm                          # 1) 阶段切到 rm
+do_train: true
+finetuning_type: lora
+lora_rank: 8
+lora_target: all
+
+### dataset
+dataset: dpo_en_demo               # 数据格式 = preference（chosen/rejected）
+template: qwen3_nothink
+
+### train
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 8
+learning_rate: 1.0e-4
+num_train_epochs: 3.0</code></pre>
+
+<h3>RM 的损失函数</h3>
+
+<p>把语言模型的 <code>lm_head</code> 换成一个标量头，输出 reward $r(x,y)$。然后在偏好对上做 Bradley-Terry 对比：</p>
+
+<p>$$\mathcal{L}_\text{RM} = -\mathbb{E}_{(x,y_w,y_l)}\!\left[\log \sigma\!\big(r(x,y_w) - r(x,y_l)\big)\right]$$</p>
+
+<p>训练好后 <code>saves/.../rm/</code> 里有：</p>
+<ul>
+  <li>LoRA 适配器（标量头权重在内）；</li>
+  <li><code>adapter_config.json</code>；</li>
+  <li><code>value_head.bin</code>（标量头单独保存）。</li>
+</ul>
+
+<div class="callout">
+  <span class="label">提示</span>
+  RM 数据 = DPO 数据。可以一份偏好数据集同时训 RM 和做 DPO，互为校验。
+</div>
+
+<h2>8.3 Stage 3：PPO</h2>
+
+<h3>PPO 目标函数</h3>
+
+<p>OpenAI 经典 PPO（actor-critic + clipped objective）：</p>
+
+<p>$$
+\mathcal{L}_\text{PPO}(\theta) = \mathbb{E}\!\left[\min\!\Big(\rho_t \hat A_t,\;\mathrm{clip}(\rho_t, 1-\epsilon, 1+\epsilon)\hat A_t\Big)\right]
+- c_v \mathcal{L}_v + c_e \mathcal{H}[\pi_\theta]
+$$</p>
+
+<p>其中 $\rho_t = \tfrac{\pi_\theta(a_t|s_t)}{\pi_{\theta_\text{old}}(a_t|s_t)}$ 是重要性比，$\hat A_t$ 是优势估计。LLaMA-Factory 还会加一项与 reference 的 KL 控制：</p>
+
+<p>$$r_\text{total}(x,y) = r_\phi(x,y) - \beta_\text{KL}\,\mathrm{KL}\!\big(\pi_\theta(\cdot|x)\,\|\,\pi_\text{ref}(\cdot|x)\big)$$</p>
+
+<h3>典型 PPO YAML</h3>
+
+<pre><code>### model
+model_name_or_path: Qwen/Qwen3-4B-Instruct-2507
+adapter_name_or_path: saves/qwen3-4b/lora/sft   # 从 SFT 后的 adapter 继续
+trust_remote_code: true
+
+### method
+stage: ppo
+do_train: true
+finetuning_type: lora
+lora_rank: 8
+lora_target: all
+reward_model: saves/qwen3-4b/lora/reward         # ★ 必填
+reward_model_type: lora                           # 这里 RM 也是 LoRA
+create_new_adapter: true                          # ★ 不要把 PPO 写回 SFT adapter
+
+### dataset
+dataset: alpaca_en_demo                           # 只需 prompt，PPO 不要 chosen/rejected
+template: qwen3_nothink
+cutoff_len: 1024
+
+### train
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 4
+learning_rate: 1.0e-5            # ★ PPO 学习率更小
+num_train_epochs: 1.0
+bf16: true
+
+### ppo
+ppo_buffer_size: 1
+ppo_epochs: 4
+ppo_score_norm: true
+ppo_target: 6.0
+ppo_whiten_rewards: true
+ppo_logger: tensorboard</code></pre>
+
+<h3>PPO 内部 4 个模型的角色</h3>
+
+<table>
+  <thead><tr><th style="width:140px">模型</th><th>是否更新</th><th>显存</th><th>谁出</th></tr></thead>
+  <tbody>
+    <tr><td><strong>policy</strong></td>   <td>每步</td>   <td>1×</td>  <td>基座 + 当前 LoRA</td></tr>
+    <tr><td><strong>reference</strong></td><td>冻结</td>   <td>1×</td>  <td>SFT 后的模型（基座 + SFT LoRA）</td></tr>
+    <tr><td><strong>reward</strong></td>   <td>冻结</td>   <td>~1×</td> <td><code>reward_model</code> 指定</td></tr>
+    <tr><td><strong>critic</strong></td>   <td>每步</td>   <td>~1×</td> <td>policy 顶部 value head，权重共享</td></tr>
+  </tbody>
+</table>
+
+<p>所以 PPO 显存开销 ≈ <strong>4 × LoRA SFT</strong>。这就是为什么 RLHF 在 LLaMA-Factory 里通常 7B 起步，70B 必须 ZeRO-3。</p>
+
+<h2>8.4 GRPO：去 critic 化的 PPO 变体</h2>
+
+<p>DeepSeek-R1 火了之后，<strong>GRPO（Group Relative Policy Optimization）</strong> 受到广泛关注。它的核心 idea：</p>
+
+<ul>
+  <li><strong>对同一 prompt 采样 $G$ 个回答</strong>；</li>
+  <li>用<strong>组内相对值</strong>替代 critic：$\hat A_i = \tfrac{r_i - \mathrm{mean}(r)}{\mathrm{std}(r)}$；</li>
+  <li>因此不再需要 critic 模型，显存减少 25%。</li>
+</ul>
+
+<p>$$
+\mathcal{L}_\text{GRPO} = \mathbb{E}\!\left[\tfrac{1}{G}\!\sum_{i=1}^G \min\!\Big(\rho_i \hat A_i,\;\mathrm{clip}(\rho_i,1-\epsilon,1+\epsilon)\hat A_i\Big)\right] - \beta\,\mathrm{KL}(\pi_\theta\|\pi_\text{ref})
+$$</p>
+
+<p>在 LLaMA-Factory 中，<strong>GRPO 通过 stage=ppo + 特定参数实现</strong>（仓库正在把它独立成 stage，新版会更直接）：</p>
+
+<pre><code>stage: ppo
+ppo_grpo: true                  # 开 GRPO 模式
+ppo_grpo_group_size: 8          # 每个 prompt 采样 8 个回答
+# critic 不需要了
+ppo_whiten_rewards: false       # GRPO 自带组内归一</code></pre>
+
+<p>新版 LLaMA-Factory 已经把 GRPO 单独放进了 <code>src/llamafactory/train/mca/</code>（Multi-Choice Advantage 系），<strong>有迭代风险，写前 grep 一下确认字段名</strong>。</p>
+
+<h2>8.5 PPO 不收敛 / 训坏的常见原因</h2>
+
+<table>
+  <thead><tr><th style="width:220px">现象</th><th>多半原因</th><th>怎么调</th></tr></thead>
+  <tbody>
+    <tr><td>KL 飙升、模型胡说</td>           <td>policy 漂离 reference 太远</td>               <td>调大 <code>ppo_target</code>（自适应 KL 控制器目标）；降学习率</td></tr>
+    <tr><td>reward 一路涨但语义变差</td>      <td>典型 reward hacking</td>                      <td>RM 数据增强；reward 标签人审；缩短 PPO epoch 数</td></tr>
+    <tr><td>reward 卡在低位</td>              <td>策略不敢探索</td>                              <td>升 <code>temperature</code>；减小 <code>ppo_score_norm</code></td></tr>
+    <tr><td>显存周期性爆炸</td>               <td>采样 sequence 太长</td>                        <td>限制 <code>max_new_tokens</code>；开 <code>gradient_checkpointing</code></td></tr>
+    <tr><td>每个 step 都 NaN</td>             <td>fp16 数值范围太小</td>                         <td>改 bf16；降 <code>learning_rate</code> 至 1e-6 级别</td></tr>
+    <tr><td>GRPO 训完模型同质化</td>          <td>组内 reward 差异过小</td>                      <td>升 <code>ppo_grpo_group_size</code>；用更难的 prompt</td></tr>
+  </tbody>
+</table>
+
+<h2>8.6 RLHF 与 DPO 系怎么选</h2>
+
+<table>
+  <thead><tr><th style="width:300px">业务诉求</th><th>建议</th></tr></thead>
+  <tbody>
+    <tr><td>"我想让模型回答更礼貌 / 更安全"</td>                  <td>偏好对齐 DPO / ORPO 就够</td></tr>
+    <tr><td>"我希望模型答数学 / 代码考试"</td>                    <td>GRPO + 规则 reward / 可验证奖励</td></tr>
+    <tr><td>"我有一个可信打分函数（编译通过、单测通过）"</td>      <td>GRPO 最佳（不用训 RM）</td></tr>
+    <tr><td>"我已有大量人类成对偏好"</td>                          <td>DPO 系</td></tr>
+    <tr><td>"我希望严格复现 InstructGPT"</td>                     <td>PPO 三阶段</td></tr>
+    <tr><td>"显存只够跑 LoRA"</td>                                <td>DPO 或 ORPO；PPO 要 4× LoRA 显存</td></tr>
+  </tbody>
+</table>
+
+<h2>8.8 EasyR1：把 GRPO 拉出 stage=ppo 的独立路径</h2>
+
+<p>2025-02 之后仓库把 R1 风格 GRPO 训练分离到了独立模块——README "Changelog" 里写的 "EasyR1 framework"。本书基线 commit 上它的位置：</p>
+
+<ul>
+  <li>YAML 仍然走 <code>llamafactory-cli train</code>，但 <code>stage: ppo + ppo_grpo: true</code> 内部会被识别为 EasyR1 路径；</li>
+  <li>更新的字段路径在 <code>src/llamafactory/train/mca/</code>（MCA = Multi-Choice Advantage）；</li>
+  <li>与原 PPO 共享相同的 reward 接口（rule / lora / full / api），但<strong>不再需要 value 模型</strong>。</li>
+</ul>
+
+<p>"现在该走 PPO 还是 EasyR1 GRPO"的快速决策：</p>
+
+<table>
+  <thead><tr><th style="width:200px">条件</th><th>选谁</th></tr></thead>
+  <tbody>
+    <tr><td>有人类偏好 RM</td>                         <td>经典 PPO</td></tr>
+    <tr><td>有规则 reward（math_verify / 代码沙箱）</td><td>EasyR1 GRPO（无 critic 省一半显存）</td></tr>
+    <tr><td>想最贴 DeepSeek-R1 训练流程</td>            <td>EasyR1 GRPO + 长 CoT</td></tr>
+    <tr><td>只有偏好对，没规则 reward</td>              <td>退 DPO/ORPO/SimPO（见 ch07）</td></tr>
+  </tbody>
+</table>
+
+<h2>8.9 PPO 关键字段：buffer / score_norm / target / type</h2>
+
+<p>PPO 字段在 <code>finetuning_args.py</code> 的 <code>RLHFArguments</code> mixin 里。下表是<strong>实战调参最容易碰到的 4 个</strong>，其余在 ch05 已有总览：</p>
+
+<table>
+  <thead><tr><th style="width:220px">字段</th><th>默认</th><th>调优影响</th></tr></thead>
+  <tbody>
+    <tr><td><code>ppo_buffer_size</code></td>            <td>1</td>     <td>PPO 一次采几个 mini-batch 后再训；调大稳定性升、显存升</td></tr>
+    <tr><td><code>ppo_epochs</code></td>                  <td>4</td>     <td>每批数据训几轮；太多容易 reward hacking</td></tr>
+    <tr><td><code>ppo_score_norm</code></td>              <td>false</td> <td>reward 是否归一化；规则 reward 通常开 true，神经 RM 看分布</td></tr>
+    <tr><td><code>ppo_target</code></td>                  <td>6.0</td>    <td>自适应 KL 控制器的目标 KL；超出会自动加大 KL 惩罚</td></tr>
+    <tr><td><code>ppo_whiten_rewards</code></td>          <td>false</td> <td>GRPO 模式下要关掉，否则双重归一</td></tr>
+    <tr><td><code>reward_model</code></td>                 <td>—</td>     <td>RM 路径（必填）</td></tr>
+    <tr><td><code>reward_model_type</code></td>            <td>lora</td>   <td><code>lora / full / api</code> 三选一</td></tr>
+    <tr><td><code>reward_model_adapters</code></td>       <td>—</td>      <td>RM 走 LoRA 时的 adapter path</td></tr>
+  </tbody>
+</table>
+
+<h3>三种 reward_model_type 的差异</h3>
+
+<table>
+  <thead><tr><th style="width:140px">type</th><th>含义</th><th>典型场景</th></tr></thead>
+  <tbody>
+    <tr><td><code>lora</code></td>     <td>RM = base + LoRA adapter（最常用，省显存）</td><td>同一 base 训 SFT → RM → PPO 整条线</td></tr>
+    <tr><td><code>full</code></td>     <td>RM = 独立完整 HF 模型</td>                       <td>外部预训练好的奖励模型</td></tr>
+    <tr><td><code>api</code></td>      <td>RM 是远程 HTTP 服务</td>                          <td>用 GPT-4 / Claude / 自家服务打分</td></tr>
+  </tbody>
+</table>
+
+<p>API 模式特别有用——可以用更强的 LLM 当 judge，避免训本地 RM。仓库在 <code>train/ppo/</code> 里有相应的 client。</p>
+
+<h2>8.10 value head：PPO 独有的"第二个头"</h2>
+
+<p>经典 PPO 需要 critic 估 value function。LLaMA-Factory 走的是 TRL 的 <code>AutoModelForCausalLMWithValueHead</code>：在 base 顶上加一个 linear 输出 scalar value。两条加载路径：</p>
+
+<table>
+  <thead><tr><th style="width:280px">情形</th><th>行为</th></tr></thead>
+  <tbody>
+    <tr><td>actor 和 critic 共享 base</td>           <td>同一份权重，actor 头出 logits，critic 头出 value</td></tr>
+    <tr><td>actor 和 critic 分开</td>                <td>各自加载（<code>reward_model_type: full</code> 时常见）</td></tr>
+  </tbody>
+</table>
+
+<p>save 时 value head 会被单独 dump 成 <code>v_head.safetensors</code>。load 时同名加载。merge LoRA 时<strong>不会带 value head</strong>——这就是为什么 export 的模型可以直接拿来 inference，不会有冗余的 value 输出。</p>
+
+<h2>8.11 重要工程注意</h2>
+
+<ul>
+  <li><strong>PPO YAML 必须显式写 <code>create_new_adapter: true</code></strong>，否则会把 PPO 的更新写回 SFT adapter，破坏前一阶段成果。</li>
+  <li><strong>RM checkpoint 路径放在 <code>reward_model</code></strong>，并且 <code>reward_model_type</code> 要选对（lora / full / api）。<code>api</code> 模式允许 reward 来自外部 HTTP，方便集成 GPT-4 评分。</li>
+  <li><strong>PPO 启动时显存峰值在采样阶段</strong>，<code>per_device_train_batch_size=1</code> 并不能保证不 OOM——还要看采样 sequence 长度。</li>
+  <li>多卡 PPO 推荐配合 DeepSpeed ZeRO-2/3，详见第 10 章。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch07.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">DPO / ORPO / SimPO：偏好对齐</div>
+  </a>
+  <a class="next" href="ch09.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">多模态：LLaVA / Qwen2-VL / Qwen3-VL 微调</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

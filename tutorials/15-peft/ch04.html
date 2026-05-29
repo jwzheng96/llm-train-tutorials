@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 4 章 · 三大抽象 · PEFT</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'neutral',themeVariables:{fontFamily:'-apple-system,sans-serif',primaryColor:'#fbfaf6',primaryTextColor:'#2a2723',primaryBorderColor:'#8b1538',lineColor:'#4d4a44',background:'#fbfaf6'}});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">PEFT</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与最小 LoRA 例子</a></li>
+      <li><a data-num="03" href="ch03.html">QLoRA 4bit 最小例子</a></li>
+      <li class="current"><a data-num="04" href="ch04.html">三大抽象</a></li>
+      <li><a data-num="05" href="ch05.html">LoRA 深挖</a></li>
+      <li><a data-num="06" href="ch06.html">QLoRA</a></li>
+      <li><a data-num="07" href="ch07.html">AdaLoRA / DoRA</a></li>
+      <li><a data-num="08" href="ch08.html">IA³ 与其他低成本方法</a></li>
+      <li><a data-num="09" href="ch09.html">Prompt / Prefix / P-Tuning</a></li>
+      <li><a data-num="10" href="ch10.html">多 adapter 高级用法</a></li>
+      <li><a data-num="11" href="ch11.html">调试与踩坑</a></li>
+      <li><a data-num="12" href="ch12.html">写一个新的 PEFT 方法</a></li>
+      <li><a data-num="13" href="ch13.html">源码走读路线图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">PEFT</a>
+  <span class="sep">›</span>
+  第 4 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 04</div>
+  <h1>三大抽象：PeftConfig / PeftModel / Tuners</h1>
+  <div class="meta">
+    <span>📌 commit <code>a106ff4c7061</code></span>
+    <span>40+ 算法共用同一套接口的秘密</span>
+  </div>
+</div>
+
+<p class="lead">
+  PEFT 的代码量看似不小，但骨架只有三层：<strong>PeftConfig</strong>（说我要什么算法）、
+  <strong>PeftModel</strong>（包装后的模型）、<strong>Tuners</strong>（每个算法的具体实现）。
+  本章把这条调用链从 <code>get_peft_model()</code> 拆到 <code>LoraLayer.forward()</code>。
+</p>
+
+<h2 class="section"><span class="secnum">4.1</span>俯瞰：一次 get_peft_model() 发生了什么</h2>
+
+<div class="mermaid">
+flowchart TB
+  Call["get_peft_model(base, cfg)"]
+  Call --> M1["mapping_func.py:<br/>根据 cfg.peft_type 找到对应 PeftModel 子类<br/>+ 对应 Tuner Model 类"]
+  M1 --> Build["PeftModel(base, cfg, ...)"]
+  Build --> Tuner["Tuner.__init__()<br/>(如 LoraModel)"]
+  Tuner --> Scan["scan base.named_modules()"]
+  Scan --> Match["target_modules 匹配?"]
+  Match -->|匹配| Wrap["把 nn.Linear 替换成 LoraLinear"]
+  Match -->|不匹配| Skip[skip]
+  Wrap --> Done["返回包装好的 PeftModel"]
+</div>
+
+<h2 class="section"><span class="secnum">4.2</span>抽象 1：PeftConfig</h2>
+
+<p>看 <code>src/peft/config.py</code>，所有算法 config 的基类：</p>
+
+<pre><code>@dataclass
+class PeftConfig(PeftConfigMixin):
+    base_model_name_or_path: Optional[str] = None
+    revision: Optional[str] = None
+    peft_type: Union[str, PeftType] = None      # ★ 算法类型
+    task_type: Optional[Union[str, TaskType]] = None
+    inference_mode: bool = False</code></pre>
+
+<p>每个算法继承之，加自己的字段。LoRA 的：</p>
+
+<pre><code>@dataclass
+class LoraConfig(PeftConfig):
+    r: int = 8
+    target_modules: Optional[Union[list[str], str]] = None
+    lora_alpha: int = 8
+    lora_dropout: float = 0.0
+    use_dora: bool = False
+    use_rslora: bool = False
+    init_lora_weights: bool | str = True
+    ...</code></pre>
+
+<p>PeftType 枚举（<code>src/peft/utils/peft_types.py</code>）覆盖：</p>
+
+<table>
+  <thead><tr><th>枚举值</th><th>对应算法</th></tr></thead>
+  <tbody>
+    <tr><td>LORA</td>            <td>LoRA / QLoRA / DoRA / rsLoRA（同一 tuner）</td></tr>
+    <tr><td>ADALORA</td>         <td>AdaLoRA</td></tr>
+    <tr><td>IA3</td>             <td>IA³</td></tr>
+    <tr><td>LOHA / LOKR / OFT</td><td>正交家族</td></tr>
+    <tr><td>BOFT / HRA</td>       <td>正交家族 v2</td></tr>
+    <tr><td>PROMPT_TUNING</td>    <td>Prompt Tuning</td></tr>
+    <tr><td>PREFIX_TUNING</td>     <td>Prefix Tuning</td></tr>
+    <tr><td>P_TUNING</td>         <td>P-Tuning</td></tr>
+    <tr><td>MULTITASK_PROMPT_TUNING</td><td>Multitask Prompt</td></tr>
+    <tr><td>POLY / VERA / FOURIERFT</td><td>各种小众实验</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">4.3</span>抽象 2：PeftModel</h2>
+
+<p>看 <code>src/peft/peft_model.py</code>，简化结构：</p>
+
+<pre><code>class PeftModel(PushToHubMixin, torch.nn.Module):
+    """所有 PEFT 包装后模型的基类"""
+    def __init__(self, model, peft_config, adapter_name="default"):
+        super().__init__()
+        self.base_model_torch_dtype = ...
+        self.peft_config = {adapter_name: peft_config}
+        # 1) 选 tuner
+        tuner_cls = PEFT_TYPE_TO_TUNER_MAPPING[peft_config.peft_type]
+        # 2) 让 tuner 包装 base
+        self.base_model = tuner_cls(model, {adapter_name: peft_config}, adapter_name)
+        ...
+
+    def forward(self, *args, **kwargs):
+        return self.base_model(*args, **kwargs)
+
+    def save_pretrained(self, save_dir, ...):
+        # 只保存 adapter 部分
+        ...
+
+    @classmethod
+    def from_pretrained(cls, model, model_id, ...):
+        # 1) 读 adapter_config.json
+        # 2) 找对应 tuner，包装 model
+        # 3) 把 adapter_model.safetensors load 进去
+        ...</code></pre>
+
+<p>按 task_type 还派生了子类：</p>
+
+<table>
+  <thead><tr><th>子类</th><th>task_type</th></tr></thead>
+  <tbody>
+    <tr><td>PeftModelForCausalLM</td>        <td>CAUSAL_LM</td></tr>
+    <tr><td>PeftModelForSeq2SeqLM</td>        <td>SEQ_2_SEQ_LM</td></tr>
+    <tr><td>PeftModelForSequenceClassification</td><td>SEQ_CLS</td></tr>
+    <tr><td>PeftModelForTokenClassification</td><td>TOKEN_CLS</td></tr>
+    <tr><td>PeftModelForFeatureExtraction</td><td>FEATURE_EXTRACTION</td></tr>
+    <tr><td>PeftModelForQuestionAnswering</td><td>QUESTION_ANS</td></tr>
+  </tbody>
+</table>
+
+<p>子类的作用：包装额外的 head、注入 prompt embedding（prompt-tuning 系列）、定制 generate 行为。</p>
+
+<h2 class="section"><span class="secnum">4.4</span>抽象 3：Tuners</h2>
+
+<p><code>src/peft/tuners/</code> 下每个目录是一个算法，结构相似：</p>
+
+<pre><code>src/peft/tuners/lora/
+├── __init__.py
+├── config.py           # LoraConfig
+├── model.py            # LoraModel（继承 BaseTuner）
+├── layer.py            # LoraLinear / LoraLayer
+├── bnb.py              # bitsandbytes 量化兼容层
+├── awq.py              # AWQ 兼容
+├── gptq.py / hqq.py    # 其他量化兼容
+├── tp_layer.py         # tensor parallel 兼容
+├── variants.py         # DoRA / rsLoRA 等变体
+└── ...</code></pre>
+
+<h3>BaseTuner：所有 tuner 的基类</h3>
+
+<p>看 <code>src/peft/tuners/tuners_utils.py::BaseTuner</code>：</p>
+
+<pre><code>class BaseTuner(nn.Module):
+    def __init__(self, model, peft_config, adapter_name, ...):
+        self.model = model
+        self.peft_config = peft_config
+        # 关键 4 步
+        self._check_new_adapter_config(peft_config[adapter_name])
+        self.inject_adapter(self.model, adapter_name)
+        self._mark_only_adapters_as_trainable(self.model)
+        self._post_inject(adapter_name)
+
+    def inject_adapter(self, model, adapter_name):
+        """遍历模型 + 替换匹配 target_modules 的层"""
+        for name, target in model.named_modules():
+            if self._check_target_module_exists(cfg, name):
+                self._create_and_replace(cfg, adapter_name, target, name, ...)
+
+    def _create_and_replace(self, cfg, adapter_name, target, name, ...):
+        """每个 tuner 自家实现：把 target (如 nn.Linear) 换成 Lora/IA3/...Layer"""
+        raise NotImplementedError</code></pre>
+
+<p>所有 tuner 子类必须实现 <code>_create_and_replace</code>：</p>
+
+<table>
+  <thead><tr><th>Tuner</th><th>替换的 layer</th></tr></thead>
+  <tbody>
+    <tr><td>LoraModel</td>     <td>nn.Linear → LoraLinear / lora.Conv2d / lora.Embedding</td></tr>
+    <tr><td>IA3Model</td>       <td>nn.Linear → IA3Linear</td></tr>
+    <tr><td>LoHaModel</td>      <td>nn.Linear → LoHaLayer</td></tr>
+    <tr><td>BOFTModel</td>      <td>nn.Linear → BOFTLayer</td></tr>
+    <tr><td>VeRAModel</td>       <td>nn.Linear → VeRALinear（共享 A/B 矩阵）</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">4.5</span>BaseTunerLayer：所有"替换 layer"的接口</h2>
+
+<p>看 <code>BaseTunerLayer</code>：</p>
+
+<pre><code>class BaseTunerLayer(ABC):
+    """所有替换后的 layer 共用的接口"""
+    active_adapter: Union[str, list[str]] = None
+    merged_adapters: list[str] = []
+
+    def merge(self, safe_merge=False, adapter_names=None):
+        """合并 adapter 进 base weight"""
+    def unmerge(self):
+        """合回去（merge 的逆）"""
+    def set_adapter(self, adapter_names):
+        """切换激活的 adapter（多 adapter 场景）"""
+    def enable_adapters(self, enable: bool):
+        """整体开关"""
+    def update_layer(self, adapter_name, r, ...):
+        """加新 adapter 到这个 layer"""</code></pre>
+
+<p>核心 invariant：<strong>"any adapter layer ⊆ BaseTunerLayer + nn.Module"</strong>，这让 <code>PeftModel</code> 不用知道具体算法就能 merge / set_adapter / enable_adapters。</p>
+
+<h2 class="section"><span class="secnum">4.6</span>LoraLinear 的 forward 长这样</h2>
+
+<p>看 <code>src/peft/tuners/lora/layer.py::Linear.forward</code> 的简化：</p>
+
+<pre><code>def forward(self, x):
+    if self.disable_adapters:
+        return self.base_layer(x)
+    if self.merged:
+        return self.base_layer(x)        # 已 merge，直接走 base
+    result = self.base_layer(x)           # 主路径：原版 Linear
+    for active_adapter in self.active_adapters:
+        lora_A = self.lora_A[active_adapter]
+        lora_B = self.lora_B[active_adapter]
+        dropout = self.lora_dropout[active_adapter]
+        scaling = self.scaling[active_adapter]
+        result = result + lora_B(lora_A(dropout(x))) * scaling
+    return result</code></pre>
+
+<p>看到 <strong>lora_A / lora_B / dropout / scaling 都是按 adapter_name 索引的 ModuleDict</strong>——这是 PEFT 支持多 adapter 同时挂载的基础（详见第 10 章）。</p>
+
+<h2 class="section"><span class="secnum">4.7</span>把三大抽象串成调用栈</h2>
+
+<pre><code>用户 → get_peft_model(model, LoraConfig(...))
+        │
+        ├── mapping_func._prepare_lora_config 校验
+        ├── PEFT_TYPE_TO_TUNER_MAPPING[LORA] → LoraModel
+        ├── PEFT_TYPE_TO_MODEL_MAPPING[CAUSAL_LM][LORA] → PeftModelForCausalLM
+        └── 实例化 PeftModelForCausalLM(model, cfg)
+                │
+                └── self.base_model = LoraModel(model, {default: cfg}, default)
+                        │
+                        ├── BaseTuner.inject_adapter
+                        │       └── for each module: _check_target_module_exists?
+                        │                          → _create_and_replace
+                        │                              → Linear → LoraLinear
+                        ├── _mark_only_adapters_as_trainable
+                        └── return PeftModel(已 wrap)
+
+forward 时：
+    PeftModel.forward → self.base_model → self.model (原 HF 模型，但 q_proj/k_proj 已是 LoraLinear)
+                                       → LoraLinear.forward → base_layer + lora_B(lora_A(x))*s</code></pre>
+
+<h2 class="section"><span class="secnum">4.8</span>第四层抽象：<code>LoraVariant</code>（变体注入点）</h2>
+
+<p>本章前面的三层模型在 2024 中之后多了一个内部层：<code>LoraVariant</code>（<code>lora/layer.py:53–101</code>）。它是<strong>"同一个 LoraLinear 内部跑不同变体（DoRA / ALoRA / VeLoRA）"</strong> 的解耦点：</p>
+
+<pre><code># lora/layer.py:53 简化版
+class LoraVariant(ABC):
+    @abstractmethod
+    def init(self, layer, adapter_name): ...
+    @abstractmethod
+    def merge_safe(self, layer, adapter_name): ...
+    @abstractmethod
+    def merge_unsafe(self, layer, adapter_name): ...
+    @abstractmethod
+    def unmerge(self, layer, adapter_name): ...
+    @abstractmethod
+    def forward(self, layer, x, scaling): ...</code></pre>
+
+<p>实际子类：</p>
+
+<table>
+  <thead><tr><th style="width:200px">Variant</th><th>位置</th><th>触发</th></tr></thead>
+  <tbody>
+    <tr><td>DoraVariant</td>                  <td><code>lora/dora.py</code></td>                       <td><code>use_dora=True</code></td></tr>
+    <tr><td>ALoraVariant</td>                  <td><code>lora/variants.py</code></td>                  <td>"Activated" LoRA (实验)</td></tr>
+    <tr><td>ArrowVariant</td>                  <td><code>lora/variants.py</code></td>                  <td>多 LoRA 路由</td></tr>
+    <tr><td>VeLoRAVariant</td>                 <td><code>lora/variants.py</code></td>                  <td>梯度 checkpointing + 压缩</td></tr>
+  </tbody>
+</table>
+
+<p>"为什么需要这一层？"——因为 DoRA / ALoRA 这些变体只是<strong>修改 LoRA 的 forward / merge 行为</strong>，没必要单独建一个 tuner。一个 LoraLinear 对象通过 <code>resolve_lora_variant()</code> 选择 variant，<strong>各 adapter 可以用不同 variant</strong>。"在一个 base 上挂 DoRA + 普通 LoRA + ALoRA 三个 adapter"靠的就是这个抽象。</p>
+
+<h2 class="section"><span class="secnum">4.9</span>量化兼容的 dispatch_xxx 函数</h2>
+
+<p>四层抽象在量化场景下还要再多一道。<code>src/peft/tuners/lora/model.py:51–61</code> 进口的一长串 dispatch 函数：</p>
+
+<pre><code># lora/model.py:51
+from .aqlm import dispatch_aqlm
+from .awq import dispatch_awq
+from .gptq import dispatch_gptq
+from .hqq import dispatch_hqq
+from .eetq import dispatch_eetq
+from .torchao import dispatch_torchao
+from .te import dispatch_transformer_engine
+from .tp_layer import dispatch_megatron
+from .inc import dispatch_inc
+from .bnb import dispatch_bnb_8bit, dispatch_bnb_4bit</code></pre>
+
+<p>每个 <code>dispatch_xxx(target_layer, adapter_name, lora_config, **kwargs)</code> 检测 <code>target_layer</code> 类型——<strong>如果是自己负责的量化类型就返回包装层；否则返回 None</strong>。LoraModel 在创建 wrapper 时<strong>依次试每个 dispatch</strong>，第一个非 None 的返回就用它。</p>
+
+<p>含义：</p>
+
+<ul>
+  <li>"加新量化后端" → 写一个新的 <code>dispatch_xxx</code> + 一个 LoRA layer 类，<strong>不用动 LoraModel</strong>；</li>
+  <li>"为什么 GPTQ 不能 merge" → 看 <code>lora/gptq.py</code> 的 wrapper：<strong>GPTQLoraLinear 没实现 merge_and_unload</strong>，本质是 packed int4，回不去 fp16；</li>
+  <li>"AWQ / HQQ 也是同理"——只是支持/不支持的检查写在各自 dispatch 里。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">4.10</span><code>PeftMixedModel</code>：同一 base 上挂不同算法的 adapter</h2>
+
+<p>普通 PeftModel 一个 base 只能挂同一种 tuner 的多个 adapter（如三份 LoRA）。<code>src/peft/mixed_model.py:67</code> 的 <code>PeftMixedModel</code> 打破这个限制：</p>
+
+<pre><code>from peft import PeftMixedModel, LoraConfig, IA3Config
+
+mixed = PeftMixedModel(base, LoraConfig(...), adapter_name="lora_v1")
+mixed.add_adapter("ia3_v1", IA3Config(...))      # ★ 不同算法
+mixed.set_adapter("ia3_v1")
+out = mixed(...)</code></pre>
+
+<p>限制：</p>
+
+<ul>
+  <li>只支持 inference / forward；<strong>不能 save_pretrained</strong>；</li>
+  <li>白名单兼容（如 LoRA + IA3 + DoRA 互相兼容，但 LoRA + Prefix Tuning 不能 mix）。</li>
+</ul>
+
+<p>这是研究多种 PEFT 组合时的实验工具，<strong>生产代码不要碰</strong>。</p>
+
+<h2 class="section"><span class="secnum">4.11</span>这章你需要带走的</h2>
+
+<ul>
+  <li>PEFT 三层抽象：<strong>Config（说明书）→ PeftModel（用户面）→ Tuner（实现）</strong>；</li>
+  <li>40+ 算法靠"继承 BaseTuner + 继承 BaseTunerLayer"两条规则统一；</li>
+  <li>核心入口在 <code>src/peft/mapping_func.py</code> 和 <code>src/peft/peft_model.py</code>；</li>
+  <li>所有 adapter 用 <code>ModuleDict[adapter_name]</code> 存，是多 adapter 的基础；</li>
+  <li>读懂 <code>BaseTuner.inject_adapter</code> + <code>LoraLinear.forward</code> 这两段就能看懂任何 tuner。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch03.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">QLoRA 4bit 最小例子</div>
+  </a>
+  <a class="next" href="ch05.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">LoRA 深挖</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

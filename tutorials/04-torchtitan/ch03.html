@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 3 章 · 快速上手 · TorchTitan</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">TorchTitan</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li class="current"><a data-num="03" href="ch03.html">快速上手 Llama-3 8B</a></li>
+    <li><a data-num="04" href="ch04.html">DTensor、DeviceMesh、ParallelStyle</a></li>
+    <li><a data-num="05" href="ch05.html">FSDP2 vs FSDP1</a></li>
+    <li><a data-num="06" href="ch06.html">TP/PP 原生实现</a></li>
+    <li><a data-num="07" href="ch07.html">配置：toml + Arg</a></li>
+    <li><a data-num="08" href="ch08.html">train.py 拆解</a></li>
+    <li><a data-num="09" href="ch09.html">性能优化</a></li>
+    <li><a data-num="10" href="ch10.html">Checkpoint dcp/HF</a></li>
+    <li><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">自定义架构</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读 + 路线图</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">TorchTitan</a><span class="sep">›</span>第 3 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 03</div>
+  <h1>快速上手：跑通官方 Llama-3 8B</h1>
+  <div class="meta"><span>📌 commit <code>af33f76</code></span><span>一行 torchrun，30 分钟跑出 baseline</span></div>
+</div>
+
+<p class="lead">TorchTitan 的入门体验非常顺：找一个 toml、torchrun 启动。本章在 8×A100 上预训 Llama-3 8B 跑通。</p>
+
+<h2 class="section"><span class="secnum">3.1</span>看一份 train_config</h2>
+
+<p>路径：<code>train_configs/llama3_8b.toml</code>，关键段落：</p>
+
+<pre><code>[job]
+dump_folder = "./outputs"
+description = "Llama 3 8B training"
+
+[profiling]
+enable_profiling = false
+save_traces_folder = "profile_trace"
+profile_freq = 100
+
+[model]
+name = "llama3"
+flavor = "8B"
+norm_type = "rmsnorm"
+tokenizer_path = "./tokenizer/tokenizer.model"
+
+[optimizer]
+name = "AdamW"
+lr = 3e-4
+
+[training]
+batch_size = 1
+seq_len = 8192
+warmup_steps = 200
+max_norm = 1.0
+steps = 1000
+data_parallel_replicate_degree = 1
+data_parallel_shard_degree = -1            # auto
+tensor_parallel_degree = 1
+compile = false
+dataset = "c4"
+
+[experimental]
+pipeline_parallel_degree = 1
+enable_async_tensor_parallel = false
+context_parallel_degree = 1
+
+[checkpoint]
+enable_checkpoint = true
+folder = "checkpoint"
+interval = 500
+
+[float8]
+enable_float8_linear = false</code></pre>
+
+<h2 class="section"><span class="secnum">3.2</span>启动</h2>
+
+<pre><code># 单机 8 卡
+NGPU=8 CONFIG_FILE=./train_configs/llama3_8b.toml \
+    ./run_llama_train.sh
+
+# 等价 torchrun
+torchrun --nproc_per_node=8 \
+    torchtitan/train.py \
+    --job.config_file ./train_configs/llama3_8b.toml</code></pre>
+
+<p>训完产物：</p>
+
+<pre><code>./outputs/
+├── tb/                    # tensorboard 日志
+├── memory_snapshot/        # memory tracker（如开启）
+└── checkpoint/             # dcp 格式 ckpt</code></pre>
+
+<h2 class="section"><span class="secnum">3.3</span>命令行 override</h2>
+
+<p>toml 字段都能命令行覆盖，用 <code>.</code> 分隔层级：</p>
+
+<pre><code>torchrun --nproc_per_node=8 torchtitan/train.py \
+    --job.config_file ./train_configs/llama3_8b.toml \
+    --training.steps 100 \
+    --training.batch_size 2 \
+    --optimizer.lr 1e-4 \
+    --training.compile true</code></pre>
+
+<h2 class="section"><span class="secnum">3.4</span>多机</h2>
+
+<pre><code># 节点 0
+torchrun --nproc_per_node=8 --nnodes=4 \
+    --node_rank=0 \
+    --master_addr=10.0.0.5 --master_port=12345 \
+    torchtitan/train.py --job.config_file ./llama3_70b.toml
+
+# 节点 1/2/3 同样，node_rank 不同</code></pre>
+
+<h2 class="section"><span class="secnum">3.5</span>训练过程看什么</h2>
+
+<pre><code># tensorboard
+tensorboard --logdir ./outputs/tb
+
+# stdout 每隔 N 步
+[GPU0] step: 100  loss: 3.50  memory: 65.2GB(82.3%)  mfu: 52.1%  iter_time: 0.85s</code></pre>
+
+<p>典型指标：</p>
+<ul>
+  <li>loss：Llama-3 8B 在 C4 上从 ~10 降到 ~3.5 需要 ~10k step；</li>
+  <li>mfu：A100 上 50% 算合格；</li>
+  <li>memory：&lt; 90% GPU 总容量；</li>
+  <li>iter_time：8B / 8K seqlen ≈ 0.8-1.0s。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">3.6</span>常见踩坑</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>"tokenizer not found"</td><td>下载 Llama-3 tokenizer.model 放 ./tokenizer/</td></tr>
+    <tr><td>OOM 第 0 step</td><td>降 seq_len；开 activation checkpoint；增 dp_shard_degree</td></tr>
+    <tr><td>data_parallel_shard_degree=-1 算错</td><td>显式指定（比如 8）</td></tr>
+    <tr><td>data loader 喂不上</td><td>装 datasets &gt;= 2.20；c4 第一次跑要预下载</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">3.7</span>这章你需要带走的</h2>
+<ul>
+  <li>启动两步：选 toml + torchrun；</li>
+  <li>命令行 override 用 <code>--段.字段 值</code>；</li>
+  <li>典型 8 卡 8B 配置在 <code>train_configs/llama3_8b.toml</code>；</li>
+  <li>tensorboard 实时看 loss / mfu / memory。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch02.html"><div class="direction">← 上一章</div><div class="title">安装与依赖</div></a>
+  <a class="next" href="ch04.html"><div class="direction">下一章 →</div><div class="title">DTensor、DeviceMesh、ParallelStyle</div></a>
+</div>
+</main></div></body></html>

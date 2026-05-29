@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 9 章 · 模型层实现 · nanotron</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">nanotron</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与最小依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 tiny GPT</a></li>
+    <li><a data-num="04" href="ch04.html">ParallelContext</a></li>
+    <li><a data-num="05" href="ch05.html">TP/PP/DP 实现</a></li>
+    <li><a data-num="06" href="ch06.html">Distributed Optimizer</a></li>
+    <li><a data-num="07" href="ch07.html">配置：dataclass + YAML</a></li>
+    <li><a data-num="08" href="ch08.html">Nanoset 数据流水线</a></li>
+    <li class="current"><a data-num="09" href="ch09.html">模型层实现</a></li>
+    <li><a data-num="10" href="ch10.html">训练循环与 checkpoint</a></li>
+    <li><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">nanotron → HF</a></li>
+    <li><a data-num="13" href="ch13.html">5000 行通读路线</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">nanotron</a><span class="sep">›</span>第 9 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 09</div>
+  <h1>模型层：从 Embedding 到 Loss 的实现</h1>
+  <div class="meta"><span>📌 commit <code>2411b02</code></span><span>~800 行写一个 Llama</span></div>
+</div>
+
+<p class="lead">nanotron 的 Llama 实现在 <code>src/nanotron/models/llama.py</code>，约 800 行。本章把它拆开看。</p>
+
+<h2 class="section"><span class="secnum">9.1</span>核心类</h2>
+
+<table>
+  <thead><tr><th>类</th><th>作用</th></tr></thead>
+  <tbody>
+    <tr><td>LlamaModel</td><td>顶层（包 embed + N 个 block + norm + lm_head）</td></tr>
+    <tr><td>LlamaDecoderLayer</td><td>单个 transformer block（attention + MLP）</td></tr>
+    <tr><td>CausalSelfAttention</td><td>RoPE + GQA attention</td></tr>
+    <tr><td>MLP</td><td>SwiGLU MLP</td></tr>
+    <tr><td>Embedding</td><td>TP-aware 词表嵌入</td></tr>
+    <tr><td>LlamaForTraining</td><td>+ loss 计算（cross_entropy）</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">9.2</span>Embedding（带 TP）</h2>
+
+<pre><code>class Embedding(nn.Module):
+    def __init__(self, vocab_size, hidden_size, tp_pg):
+        super().__init__()
+        self.tp_pg = tp_pg
+        # 把 vocab 沿 tp_pg 切
+        local_vocab_size = vocab_size // tp_pg.size()
+        self.weight = nn.Parameter(torch.empty(local_vocab_size, hidden_size))
+        self.vocab_start_idx = tp_pg.rank() * local_vocab_size
+        self.vocab_end_idx = self.vocab_start_idx + local_vocab_size
+
+    def forward(self, input_ids):
+        # mask 本 rank 不负责的 ids
+        mask = (input_ids &lt; self.vocab_start_idx) | (input_ids &gt;= self.vocab_end_idx)
+        local_ids = input_ids.clamp(self.vocab_start_idx, self.vocab_end_idx - 1) - self.vocab_start_idx
+        out = F.embedding(local_ids, self.weight)
+        out[mask] = 0
+        # all-reduce 合并各 rank 结果
+        out = dist.all_reduce(out, op=ReduceOp.SUM, group=self.tp_pg)
+        return out</code></pre>
+
+<h2 class="section"><span class="secnum">9.3</span>CausalSelfAttention（GQA + RoPE）</h2>
+
+<pre><code>class CausalSelfAttention(nn.Module):
+    def __init__(self, config, tp_pg):
+        # QKV 用 ColumnParallel，O 用 RowParallel
+        self.qkv_proj = TensorParallelColumnLinear(
+            config.hidden_size,
+            config.hidden_size + 2 * config.num_kv_heads * config.head_dim,
+            pg=tp_pg, mode=tp_mode,
+        )
+        self.o_proj = TensorParallelRowLinear(
+            config.hidden_size, config.hidden_size,
+            pg=tp_pg, mode=tp_mode,
+        )
+
+    def forward(self, hidden_states, position_ids):
+        qkv = self.qkv_proj(hidden_states)
+        q, k, v = split_qkv(qkv)
+        q, k = apply_rope(q, k, position_ids)
+        # GQA: K/V 头数少，repeat 到 Q 数
+        k = repeat_kv(k, num_heads // num_kv_heads)
+        v = repeat_kv(v, num_heads // num_kv_heads)
+        # Flash attention（如果可用）
+        out = flash_attn_func(q, k, v, causal=True)
+        return self.o_proj(out)</code></pre>
+
+<p>关键：QKV fuse 到一个 ColumnParallelLinear，省一次 all-reduce + 提高 GEMM 效率。</p>
+
+<h2 class="section"><span class="secnum">9.4</span>MLP（SwiGLU）</h2>
+
+<pre><code>class MLP(nn.Module):
+    def __init__(self, config, tp_pg):
+        # gate + up fuse 到一个 ColumnParallel
+        self.gate_up_proj = TensorParallelColumnLinear(
+            config.hidden_size, 2 * config.intermediate_size, pg=tp_pg
+        )
+        self.down_proj = TensorParallelRowLinear(
+            config.intermediate_size, config.hidden_size, pg=tp_pg
+        )
+
+    def forward(self, x):
+        gate_up = self.gate_up_proj(x)
+        gate, up = gate_up.chunk(2, dim=-1)
+        x = F.silu(gate) * up
+        return self.down_proj(x)</code></pre>
+
+<h2 class="section"><span class="secnum">9.5</span>DecoderLayer = Attention + MLP + RMSNorm</h2>
+
+<pre><code>class LlamaDecoderLayer(nn.Module):
+    def __init__(self, config, tp_pg):
+        self.input_layernorm = TritonRMSNorm(config.hidden_size)
+        self.self_attn = CausalSelfAttention(config, tp_pg)
+        self.post_attention_layernorm = TritonRMSNorm(config.hidden_size)
+        self.mlp = MLP(config, tp_pg)
+
+    def forward(self, hidden_states, position_ids):
+        residual = hidden_states
+        h = self.input_layernorm(hidden_states)
+        h = self.self_attn(h, position_ids)
+        h = residual + h
+
+        residual = h
+        h = self.post_attention_layernorm(h)
+        h = self.mlp(h)
+        return residual + h</code></pre>
+
+<h2 class="section"><span class="secnum">9.6</span>LlamaForTraining（加 loss）</h2>
+
+<pre><code>class LlamaForTraining(NanotronModel):
+    def __init__(self, config, parallel_context):
+        self.model = LlamaModel(config, parallel_context)
+        # tied with embedding
+        self.lm_head = TensorParallelColumnLinear(
+            config.hidden_size, config.vocab_size, tp_pg=tp_pg
+        )
+
+    def forward(self, input_ids, labels):
+        h = self.model(input_ids)
+        logits = self.lm_head(h)
+        # TP-aware cross entropy
+        loss = sharded_cross_entropy(logits, labels, group=self.tp_pg)
+        return loss</code></pre>
+
+<h2 class="section"><span class="secnum">9.7</span>这章你需要带走的</h2>
+<ul>
+  <li>nanotron Llama 实现 ~800 行；</li>
+  <li>QKV 和 gate+up 都 fuse 到一个 ColumnParallel；</li>
+  <li>O 和 down 是 RowParallel；</li>
+  <li>cross entropy 是 TP-aware 的 sharded 版本；</li>
+  <li><strong>对比 transformers Llama 4000+ 行的实现，nanotron 是极简学习材料</strong>。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch08.html"><div class="direction">← 上一章</div><div class="title">Nanoset 数据流水线</div></a>
+  <a class="next" href="ch10.html"><div class="direction">下一章 →</div><div class="title">训练循环与 checkpoint</div></a>
+</div>
+</main></div></body></html>

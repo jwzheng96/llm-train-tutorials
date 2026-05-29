@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>版本基线 · LLM Training Framework Hub</title>
+<link rel="stylesheet" href="assets/style.css">
+<style>
+  body { background: var(--bg); }
+  main.home {
+    max-width: 1100px;
+    margin: 0 auto;
+    padding: 56px 72px 100px;
+  }
+  @media (max-width: 980px) {
+    main.home { padding: 28px 20px 80px; }
+  }
+</style>
+</head>
+<body>
+<main class="home">
+
+<div class="breadcrumb">
+  <a href="index.html">总目录</a>
+  <span class="sep">›</span>
+  版本基线
+</div>
+
+<div class="hero">
+  <h1>版本基线 · Version Anchor</h1>
+  <p class="tagline">本目录下 15 本中文 tutorial 的全部章节内容，均以下表所列的 commit 为准。</p>
+  <div class="author">
+    📅 快照时间：2026-05-26 至 2026-05-27 &nbsp;·&nbsp;
+    🌳 克隆方式：<code>git clone --depth=1</code> &nbsp;·&nbsp;
+    ↩ <a href="index.html">返回总目录</a>
+  </div>
+</div>
+
+<p class="lead">
+  这些项目都在快速迭代——如果你读到的代码和书里说的对不上，多半是上游已经动过，
+  欢迎给本目录提 PR 更新。
+</p>
+
+<h2 class="section"><span class="secnum">·</span>基线 commit 总表</h2>
+
+<table>
+  <thead>
+    <tr>
+      <th style="width:38px">#</th>
+      <th style="width:120px">项目</th>
+      <th style="width:210px">仓库（当前名）</th>
+      <th style="width:70px">分支</th>
+      <th style="width:130px">HEAD commit</th>
+      <th style="width:100px">提交日期</th>
+      <th>章节状态</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr><td>01</td><td>Megatron-LM</td>     <td>NVIDIA/Megatron-LM</td>        <td><code>main</code></td>   <td><code>432d76b2b8bf</code></td><td>2026-05-26</td><td><a href="tutorials/01-megatron-lm/index.html">ch01-13 + 附录 ✅</a></td></tr>
+    <tr><td>02</td><td>DeepSpeed</td>       <td>deepspeedai/DeepSpeed</td>     <td><code>master</code></td> <td><code>510ebe58e4e4</code></td><td>2026-05-25</td><td><a href="tutorials/02-deepspeed/index.html">ch01-13 ✅</a></td></tr>
+    <tr><td>03</td><td>ColossalAI</td>      <td>hpcaitech/ColossalAI</td>      <td><code>main</code></td>   <td><code>4f9953be335e</code></td><td>2026-04-09</td><td><a href="tutorials/03-colossalai/index.html">ch01</a></td></tr>
+    <tr><td>04</td><td>TorchTitan</td>      <td>pytorch/torchtitan</td>        <td><code>main</code></td>   <td><code>af33f763848b</code></td><td>2026-05-25</td><td><a href="tutorials/04-torchtitan/index.html">ch01</a></td></tr>
+    <tr><td>05</td><td>nanotron</td>        <td>huggingface/nanotron</td>      <td><code>main</code></td>   <td><code>2411b022a75f</code></td><td>2026-04-07</td><td><a href="tutorials/05-nanotron/index.html">ch01</a></td></tr>
+    <tr><td>06</td><td>NeMo</td>            <td>NVIDIA-NeMo/NeMo</td>          <td><code>main</code></td>   <td><code>2ea3e0f05b24</code></td><td>2026-05-26</td><td><a href="tutorials/06-nemo/index.html">ch01</a></td></tr>
+    <tr><td>07</td><td>LLaMA-Factory</td>   <td>hiyouga/LlamaFactory</td>      <td><code>main</code></td>   <td><code>01398eb18dd4</code></td><td>2026-05-26</td><td><a href="tutorials/07-llama-factory/index.html">ch01-13 ✅</a></td></tr>
+    <tr><td>08</td><td>ms-swift</td>        <td>modelscope/ms-swift</td>       <td><code>main</code></td>   <td><code>b58b1bd117e2</code></td><td>2026-05-26</td><td><a href="tutorials/08-ms-swift/index.html">ch01</a></td></tr>
+    <tr><td>09</td><td>Axolotl</td>         <td>axolotl-ai-cloud/axolotl</td>  <td><code>main</code></td>   <td><code>ab1a0d81dc9f</code></td><td>2026-05-26</td><td><a href="tutorials/09-axolotl/index.html">ch01</a></td></tr>
+    <tr><td>10</td><td>Unsloth</td>         <td>unslothai/unsloth</td>         <td><code>main</code></td>   <td><code>1cf145c070ea</code></td><td>2026-05-26</td><td><a href="tutorials/10-unsloth/index.html">ch01</a></td></tr>
+    <tr><td>11</td><td>XTuner</td>          <td>InternLM/xtuner</td>           <td><code>main</code></td>   <td><code>964f70e2da61</code></td><td>2026-05-26</td><td><a href="tutorials/11-xtuner/index.html">ch01</a></td></tr>
+    <tr><td>12</td><td>TRL</td>             <td>huggingface/trl</td>           <td><code>main</code></td>   <td><code>8221a9fcb791</code></td><td>2026-05-26</td><td><a href="tutorials/12-trl/index.html">ch01</a></td></tr>
+    <tr><td>13</td><td>OpenRLHF</td>        <td>OpenRLHF/OpenRLHF</td>         <td><code>main</code></td>   <td><code>6c6056daa522</code></td><td>2026-05-26</td><td><a href="tutorials/13-openrlhf/index.html">ch01</a></td></tr>
+    <tr><td>14</td><td>verl</td>            <td>verl-project/verl</td>         <td><code>main</code></td>   <td><code>9c38b8bb1876</code></td><td>2026-05-26</td><td><a href="tutorials/14-verl/index.html">ch01-13 ✅</a></td></tr>
+    <tr><td>15</td><td>PEFT</td>            <td>huggingface/peft</td>          <td><code>main</code></td>   <td><code>a106ff4c7061</code></td><td>2026-05-22</td><td><a href="tutorials/15-peft/index.html">ch01</a></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">·</span>怎么验证你本地仓库还是这个 commit</h2>
+
+<pre><code>cd /Users/zjw/Documents/LLM/train/repos/&lt;name&gt;
+git rev-parse --short=12 HEAD</code></pre>
+
+<p>如果不一致，说明仓库已经被你 / 自动脚本更新过。本书里所有"在 <code>xxx</code> 文件第 <code>yyy</code> 行"
+  这种行号引用，<strong>只在 HEAD 等于上表 commit 时</strong>精确成立。</p>
+
+<h2 class="section"><span class="secnum">·</span>推荐的"重现书中环境"流程</h2>
+
+<ol class="step-list">
+  <li><code>cd /Users/zjw/Documents/LLM/train/repos/&lt;name&gt;</code></li>
+  <li><code>git fetch --depth=1 origin &lt;table-commit&gt;</code> —— 把书里那个 commit 拉下来</li>
+  <li><code>git checkout &lt;table-commit&gt;</code> —— 切到那个状态</li>
+  <li>这样接下来照书操作就能 1:1 对得上</li>
+</ol>
+
+<div class="callout">
+  <span class="label">Note</span>
+  浅克隆默认只有 HEAD 一个 commit；上面 fetch 把书里 commit 单独补拉一份。
+</div>
+
+<hr style="margin: 56px 0; border: none; border-top: 1px dashed var(--border);">
+
+<p>
+  ↩ <a href="index.html">返回总目录</a> &nbsp;·&nbsp;
+  原版本基线 markdown：<a href="VERSIONS.md">VERSIONS.md</a>
+</p>
+
+</main>
+</body>
+</html>

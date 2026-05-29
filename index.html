@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>大模型训练框架导览 · LLM Training Framework Hub</title>
+<link rel="stylesheet" href="assets/style.css">
+<style>
+  /* 总目录页专用样式 —— 单栏居中，不带 sidebar */
+  body { background: var(--bg); }
+  main.home {
+    max-width: 1100px;
+    margin: 0 auto;
+    padding: 56px 72px 100px;
+  }
+  @media (max-width: 980px) {
+    main.home { padding: 28px 20px 80px; }
+  }
+</style>
+</head>
+<body>
+<main class="home">
+
+<div class="hero">
+  <h1>大模型训练框架导览</h1>
+  <p class="tagline">从预训练到 RLHF 的 15 个主流开源框架，附中文 tutorial 入门书。</p>
+  <div class="author">
+    📦 项目数：15 &nbsp;·&nbsp;
+    📚 中文教程：13 章 / 本 &nbsp;·&nbsp;
+    🗓️ 整理：2026-05 &nbsp;·&nbsp;
+    🔖 <a href="VERSIONS.html">版本基线</a>
+  </div>
+</div>
+
+<p class="lead">
+  这套目录把当前主流的 15 个 LLM 训练框架按"<strong>预训练 / 微调 / RLHF / PEFT</strong>"四类整理。
+  每个框架都配套了一本 13 章的中文 tutorial 入门书，章节内容基于具体 commit 编写，所有路径
+  与代码引用都可在配套源码 <code>repos/&lt;name&gt;/</code> 里直接对照。
+</p>
+
+<p>
+  阅读顺序建议：先扫一遍 <a href="VERSIONS.html">版本基线</a> 了解所有仓库的快照 commit；
+  再按下方分区选你感兴趣的框架进入对应 tutorial。每本书的章节都列在书内左侧侧边栏，
+  随时可以跳转。
+</p>
+
+<hr style="margin: 56px 0; border: none; border-top: 1px dashed var(--border);">
+
+<h2 class="section" style="margin-top: 0;"><span class="secnum">·</span>完整目录</h2>
+
+<div class="toc-part">
+  <div class="part-banner">
+    <span class="part-num">PART A</span>
+    <span class="part-name">预训练 &amp; 分布式底座</span>
+    <span class="part-desc">从零训练大模型绕不开的基础设施层</span>
+  </div>
+  <ul class="toc-list">
+    <li>
+      <span class="num">01</span>
+      <span class="title">
+        <a href="tutorials/01-megatron-lm/index.html">Megatron-LM</a>
+        <span class="desc">NVIDIA · 张量并行 / 流水线并行 / 序列并行的事实标准；几乎所有千亿模型都直接或间接复用</span>
+      </span>
+      <span class="pages">TP · PP · SP</span>
+    </li>
+    <li>
+      <span class="num">02</span>
+      <span class="title">
+        <a href="tutorials/02-deepspeed/index.html">DeepSpeed</a>
+        <span class="desc">Microsoft · ZeRO 系列优化器状态分片的开山之作；HF Trainer 默认后端之一</span>
+      </span>
+      <span class="pages">ZeRO · MoE</span>
+    </li>
+    <li>
+      <span class="num">03</span>
+      <span class="title">
+        <a href="tutorials/03-colossalai/index.html">ColossalAI</a>
+        <span class="desc">HPC-AI Tech · 国产一站式并行训练；整合 ZeRO、TP、PP、序列并行与 Gemini 异构内存</span>
+      </span>
+      <span class="pages">异构内存 · 国产</span>
+    </li>
+    <li>
+      <span class="num">04</span>
+      <span class="title">
+        <a href="tutorials/04-torchtitan/index.html">TorchTitan</a>
+        <span class="desc">PyTorch 官方 · 原生分布式参考实现，FSDP2 + TP + PP 全用 PyTorch 自带能力</span>
+      </span>
+      <span class="pages">FSDP2 · 官方</span>
+    </li>
+    <li>
+      <span class="num">05</span>
+      <span class="title">
+        <a href="tutorials/05-nanotron/index.html">nanotron</a>
+        <span class="desc">HuggingFace · 极简预训练代码库；3D 并行 + ZeRO-1，几千行代码读完就能上手改</span>
+      </span>
+      <span class="pages">极简 · 教学友好</span>
+    </li>
+    <li>
+      <span class="num">06</span>
+      <span class="title">
+        <a href="tutorials/06-nemo/index.html">NeMo</a>
+        <span class="desc">NVIDIA · 端到端多模态训练栈：LLM / ASR / TTS / 视觉全包，底座是 Megatron-Core</span>
+      </span>
+      <span class="pages">多模态 · 企业级</span>
+    </li>
+  </ul>
+</div>
+
+<div class="toc-part">
+  <div class="part-banner">
+    <span class="part-num">PART B</span>
+    <span class="part-name">微调框架</span>
+    <span class="part-desc">已有基座模型，用自己数据做 SFT / DPO / 持续预训练</span>
+  </div>
+  <ul class="toc-list">
+    <li>
+      <span class="num">07</span>
+      <span class="title">
+        <a href="tutorials/07-llama-factory/index.html">LLaMA-Factory</a>
+        <span class="desc">中文社区使用最广的一体化微调框架；YAML / WebUI 双入口，100+ 模型 + SFT / RM / PPO / DPO 全流程</span>
+      </span>
+      <span class="pages">中文友好 · WebUI</span>
+    </li>
+    <li>
+      <span class="num">08</span>
+      <span class="title">
+        <a href="tutorials/08-ms-swift/index.html">ms-swift</a>
+        <span class="desc">阿里魔搭官方微调框架，200+ LLM/MLLM，原生支持 ModelScope 模型与数据集 hub</span>
+      </span>
+      <span class="pages">国产 · 多模态</span>
+    </li>
+    <li>
+      <span class="num">09</span>
+      <span class="title">
+        <a href="tutorials/09-axolotl/index.html">Axolotl</a>
+        <span class="desc">配置文件驱动的英文社区主流 SFT/DPO 框架；YAML 一份配置走天下</span>
+      </span>
+      <span class="pages">YAML · Llama 系</span>
+    </li>
+    <li>
+      <span class="num">10</span>
+      <span class="title">
+        <a href="tutorials/10-unsloth/index.html">Unsloth</a>
+        <span class="desc">单卡 2–5× 加速 + 显存大幅下降；手写 Triton kernel 重写 LoRA / QLoRA 前后向</span>
+      </span>
+      <span class="pages">Triton · 单卡友好</span>
+    </li>
+    <li>
+      <span class="num">11</span>
+      <span class="title">
+        <a href="tutorials/11-xtuner/index.html">XTuner</a>
+        <span class="desc">上海 AI Lab · 消费级 GPU 上微调 7B-70B；InternLM 系模型一等公民</span>
+      </span>
+      <span class="pages">InternLM · 国产</span>
+    </li>
+  </ul>
+</div>
+
+<div class="toc-part">
+  <div class="part-banner">
+    <span class="part-num">PART C</span>
+    <span class="part-name">RLHF / 后训练</span>
+    <span class="part-desc">DPO / PPO / GRPO 把基础模型调教成"听话模型"</span>
+  </div>
+  <ul class="toc-list">
+    <li>
+      <span class="num">12</span>
+      <span class="title">
+        <a href="tutorials/12-trl/index.html">TRL</a>
+        <span class="desc">HF 官方 Trainer 系列扩展；SFTTrainer / DPOTrainer / GRPOTrainer / PPOTrainer 工业级实现</span>
+      </span>
+      <span class="pages">DPO · GRPO</span>
+    </li>
+    <li>
+      <span class="num">13</span>
+      <span class="title">
+        <a href="tutorials/13-openrlhf/index.html">OpenRLHF</a>
+        <span class="desc">高性能分布式 RLHF：Ray + DeepSpeed + vLLM 组合拳，主打"千亿模型上做 PPO"</span>
+      </span>
+      <span class="pages">PPO · Ray</span>
+    </li>
+    <li>
+      <span class="num">14</span>
+      <span class="title">
+        <a href="tutorials/14-verl/index.html">verl</a>
+        <span class="desc">verl-project（原字节火山）· HybridFlow 强化学习训练框架，混合 actor / learner 进程</span>
+      </span>
+      <span class="pages">HybridFlow · 国产</span>
+    </li>
+  </ul>
+</div>
+
+<div class="toc-part">
+  <div class="part-banner">
+    <span class="part-num">PART D</span>
+    <span class="part-name">通用加速 / PEFT</span>
+    <span class="part-desc">所有微调框架背后都会用到的算法层</span>
+  </div>
+  <ul class="toc-list">
+    <li>
+      <span class="num">15</span>
+      <span class="title">
+        <a href="tutorials/15-peft/index.html">PEFT</a>
+        <span class="desc">HuggingFace · LoRA / QLoRA / AdaLoRA / IA³ / Prefix Tuning 等 20+ 种参数高效微调方法的官方实现</span>
+      </span>
+      <span class="pages">LoRA · QLoRA</span>
+    </li>
+  </ul>
+</div>
+
+<hr style="margin: 64px 0; border: none; border-top: 1px dashed var(--border);">
+
+<h3>本目录怎么组织</h3>
+
+<p>
+  本目录的物理结构如下，所有路径都在 <code>/Users/zjw/Documents/LLM/train/</code> 下：
+</p>
+
+<pre><code>train/
+├── index.html              （当前页面）
+├── VERSIONS.html           15 个仓库的 commit 基线表
+├── assets/style.css        全站统一样式
+├── tutorials/              15 本中文 tutorial
+│   ├── 01-megatron-lm/     index.html + ch01-13 + appendix-a
+│   ├── 02-deepspeed/       index.html + ch01-13
+│   ├── ...
+│   └── 15-peft/            index.html + ch01-13
+└── repos/                  15 个仓库的浅克隆（git clone --depth=1）
+    ├── megatron-lm/
+    ├── deepspeed/
+    └── ...</code></pre>
+
+<div class="callout tip">
+  <span class="label">从哪开始读</span>
+  <p>对大模型工程系统感兴趣 → 先看 <a href="tutorials/01-megatron-lm/index.html">Megatron-LM</a> 或 <a href="tutorials/02-deepspeed/index.html">DeepSpeed</a></p>
+  <p>想微调一个 7B 模型 → 直接进 <a href="tutorials/07-llama-factory/index.html">LLaMA-Factory</a></p>
+  <p>对 R1 风格 RLHF 感兴趣 → 进 <a href="tutorials/14-verl/index.html">verl</a> 或 <a href="tutorials/13-openrlhf/index.html">OpenRLHF</a></p>
+  <p>只想理解 LoRA → 进 <a href="tutorials/15-peft/index.html">PEFT</a></p>
+</div>
+
+<h3>章节完成度</h3>
+
+<table>
+  <thead>
+    <tr>
+      <th>书</th>
+      <th style="width:140px">Star</th>
+      <th style="width:140px">章节</th>
+      <th>状态</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr><td><a href="tutorials/07-llama-factory/index.html">LLaMA-Factory</a></td>     <td>71,616</td><td>13 / 13</td><td>✅ 完结</td></tr>
+    <tr><td><a href="tutorials/10-unsloth/index.html">Unsloth</a></td>                  <td>65,170</td><td>13 / 13</td><td>✅ 完结</td></tr>
+    <tr><td><a href="tutorials/02-deepspeed/index.html">DeepSpeed</a></td>              <td>42,396</td><td>13 / 13</td><td>✅ 完结</td></tr>
+    <tr><td><a href="tutorials/03-colossalai/index.html">ColossalAI</a></td>            <td>41,384</td><td>13 / 13</td><td>✅ 完结</td></tr>
+    <tr><td><a href="tutorials/14-verl/index.html">verl</a></td>                        <td>21,568</td><td>13 / 13</td><td>✅ 完结</td></tr>
+    <tr><td><a href="tutorials/15-peft/index.html">PEFT</a></td>                        <td>21,188</td><td>13 / 13</td><td>✅ 完结</td></tr>
+    <tr><td><a href="tutorials/12-trl/index.html">TRL</a></td>                          <td>18,471</td><td>13 / 13</td><td>✅ 完结</td></tr>
+    <tr><td><a href="tutorials/06-nemo/index.html">NeMo</a></td>                        <td>17,262</td><td>13 / 13</td><td>✅ 完结</td></tr>
+    <tr><td><a href="tutorials/01-megatron-lm/index.html">Megatron-LM</a></td>          <td>16,456</td><td>13 / 13 + 附录</td><td>✅ 完结</td></tr>
+    <tr><td><a href="tutorials/08-ms-swift/index.html">ms-swift</a></td>                <td>14,269</td><td>13 / 13</td><td>✅ 完结</td></tr>
+    <tr><td><a href="tutorials/09-axolotl/index.html">Axolotl</a></td>                  <td>11,964</td><td>13 / 13</td><td>✅ 完结</td></tr>
+    <tr><td><a href="tutorials/13-openrlhf/index.html">OpenRLHF</a></td>                <td>9,548</td> <td>13 / 13</td><td>✅ 完结</td></tr>
+    <tr><td><a href="tutorials/04-torchtitan/index.html">TorchTitan</a></td>            <td>5,384</td> <td>13 / 13</td><td>✅ 完结</td></tr>
+    <tr><td><a href="tutorials/11-xtuner/index.html">XTuner</a></td>                    <td>5,138</td> <td>13 / 13</td><td>✅ 完结</td></tr>
+    <tr><td><a href="tutorials/05-nanotron/index.html">nanotron</a></td>                <td>2,701</td> <td>13 / 13</td><td>✅ 完结</td></tr>
+  </tbody>
+</table>
+
+</main>
+</body>
+</html>

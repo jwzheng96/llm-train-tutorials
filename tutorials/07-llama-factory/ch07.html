@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 7 章 · 偏好对齐 DPO / ORPO / SimPO · LLaMA-Factory</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">LLaMA-Factory</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">环境准备与安装</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：跑通你的第一次 LoRA SFT</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：6 类 args / template / …</a></li>
+      <li><a data-num="05" href="ch05.html">配置系统：YAML 全字段拆解</a></li>
+      <li><a data-num="06" href="ch06.html">SFT：全参 / LoRA / QLoRA / 长上下文</a></li>
+      <li class="current"><a data-num="07" href="ch07.html">DPO / ORPO / SimPO：偏好对齐</a></li>
+      <li><a data-num="08" href="ch08.html">PPO 与 GRPO：RLHF 全流程</a></li>
+      <li><a data-num="09" href="ch09.html">多模态：LLaVA / Qwen2-VL / Qwen…</a></li>
+      <li><a data-num="10" href="ch10.html">加速集成：DeepSpeed / FSDP / Uns…</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与调试</a></li>
+      <li><a data-num="12" href="ch12.html">模型导出：merge、量化、推理服务</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：Trainer 继承链与文件地图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">LLaMA-Factory</a>
+  <span class="sep">›</span>
+  第 7 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 07</div>
+  <h1>DPO / ORPO / SimPO：偏好对齐</h1>
+  <div class="meta"><span>📌 本章数学公式参考各方法的原始论文，工程实现位置基于 commit 01398eb18dd4 的 src/llamafactory/train/dpo/ 与 src/llamafactory/train/kto/ 。</span></div>
+</div>
+
+<h2>7.1 为什么 DPO 系替代了 PPO</h2>
+
+<p>传统三段式 RLHF：<strong>SFT → Reward Model → PPO</strong>。难处在最后这一步：</p>
+
+<ul>
+  <li>PPO 同时跑 actor / reference / reward / critic 四个模型，显存爆炸；</li>
+  <li>超参敏感、reward hacking 难控；</li>
+  <li>训练不稳定。</li>
+</ul>
+
+<p>2023 年 5 月 DPO 论文给出一个数学结论：<strong>有最优奖励函数 $r^\star$ 的 KL-约束 RL 问题，存在闭式解</strong>。代入后 reward 模型就可以"省掉"，直接在偏好数据上做一次二元分类即可：</p>
+
+<p>$$\mathcal{L}_\text{DPO} = -\mathbb{E}_{(x,y_w,y_l)\sim\mathcal{D}}\!\left[\log \sigma\!\Big(\beta\,\big[\log\tfrac{\pi_\theta(y_w|x)}{\pi_\text{ref}(y_w|x)} - \log\tfrac{\pi_\theta(y_l|x)}{\pi_\text{ref}(y_l|x)}\big]\Big)\right]$$</p>
+
+<ul>
+  <li>$y_w$ = chosen response，$y_l$ = rejected response；</li>
+  <li>$\pi_\theta$ 是策略（我们在训的模型），$\pi_\text{ref}$ 是 reference（一般 = SFT 后冻结的模型）；</li>
+  <li>$\beta$ 是 KL 正则系数，对应 YAML 的 <code>pref_beta</code>，默认 0.1。</li>
+</ul>
+
+<p>所以 LLaMA-Factory 的偏好对齐 = "只跑 actor + reference 两个模型，loss 是个 sigmoid"，工程上比 PPO 简单很多。</p>
+
+<h2>7.2 一份 DPO YAML 长什么样</h2>
+
+<p>仓库自带 <code>examples/train_lora/qwen3_lora_dpo.yaml</code>。和第 3 章 SFT YAML 几乎一样，只改了三件事：</p>
+
+<pre><code>### method
+stage: dpo                       # 1) 阶段从 sft 改成 dpo
+do_train: true
+finetuning_type: lora
+lora_rank: 8
+lora_target: all
+pref_beta: 0.1                   # 2) 新增：β
+pref_loss: sigmoid               # 3) 新增：偏好损失类型
+
+### dataset
+dataset: dpo_en_demo             # 数据集换成 preference 格式
+...
+
+### train
+learning_rate: 5.0e-6            # DPO 一般比 SFT 学习率小一个量级</code></pre>
+
+<div class="callout warn">
+  <span class="label">数据格式必须换</span>
+  SFT 数据是 <code>{instruction, input, output}</code>；DPO 数据是
+  <code>{instruction, input, chosen, rejected}</code>，必须有"被偏好 / 被拒绝"成对回答。
+  仓库 <code>data/dpo_en_demo.json</code> 是参考。
+</div>
+
+<h2>7.3 pref_loss：DPO 系算法一览</h2>
+
+<p>LLaMA-Factory 把 DPO 系所有变体都收口到 <code>pref_loss</code> 这一个字段。这是它和 TRL "各算法各 Trainer" 风格的最大差别。</p>
+
+<table>
+  <thead>
+    <tr><th style="width:140px"><code>pref_loss</code></th>
+        <th style="width:130px">论文 / 别名</th>
+        <th style="width:340px">关键公式（与 DPO 的差别）</th>
+        <th>什么时候用</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>sigmoid</code>（默认）</td>
+      <td>DPO</td>
+      <td>上面 7.1 节那个公式</td>
+      <td>稳定首选</td>
+    </tr>
+    <tr>
+      <td><code>hinge</code></td>
+      <td>SLiC / hinge loss DPO</td>
+      <td>把 $\log\sigma$ 换成 hinge：$\max(0, 1 - \beta \cdot \Delta)$</td>
+      <td>label 噪声大时</td>
+    </tr>
+    <tr>
+      <td><code>ipo</code></td>
+      <td>IPO (Identity Pref. Optim.)</td>
+      <td>$(\Delta - \tfrac{1}{2\beta})^2$，把分类换回归</td>
+      <td>偏好数据极度不平衡 / 过拟合严重</td>
+    </tr>
+    <tr>
+      <td><code>orpo</code></td>
+      <td>ORPO</td>
+      <td>$-\log\sigma(\lambda\cdot\text{odds-ratio})$，<strong>无需 reference</strong></td>
+      <td>没有好 SFT 模型时，可以 SFT+DPO 一步走</td>
+    </tr>
+    <tr>
+      <td><code>simpo</code></td>
+      <td>SimPO</td>
+      <td>用长度归一化的 reward，<strong>无需 reference</strong></td>
+      <td>显存极紧 / 想避免 reference 漂移</td>
+    </tr>
+    <tr>
+      <td><code>kto_pair</code></td>
+      <td>KTO 的成对版</td>
+      <td>非对称 risk-seeking 损失</td>
+      <td>单边 reward 信号更强时</td>
+    </tr>
+  </tbody>
+</table>
+
+<h3>ORPO 的细节</h3>
+
+<p>ORPO 比 DPO 更激进，<strong>把 SFT loss 和偏好 loss 直接合在一起</strong>：</p>
+
+<p>$$\mathcal{L}_\text{ORPO} = \mathcal{L}_\text{SFT}(y_w) + \lambda \cdot \mathcal{L}_\text{OR}$$</p>
+
+<p>$\mathcal{L}_\text{OR} = -\log\sigma\!\Big(\log\tfrac{\mathrm{odds}_\theta(y_w|x)}{\mathrm{odds}_\theta(y_l|x)}\Big)$，odds = $\tfrac{P}{1-P}$。</p>
+
+<p>实践含义：<strong>ORPO 可以从基座一次性训到对齐</strong>，省去 SFT 阶段。LLaMA-Factory 里这样配：</p>
+
+<pre><code>stage: dpo
+pref_loss: orpo
+# 不再需要 reference，框架自动跳过 ref forward</code></pre>
+
+<h3>SimPO 的细节</h3>
+
+<p>SimPO 关键 idea：用<strong>长度归一化的对数似然</strong>做 reward，不再依赖 reference。loss 形式：</p>
+
+<p>$$\mathcal{L}_\text{SimPO} = -\log\sigma\!\Big(\beta\big[\tfrac{1}{|y_w|}\log\pi_\theta(y_w|x) - \tfrac{1}{|y_l|}\log\pi_\theta(y_l|x)\big] - \gamma\Big)$$</p>
+
+<p>$\gamma$ 是 reward margin。LLaMA-Factory 中：</p>
+
+<pre><code>stage: dpo
+pref_loss: simpo
+pref_beta: 2.0       # SimPO 推荐更大
+simpo_gamma: 1.0     # margin（仅 SimPO 用）</code></pre>
+
+<h2>7.4 KTO：基于二元偏好（无成对数据）</h2>
+
+<p>DPO 系都要"chosen / rejected 成对"标注，但<strong>真实业务里更容易拿到单边数据</strong>："这条回答好"、"这条回答差"，未必能配对。</p>
+
+<p>KTO 用 Kahneman-Tversky 前景理论：对赢 / 输应用非对称的效用函数：</p>
+
+<p>$$
+\mathcal{L}_\text{KTO} = w_+ \mathbb{E}_{y\sim\mathrm{desirable}}\!\left[1-\sigma(\beta r - z_0)\right]
+                       + w_- \mathbb{E}_{y\sim\mathrm{undesirable}}\!\left[1-\sigma(z_0 - \beta r)\right]
+$$</p>
+
+<p>其中 $r = \log\tfrac{\pi_\theta(y|x)}{\pi_\text{ref}(y|x)}$，$z_0$ 是 batch 内 KL 估计。</p>
+
+<p>LLaMA-Factory 把 KTO 单独放到 <code>stage: kto</code>，数据格式不一样（单边 + <code>kto_tag</code>），代码在 <code>src/llamafactory/train/kto/</code>。</p>
+
+<pre><code>stage: kto
+dataset: kto_en_demo            # 注意是 kto_en_demo 不是 dpo_en_demo
+pref_beta: 0.1
+kto_chosen_weight: 1.0
+kto_rejected_weight: 1.0</code></pre>
+
+<h2>7.5 reference 模型在哪</h2>
+
+<p>对于 DPO / IPO / KTO（需要 ref 的算法），<code>π_ref</code> 默认 = "你启动训练时加载的基座 + 已挂的 LoRA"，框架会再 clone 一份并冻结。</p>
+
+<table>
+  <thead><tr><th style="width:240px">场景</th><th>YAML 字段</th></tr></thead>
+  <tbody>
+    <tr><td>从 SFT 后基座做 DPO</td>      <td>填 <code>model_name_or_path</code> 即可，框架自动复制</td></tr>
+    <tr><td>显存太紧，不想加载 ref</td>     <td><code>ref_model: null</code> + <code>pref_loss: orpo / simpo</code>（无 ref 算法）</td></tr>
+    <tr><td>用别的模型当 ref</td>           <td><code>ref_model: path/to/other</code></td></tr>
+    <tr><td>已有 LoRA 适配器做 DPO</td>     <td><code>adapter_name_or_path: saves/.../sft</code>，会和基座叠加再 clone 为 ref</td></tr>
+  </tbody>
+</table>
+
+<h2>7.6 DPO 全流程速写</h2>
+
+<pre><code>┌─ Stage A: SFT ────────────────────────────────┐
+│ stage: sft, finetuning_type: lora             │
+│ dataset: alpaca_zh_demo                       │
+│ → 输出: saves/qwen3-4b/lora/sft               │
+└───────────────────────────────────────────────┘
+                  │
+                  ▼
+┌─ Stage B: 收偏好数据 ─────────────────────────┐
+│ 让模型对同一 prompt 生成多个 response         │
+│ 人工 / GPT-4 标 chosen / rejected             │
+│ 写成 dpo_train.json (alpaca 偏好格式)         │
+│ 注册到 data/dataset_info.json                 │
+└───────────────────────────────────────────────┘
+                  │
+                  ▼
+┌─ Stage C: DPO ────────────────────────────────┐
+│ stage: dpo, pref_loss: sigmoid                │
+│ adapter_name_or_path: saves/.../sft           │
+│ create_new_adapter: true   # 不覆盖 SFT 适配器│
+│ dataset: dpo_train                            │
+│ → 输出: saves/qwen3-4b/lora/dpo               │
+└───────────────────────────────────────────────┘
+                  │
+                  ▼
+┌─ Stage D: 试用 ───────────────────────────────┐
+│ llamafactory-cli chat \                       │
+│   model_name_or_path=... \                    │
+│   adapter_name_or_path=saves/.../dpo \        │
+│   template=qwen3_nothink                      │
+└───────────────────────────────────────────────┘</code></pre>
+
+<h2>7.7 调优清单</h2>
+
+<table>
+  <thead><tr><th style="width:200px">症状</th><th>原因</th><th>调哪几个字段</th></tr></thead>
+  <tbody>
+    <tr><td>训完模型胡言乱语</td>            <td><code>pref_beta</code> 太小，策略漂离 reference 太远</td><td><code>pref_beta</code>: 0.1 → 0.3；或加 <code>pref_ftx: 0.5</code> 叠 SFT 锚定</td></tr>
+    <tr><td>chosen / rejected reward 越拉越远但效果差</td><td>reward hacking</td>            <td>降学习率、减少训练 epoch、加偏好数据多样性</td></tr>
+    <tr><td>显存不够跑 DPO</td>              <td>actor + ref 双份</td>                       <td>换成 ORPO / SimPO；或 <code>ref_model: null</code></td></tr>
+    <tr><td>训到一半 NaN</td>                <td>log-prob 数值不稳</td>                       <td>关闭 fp16 改 bf16；<code>pref_beta</code> 不要太大</td></tr>
+    <tr><td>chosen 长 rejected 短，模型变啰嗦</td><td>长度偏置</td>                          <td>换 SimPO（自带长度归一化）</td></tr>
+  </tbody>
+</table>
+
+<h2>7.8 <code>pref_loss</code> 全枚举与 <code>use_ref_model</code> 派生</h2>
+
+<p>本章前面讲了 DPO / ORPO / SimPO 三种主流算法，仓库实际支持的 <code>pref_loss</code> 取值更多。来源：<code>hparams/finetuning_args.py</code> 的 <code>RLHFArguments</code> mixin。</p>
+
+<table>
+  <thead><tr><th style="width:140px">pref_loss</th><th>对应算法</th><th>需要 ref_model</th><th>关键论文 / 备注</th></tr></thead>
+  <tbody>
+    <tr><td><code>sigmoid</code></td>   <td>DPO 原版</td>                <td>✅</td>           <td>arXiv:2305.18290</td></tr>
+    <tr><td><code>hinge</code></td>      <td>Hinge-DPO</td>               <td>✅</td>           <td>取 hinge max(0, ...)</td></tr>
+    <tr><td><code>ipo</code></td>        <td>IPO（Identity PO）</td>      <td>✅</td>           <td>arXiv:2310.12036；避免 DPO 中 logit 饱和</td></tr>
+    <tr><td><code>kto_pair</code></td>   <td>KTO 的 pairwise 变体</td>    <td>✅</td>           <td>用 KTO loss 但接受 chosen/rejected 对</td></tr>
+    <tr><td><code>orpo</code></td>       <td>ORPO</td>                    <td><strong>❌</strong></td><td>不需要 ref；同一 forward 算 OR + SFT loss</td></tr>
+    <tr><td><code>simpo</code></td>      <td>SimPO</td>                   <td><strong>❌</strong></td><td>arXiv:2405.14734；自带长度归一化</td></tr>
+  </tbody>
+</table>
+
+<p><code>use_ref_model</code> 是<strong>派生字段</strong>（finetuning_args.py:574）：</p>
+
+<pre><code>self.use_ref_model = (stage == "dpo" and pref_loss not in ["orpo", "simpo"])</code></pre>
+
+<p>含义：写 <code>stage: dpo, pref_loss: simpo</code> 时框架<strong>不会加载 ref 模型</strong>，省掉一份 actor 显存。这就是 SimPO / ORPO 比经典 DPO "省一半显存"的真实落地点。显存紧但又要走偏好路线，SimPO 是首选。</p>
+
+<h2>7.9 Trainer 继承链对照</h2>
+
+<p>不同 <code>stage</code> + <code>pref_loss</code> 组合在源码层走不同的 Trainer 子类：</p>
+
+<table>
+  <thead><tr><th style="width:240px">stage</th><th>Trainer 类</th><th>父类</th><th>位置</th></tr></thead>
+  <tbody>
+    <tr><td><code>dpo</code>（任意 pref_loss）</td>     <td><code>CustomDPOTrainer</code></td>      <td><code>trl.DPOTrainer</code></td><td><code>train/dpo/trainer.py</code></td></tr>
+    <tr><td><code>kto</code></td>                       <td><code>CustomKTOTrainer</code></td>      <td><code>trl.KTOTrainer</code></td><td><code>train/kto/trainer.py</code></td></tr>
+    <tr><td><code>rm</code></td>                        <td><code>PairwiseTrainer</code></td>       <td><code>transformers.Trainer</code></td><td><code>train/rm/trainer.py</code></td></tr>
+  </tbody>
+</table>
+
+<p>所有 LLaMA-Factory 子类都在 TRL / HF 基类外面包了：</p>
+
+<ul>
+  <li>覆盖 <code>compute_loss</code>：按 <code>pref_loss</code> 切到正确的损失函数（同一 trainer 实现 6 种 loss）；</li>
+  <li>覆盖 <code>create_optimizer</code>：支持 LoRA+ / GaLore / APOLLO / BAdam / Muon；</li>
+  <li>覆盖 <code>_save</code> / <code>_load</code>：处理 adapter 和 value head 单独存读；</li>
+  <li>插入回调：<code>LogCallback / ReporterCallback / PissaConvertCallback</code> 等。</li>
+</ul>
+
+<h2>7.10 偏好数据的真实 schema</h2>
+
+<p>本章前面只描述了"alpaca 偏好格式"，真正能被 <code>PairwiseDatasetProcessor</code>（<code>data/processor/pairwise.py</code>）吃下的列名取决于 dataset_info.json 里的 <code>columns</code> 字段：</p>
+
+<pre><code>// data/dataset_info.json 片段
+{
+  "my_dpo_data": {
+    "file_name": "my_dpo.json",
+    "formatting": "alpaca",
+    "ranking": true,                    // ★ 标记为 pairwise 数据
+    "columns": {
+      "prompt":   "instruction",
+      "query":    "input",
+      "chosen":   "preferred_answer",
+      "rejected": "rejected_answer"
+    }
+  }
+}</code></pre>
+
+<p>三件易错事：</p>
+
+<ul>
+  <li><code>ranking: true</code> 必须有，否则会被当 SFT 数据走 SupervisedDatasetProcessor 报错；</li>
+  <li>sharegpt 偏好数据走另一套字段：<code>messages</code>（包含 chosen 的多轮对话）+ <code>chosen</code>/<code>rejected</code> 单条响应；</li>
+  <li>KTO 数据要 <code>kto_tag</code> 列（每条样本一个布尔 tag，不需要成对）。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch06.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">SFT：全参 / LoRA / QLoRA / 长上下文</div>
+  </a>
+  <a class="next" href="ch08.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">PPO 与 GRPO：RLHF 全流程</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 10 章 · 多模态 InternVL · XTuner</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">XTuner</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 XTuner CLI</a></li>
+    <li><a data-num="04" href="ch04.html">MMEngine Runner</a></li>
+    <li><a data-num="05" href="ch05.html">配置文件结构</a></li>
+    <li><a data-num="06" href="ch06.html">数据集与内置格式</a></li>
+    <li><a data-num="07" href="ch07.html">训练算法</a></li>
+    <li><a data-num="08" href="ch08.html">LoRA / QLoRA / 全参</a></li>
+    <li><a data-num="09" href="ch09.html">DeepSpeed 与 sequence parallel</a></li>
+    <li class="current"><a data-num="10" href="ch10.html">多模态 InternVL 微调</a></li>
+    <li><a data-num="11" href="ch11.html">常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">导出与 LMDeploy 部署</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">XTuner</a><span class="sep">›</span>第 10 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 10</div>
+  <h1>多模态：InternVL / LLaVA 微调</h1>
+  <div class="meta"><span>📌 commit <code>964f70e</code></span><span>XTuner 多模态的招牌</span></div>
+</div>
+
+<p class="lead">InternVL 是上海 AI Lab 自家的 VLM，XTuner 对它支持最深入。本章把 InternVL 微调流程过一遍。</p>
+
+<h2 class="section"><span class="secnum">10.1</span>支持的多模态模型</h2>
+
+<table>
+  <thead><tr><th>模型族</th><th>config 路径</th></tr></thead>
+  <tbody>
+    <tr><td>InternVL（v1.5 / v2 / v3）</td><td>xtuner/configs/internvl/</td></tr>
+    <tr><td>LLaVA（v1.5 / NeXT）</td><td>xtuner/configs/llava/</td></tr>
+    <tr><td>MiniGPT-4</td><td>xtuner/configs/minigpt4/</td></tr>
+    <tr><td>Cogvlm / Yi-VL（部分）</td><td>—</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">10.2</span>InternVL 架构回顾</h2>
+
+<pre><code>┌──────────────┐         ┌──────────────┐
+│  Vision      │ Pixel   │   LLM        │
+│  Encoder     │ shuffle │ (InternLM2)  │
+│ (InternViT)  │ ──────▶ │              │
+└──────────────┘  MLP    └──────────────┘
+       │                         │
+       └── image tokens + text tokens ──▶ output</code></pre>
+
+<h2 class="section"><span class="secnum">10.3</span>InternVL 训练两阶段</h2>
+
+<table>
+  <thead><tr><th>阶段</th><th>解冻</th><th>数据</th></tr></thead>
+  <tbody>
+    <tr><td>Stage 1: Pretrain</td><td>仅 MLP projector</td><td>image-text pair（caption）</td></tr>
+    <tr><td>Stage 2: SFT</td><td>LLM + projector（ViT 冻）</td><td>多模态指令</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">10.4</span>找配置 + 跑</h2>
+
+<pre><code>xtuner list-cfg | grep internvl
+# 例：
+# internvl_v2_internlm2_5_8b_qlora_finetune
+# internvl_v2_internlm2_5_8b_lora_finetune
+# internvl_v2_internlm2_5_8b_full_finetune
+
+xtuner copy-cfg internvl_v2_internlm2_5_8b_qlora_finetune ./
+NPROC_PER_NODE=8 xtuner train \
+    ./internvl_v2_internlm2_5_8b_qlora_finetune_copy.py \
+    --deepspeed deepspeed_zero2</code></pre>
+
+<h2 class="section"><span class="secnum">10.5</span>关键 config 段</h2>
+
+<pre><code>model = dict(
+    type=InternVL_V1_5,
+    model_path=pretrained_model_name_or_path,
+    freeze_llm=False,                       # SFT 阶段解冻
+    freeze_visual_encoder=True,
+    quantization_llm=True,                  # QLoRA
+    quantization_vit=False,
+    use_activation_checkpointing=True,
+    max_position_embeddings=8192,
+)
+
+train_dataset = dict(
+    type=InternVL_V1_5_Dataset,
+    model_path=pretrained_model_name_or_path,
+    data_paths=data_path,                    # 多模态 jsonl 列表
+    image_folders=image_folder,
+    template=prompt_template,
+    max_length=8192,
+)</code></pre>
+
+<h2 class="section"><span class="secnum">10.6</span>多模态数据格式</h2>
+
+<pre><code>{
+  "id": "001",
+  "image": "./imgs/001.jpg",
+  "conversations": [
+    {"from": "human", "value": "&lt;image&gt;\n描述这张图"},
+    {"from": "gpt", "value": "图中..."}
+  ]
+}</code></pre>
+
+<p><code>&lt;image&gt;</code> 占位符位置决定图片在文本中的位置。多图就有多个 <code>&lt;image&gt;</code> + <code>"image": ["a.jpg", "b.jpg"]</code>。</p>
+
+<h2 class="section"><span class="secnum">10.7</span>显存预算</h2>
+
+<p>InternVL2-8B、单 A100-80GB、QLoRA、freeze_vit=True、seqlen=4K：</p>
+
+<table>
+  <thead><tr><th>项</th><th>显存</th></tr></thead>
+  <tbody>
+    <tr><td>LLM 4bit</td><td>~5 GB</td></tr>
+    <tr><td>ViT bf16 冻</td><td>~1 GB</td></tr>
+    <tr><td>LoRA 梯度 + optim</td><td>~3 GB</td></tr>
+    <tr><td>activation</td><td>~10 GB</td></tr>
+    <tr><td><strong>合计</strong></td><td>~19 GB（单卡可以训）</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">10.8</span>常见踩坑</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>image 找不到</td><td>image_folders 设对；jsonl 里相对路径要相对 image_folders</td></tr>
+    <tr><td>image token 数量错</td><td>InternVL 动态切 patch，每张图 token 数不定；检查 <code>max_dynamic_patch</code></td></tr>
+    <tr><td>OOM</td><td>开 use_activation_checkpointing；降图分辨率</td></tr>
+    <tr><td>训完不"看"图</td><td>检查数据 <code>&lt;image&gt;</code> 占位符是否在正确位置</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">10.9</span>这章你需要带走的</h2>
+<ul>
+  <li>InternVL 是上海 AI Lab 自家 VLM，XTuner 支持最完整；</li>
+  <li>训练两阶段：projector pretrain → LLM SFT；</li>
+  <li>数据 jsonl 里 image 路径 + <code>&lt;image&gt;</code> 占位；</li>
+  <li>QLoRA + freeze_vit 可单卡 80GB 训 InternVL2-8B。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch09.html"><div class="direction">← 上一章</div><div class="title">DeepSpeed 与 sequence parallel</div></a>
+  <a class="next" href="ch11.html"><div class="direction">下一章 →</div><div class="title">常见错误</div></a>
+</div>
+</main></div></body></html>

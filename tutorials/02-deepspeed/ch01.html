@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 1 章 · 项目背景与定位 · DeepSpeed</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">DeepSpeed</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li class="current"><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与版本矩阵</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：第一次跑通 DeepSpeed</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：DeepSpeedEngine 与初始化流程</a></li>
+      <li><a data-num="05" href="ch05.html">ZeRO 三阶段拆解：到底分了什么、什么时候 all-…</a></li>
+      <li><a data-num="06" href="ch06.html">Offload：CPU / NVMe 卸载的代价与收益</a></li>
+      <li><a data-num="07" href="ch07.html">DeepSpeed config 全字段词典</a></li>
+      <li><a data-num="08" href="ch08.html">与 HuggingFace Trainer 集成的源码…</a></li>
+      <li><a data-num="09" href="ch09.html">Pipeline 引擎 / 3D 并行 / MoE</a></li>
+      <li><a data-num="10" href="ch10.html">DeepSpeed-Inference 与 DeepS…</a></li>
+      <li><a data-num="11" href="ch11.html">性能调优：bucket size / overlap …</a></li>
+      <li><a data-num="12" href="ch12.html">常见错误与解决：cpu_adam、stage 3 ha…</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：从 deepspeed.initialize…</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">DeepSpeed</a>
+  <span class="sep">›</span>
+  第 1 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 01</div>
+  <h1>项目背景与定位</h1>
+  <div class="meta"><span>📌 本章基于 deepspeedai/DeepSpeed · commit 510ebe58e4e4 （2026-05-25）。</span></div>
+</div>
+
+<h2>1.1 一句话定位</h2>
+<p>DeepSpeed 是微软研究院开源的、<strong>用"内存优化"做差异化竞争</strong>的分布式深度学习框架。它的招牌技术 <strong>ZeRO（Zero Redundancy Optimizer）</strong> 通过把优化器状态、梯度、参数依次切分到不同 GPU 上，让"原本必须 8 张 A100 才能塞下的模型，现在 2 张就够"成为可能。</p>
+<p>如果你近几年用过 HuggingFace Transformers 训过模型，那十有八九你已经在间接用 DeepSpeed：HF Trainer 的 <code>--deepspeed</code> 启动参数走的就是它。</p>
+
+<h2>1.2 为什么会有 DeepSpeed</h2>
+<p>2019-2020 年那个时间点，业界面对的问题非常具体：</p>
+<ul>
+  <li>GPT-3 出现，让"百亿到千亿参数"突然成了主流而不是实验室项目；</li>
+  <li>工业界很多团队<strong>有钱买卡，但没多到能买 1024 张的程度</strong>；</li>
+  <li>PyTorch DDP 是"复制模型 + 同步梯度"的范式，<strong>显存使用上完全没做优化</strong>：N 张卡训一个 10B 模型，每张都需要 10B 的优化器状态、10B 的梯度、10B 的参数。</li>
+</ul>
+
+<p>微软的 Samyam Rajbhandari 等人在 ZeRO 论文（2019）里给出的洞察非常朴素：<strong>这种"全卡都存一份"的模式，里面有 $N-1$ 份是重复的，可以切</strong>。Adam 优化器一份参数需要保存的额外状态约 4 倍参数量（fp32 master weights + 一阶矩 $m$ + 二阶矩 $v$），所以单卡显存占用（DP 设备数 $N$）大致为：</p>
+<p>$$M_\text{DDP} = \underbrace{2\Psi}_{\text{参数}} + \underbrace{2\Psi}_{\text{梯度}} + \underbrace{12\Psi}_{\text{Adam 状态(fp32)}} = 16\Psi$$</p>
+<p>其中 $\Psi$ 是参数量。ZeRO 把这 $16\Psi$ 中越来越多的部分切到 $N$ 张卡：</p>
+<p>$$M_{\text{ZeRO-1}} = 4\Psi + \frac{12\Psi}{N}, \quad M_{\text{ZeRO-2}} = 2\Psi + \frac{14\Psi}{N}, \quad M_{\text{ZeRO-3}} = \frac{16\Psi}{N}$$</p>
+<p>ZeRO-3 是真正的"线性可扩展"——卡越多每张占用越小。</p>
+
+<table>
+  <thead><tr><th style="width:120px">阶段</th><th>切分对象</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td>ZeRO-1</td><td>优化器状态</td><td>Adam 的 $m/v$ 切到 $N$ 张卡</td></tr>
+    <tr><td>ZeRO-2</td><td>+ 梯度</td>     <td>反向 reduce-scatter 而不是 all-reduce</td></tr>
+    <tr><td>ZeRO-3</td><td>+ 参数本身</td>   <td>每次 forward / backward 再 all-gather</td></tr>
+  </tbody>
+</table>
+
+<p>DeepSpeed 就是把这套"渐进式分片"工程化的产物。后来项目继续向外延伸：DeepSpeed-Inference、DeepSpeed-MoE、DeepSpeed-Chat、ZeRO-Offload / ZeRO-Infinity 等。</p>
+
+<h2>1.3 它和 PyTorch FSDP、Megatron-LM 是什么关系</h2>
+
+<table>
+  <thead><tr><th style="width:110px">维度</th><th>DeepSpeed</th><th>PyTorch FSDP</th><th>Megatron-LM</th></tr></thead>
+  <tbody>
+    <tr><td>主战场</td>    <td>ZeRO 分片 + 一切扩展</td><td>PyTorch 原生 ZeRO-3 等价物</td><td>TP/PP/SP 模型并行</td></tr>
+    <tr><td>切分对象</td>  <td>优化器/梯度/参数</td><td>参数 + 优化器</td><td>张量本身（按权重矩阵切）</td></tr>
+    <tr><td>集成方式</td>  <td>包一个 <code>DeepSpeedEngine</code></td><td>包一个 <code>FullyShardedDataParallel</code></td><td>重写模型代码</td></tr>
+    <tr><td>配置形式</td>  <td>JSON</td><td>Python API + auto_wrap</td><td>argparse / yaml</td></tr>
+    <tr><td>易用性</td>    <td>中（JSON 字段多）</td><td>高（PyTorch 原生）</td><td>低（强工程化）</td></tr>
+  </tbody>
+</table>
+
+<p><strong>经验法则</strong>：</p>
+<ul>
+  <li>想"基本不改业务代码、显存够紧"用 DeepSpeed ZeRO-2/3；</li>
+  <li>想"完全 PyTorch 原生、不引第三方"用 FSDP；</li>
+  <li>想"训千亿 + 极致性能 + 接受高复杂度"用 Megatron-LM。</li>
+</ul>
+
+<p>它们不互斥——Megatron-DeepSpeed 就是把 DeepSpeed 的 ZeRO 引擎嵌进 Megatron 的并行框架里。</p>
+
+<h2>1.4 设计哲学：JSON 即一切</h2>
+<p>DeepSpeed 最让初学者又爱又恨的设计是：<strong>绝大多数关键参数都通过一个 JSON 文件配置</strong>，而不是 Python API。比如这样的一份典型 config：</p>
+<pre><code>{
+  "train_batch_size": 256,
+  "gradient_accumulation_steps": 4,
+  "bf16": { "enabled": true },
+  "zero_optimization": {
+    "stage": 3,
+    "offload_optimizer": { "device": "cpu" },
+    "overlap_comm": true
+  }
+}</code></pre>
+
+<p>好处是非常直观；坏处是这份 JSON 一旦超过 30 行，<strong>字段之间的相互约束就开始让人头疼</strong>——zero stage 3 不能和某些 fused optimizer 同用，offload 不能和某些 dtype 同用等等。第 7 章会给一份完整的"字段地图"。</p>
+
+<h2>1.5 它适合用来做什么、不适合做什么</h2>
+
+<table>
+  <thead><tr><th style="width:90px">判断</th><th>典型场景</th></tr></thead>
+  <tbody>
+    <tr><td><strong>✅ 适合</strong></td><td>显存不够、想训得动比硬件理论上能塞下的更大的模型</td></tr>
+    <tr><td></td><td>已经在用 HF Trainer，希望最小代价获得分布式能力</td></tr>
+    <tr><td></td><td>大规模 SFT、继续预训练、RLHF（DeepSpeed-Chat）</td></tr>
+    <tr><td></td><td>想在普通服务器 + NVMe 上挑战训练超大模型（ZeRO-Infinity）</td></tr>
+    <tr><td><strong>❌ 不适合</strong></td><td>极致 throughput 优先、有完整 NVIDIA H100 集群的预训练 —— Megatron-LM / NeMo 通常更快</td></tr>
+    <tr><td></td><td>想用消费级 4090 / 单卡微调 —— Unsloth / LoRA 更轻</td></tr>
+    <tr><td></td><td>不想碰 JSON，想全 Python API 控制 —— FSDP / Accelerate 更顺手</td></tr>
+  </tbody>
+</table>
+
+<h2>1.6 本书将怎么带你走完这趟旅程</h2>
+<ul>
+  <li><strong>第 2-3 章</strong>先把环境搭起来，跑通 HF Trainer + DeepSpeed 的最小例子；</li>
+  <li><strong>第 4 章</strong>回答"<code>deepspeed.initialize()</code> 之后到底发生了什么"；</li>
+  <li><strong>第 5-7 章</strong>深入 ZeRO 三个阶段，配上时序图说明 all-gather / reduce-scatter 何时发生，并把 config 字段彻底过一遍；</li>
+  <li><strong>第 8-9 章</strong>讲它怎么和 HF 集成、怎么和 Megatron 拼出 3D 并行、怎么训 MoE；</li>
+  <li><strong>第 10-12 章</strong>是工程师每天会用上的：推理、调优、踩坑；</li>
+  <li><strong>第 13 章</strong>给一张源码导读图。</li>
+</ul>
+
+<h2>1.7 DeepSpeed 在 2024–2026 引入了什么</h2>
+
+<p>DeepSpeed 不是一个停下来的项目。打开 <code>repos/deepspeed/README.md</code> 的 "Latest News" 一段，几乎每个季度都有新东西落地。下面这张倒序时间线是本书基线 commit <code>510ebe58e4e4</code>（2026-05-25）当时已经合入 master 的特性 —— 全部能在源码里找到，本书后续章节会逐一对应到 file:line。</p>
+
+<table>
+  <thead><tr><th style="width:130px">月份</th><th style="width:200px">特性</th><th>是什么</th><th style="width:140px">本书章节</th></tr></thead>
+  <tbody>
+    <tr><td>2026-05</td><td><strong>Muon 优化器</strong> + SDMA for ZeRO-3</td><td>新接入的二阶 LLM 优化器；SDMA 直传通道用于 stage 3 通信加速</td><td>ch05.14 / ch07.15 / ch12.13</td></tr>
+    <tr><td>2026-03</td><td><strong>SuperOffload</strong>（ASPLOS Honorable Mention）</td><td>不止 offload 内存，把"优化器计算"也搬到 CPU worker 进程，重叠率更高</td><td>ch05.15 / ch06.10</td></tr>
+    <tr><td>2025-12</td><td>Core API 现代化</td><td>支持 PyTorch 风格 backward、low-precision master weight</td><td>ch04.12</td></tr>
+    <tr><td>2025-10</td><td><strong>ZenFlow</strong> 选择性梯度更新</td><td>top-k 重要梯度立刻 GPU 更新，其余在 CPU 异步累积，stall-free offload</td><td>ch05.14 / ch07.15 / ch12.12</td></tr>
+    <tr><td>2025-06</td><td><strong>Arctic Long Sequence Training</strong> + <strong>DeepNVMe</strong></td><td>百万级 token 上下文训练；NVMe 直读直写优化</td><td>ch09.14 / ch06.11</td></tr>
+    <tr><td>2025-04</td><td><strong>DeepCompile</strong></td><td>把 <code>torch.compile</code> 和 DS 的 ZeRO / offload / activation 管理打通</td><td>ch11.12</td></tr>
+    <tr><td>2025-03</td><td><strong>AutoTP for HuggingFace</strong></td><td>不需要用户写 policy，自动扫 HF 模型并做张量并行切分</td><td>ch09.13</td></tr>
+    <tr><td>2024-12</td><td>Ulysses-Offload</td><td>Ulysses 序列并行 + offload 组合</td><td>ch09.14</td></tr>
+    <tr><td>2024-11</td><td>Domino 异步 TP</td><td>列/行并行 Linear 的 allreduce 推迟到 backward，藏通信</td><td>ch09.15</td></tr>
+  </tbody>
+</table>
+
+<p>读完这张表，应该建立一个心智模型：DS 的"经典 ZeRO"还在演进，但很多 2024 后的新工作不是替换 ZeRO，而是<strong>在 ZeRO 的 hook / offload / 通信路径上加挂新功能</strong>。本书 ch05、ch06、ch09 的"进阶"小节就是逐个拆开这些挂件。</p>
+
+<div class="chapter-foot">
+  <a class="prev" href="index.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">本书目录</div>
+  </a>
+  <a class="next" href="ch02.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">安装与版本矩阵</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

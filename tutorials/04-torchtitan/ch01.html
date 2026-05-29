@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 1 章 · 项目背景与定位 · TorchTitan</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">TorchTitan</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+    <li class="current"><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 Llama-3 8B</a></li>
+    <li><a data-num="04" href="ch04.html">DTensor、DeviceMesh、ParallelStyle</a></li>
+    <li><a data-num="05" href="ch05.html">FSDP2 vs FSDP1</a></li>
+    <li><a data-num="06" href="ch06.html">TP/PP 原生实现</a></li>
+    <li><a data-num="07" href="ch07.html">配置：toml + Arg</a></li>
+    <li><a data-num="08" href="ch08.html">train.py 拆解</a></li>
+    <li><a data-num="09" href="ch09.html">性能优化</a></li>
+    <li><a data-num="10" href="ch10.html">Checkpoint dcp/HF</a></li>
+    <li><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">自定义架构</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读 + 路线图</a></li>
+  </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">TorchTitan</a>
+  <span class="sep">›</span>
+  第 1 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 01</div>
+  <h1>项目背景与定位</h1>
+  <div class="meta"><span>📌 本章基于 pytorch/torchtitan · commit af33f763848b （2026-05-25）。</span></div>
+</div>
+
+<h2>1.1 一句话定位</h2>
+<p>TorchTitan 是 PyTorch 团队（Meta + 社区）2024 年开源的、<strong>作为 PyTorch 官方"如何用原生能力训大模型"参考实现</strong>的代码库。它的目标不是替代 Megatron-LM 或 DeepSpeed，而是用一份干净的 Llama 训练脚本告诉所有人：<strong>PyTorch 自带的 FSDP2 + DTensor + TP + PP 已经足够训出 SOTA 大模型，不需要任何第三方 patch。</strong></p>
+<p>如果你之前一直疑惑"FSDP 到底能不能扛得起千亿模型"、"DTensor 到底有什么用"——TorchTitan 就是 PyTorch 给出的正式答案。</p>
+
+<h2>1.2 为什么会有 TorchTitan</h2>
+<p>PyTorch 团队为什么要"亲自下场"再写一个训练框架？三个动机：</p>
+<ol>
+  <li><strong>DeepSpeed / Megatron 的存在感太强</strong>，让外界感觉 PyTorch 原生能力不行。事实上 FSDP（PyTorch 1.11+）和 DTensor（2.0+）都已经具备相应能力，但需要一份"高质量公开示范"。</li>
+  <li><strong>PyTorch 内部新特性需要 dogfooding</strong>：FSDP2、torch.compile、float8 training、async TP……</li>
+  <li><strong>统一参考</strong>：每次 issue 里问"应该怎么用 PyTorch 训 Llama"，需要一个标准答案能 link 过去。</li>
+</ol>
+
+<p>于是有了 TorchTitan：仓库小（万行级别）、依赖极少（只要 PyTorch + tokenizer）、focus 单一（Llama 系列预训练为主），把 PyTorch 团队认为"2024 年应该这样写训练代码"的所有 best practice 装进去。</p>
+
+<h2>1.3 它和 Megatron / DeepSpeed 的关系</h2>
+
+<table>
+  <thead><tr><th style="width:140px">维度</th><th>TorchTitan</th><th>Megatron-LM</th><th>DeepSpeed</th></tr></thead>
+  <tbody>
+    <tr><td>维护方</td>          <td>PyTorch 团队</td>                        <td>NVIDIA</td>                              <td>Microsoft</td></tr>
+    <tr><td>基础抽象</td>        <td>DTensor / DeviceMesh / FSDP2</td>        <td>NCCL + 自家 parallel_state</td>          <td>ZeRO + 自家通信</td></tr>
+    <tr><td>与 PyTorch 关系</td> <td>"我就是 PyTorch"</td>                    <td>在 PyTorch 之上 + 大量自家 kernel</td>   <td>在 PyTorch 之上 + 自家 op</td></tr>
+    <tr><td>代码量</td>          <td>小（万行级）</td>                         <td>中（10w 行级）</td>                       <td>大（10w 行级）</td></tr>
+    <tr><td>学习曲线</td>        <td>中（依赖你熟 PyTorch 新特性）</td>        <td>陡</td>                                  <td>中</td></tr>
+    <tr><td>推荐用法</td>        <td>改 toml + 写自己的 model</td>             <td>改 args + 复用脚本</td>                  <td>JSON 配 ZeRO + Trainer</td></tr>
+  </tbody>
+</table>
+
+<p><strong>经验法则</strong>：</p>
+<ul>
+  <li>想"长期跟着 PyTorch 走、不引第三方 patch、有能力 follow PyTorch 新特性" → TorchTitan；</li>
+  <li>想"立刻就能跑出 SOTA 性能、有 NVIDIA 集群" → Megatron-LM；</li>
+  <li>想"已有 HF Trainer 代码、想加分布式" → DeepSpeed。</li>
+</ul>
+
+<h2>1.4 设计哲学：原生 PyTorch + 极简代码</h2>
+<ul>
+  <li><strong>拒绝任何 monkey patch</strong>。它只用 <code>torch.distributed.fsdp.fully_shard</code>、<code>torch.distributed.tensor.parallel.parallelize_module</code> 这些公开 API；</li>
+  <li><strong>配置极简</strong>。一份 <code>train_configs/llama3_8b.toml</code> 几十行就能描述整个训练；</li>
+  <li><strong>模型代码"看上去就是普通 PyTorch"</strong>；</li>
+  <li><strong>追随 PyTorch 路线图</strong>。每次 PyTorch 大版本发布的新分布式能力，TorchTitan 都会第一时间 dogfood。</li>
+</ul>
+
+<p>代价是：<strong>你必须接受 nightly PyTorch / 较新的 CUDA</strong>，否则很多功能可能要么没法用、要么有 bug。</p>
+
+<h2>1.5 它适合用来做什么、不适合做什么</h2>
+
+<table>
+  <thead><tr><th style="width:90px">判断</th><th>典型场景</th></tr></thead>
+  <tbody>
+    <tr><td><strong>✅ 适合</strong></td><td>想要训 Llama 系列、用 PyTorch 原生能力的项目</td></tr>
+    <tr><td></td><td>学习"PyTorch 官方推荐的分布式写法"</td></tr>
+    <tr><td></td><td>有研究新算子 / 自定义架构的需求，希望底座尽量薄</td></tr>
+    <tr><td></td><td>想做 FP8 训练、想跟 PyTorch 团队同步前沿能力</td></tr>
+    <tr><td><strong>❌ 不适合</strong></td><td>生产环境要求"用稳定版 PyTorch"，TorchTitan 经常依赖 nightly</td></tr>
+    <tr><td></td><td>完整的 SFT/DPO/PPO 工业流水线 —— 它是预训练 demo</td></tr>
+    <tr><td></td><td>想要丰富 plugin、不想自己写模型代码 —— ColossalAI / LLaMA-Factory 更合适</td></tr>
+  </tbody>
+</table>
+
+<h2>1.6 本书将怎么带你走完这趟旅程</h2>
+<ul>
+  <li><strong>第 2-3 章</strong>带你装好 PyTorch nightly、跑通 8 卡 Llama-3 8B 训练；</li>
+  <li><strong>第 4 章</strong>讲透 <code>DTensor</code> + <code>DeviceMesh</code>，这是后面所有章节的基础抽象；</li>
+  <li><strong>第 5-6 章</strong>深入 FSDP2 与 PyTorch 原生 TP/PP；</li>
+  <li><strong>第 7-8 章</strong>拆解 toml 配置 + 整份 <code>train.py</code>；</li>
+  <li><strong>第 9 章</strong>讲 PyTorch 新特性怎么打开（compile / async TP / float8）；</li>
+  <li><strong>第 10-12 章</strong>实战 + 调优 + 自定义架构；</li>
+  <li><strong>第 13 章</strong>给一张源码导读图，并指出 PyTorch 分布式后续会往哪走。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="index.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">本书目录</div>
+  </a>
+  <span></span>
+</div>
+</main>
+</div>
+</body>
+</html>

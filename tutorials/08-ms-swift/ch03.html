@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 3 章 · 快速上手 swift sft · ms-swift</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">ms-swift</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li class="current"><a data-num="03" href="ch03.html">快速上手 swift sft</a></li>
+    <li><a data-num="04" href="ch04.html">ModelType / Template / Dataset</a></li>
+    <li><a data-num="05" href="ch05.html">命令行参数地图</a></li>
+    <li><a data-num="06" href="ch06.html">训练算法</a></li>
+    <li><a data-num="07" href="ch07.html">PEFT 全谱</a></li>
+    <li><a data-num="08" href="ch08.html">多模态</a></li>
+    <li><a data-num="09" href="ch09.html">Megatron 与多机</a></li>
+    <li><a data-num="10" href="ch10.html">推理与量化</a></li>
+    <li><a data-num="11" href="ch11.html">常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">阿里云 DSW / PAI 部署</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">ms-swift</a><span class="sep">›</span>第 3 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 03</div>
+  <h1>快速上手：swift sft 训 Qwen</h1>
+  <div class="meta"><span>📌 commit <code>b58b1bd</code></span><span>一行命令训完一个 LoRA</span></div>
+</div>
+
+<p class="lead">ms-swift 的核心入口是命令行 <code>swift sft</code>。本章用 5 行命令训出一个 Qwen2.5-7B 的 LoRA，并讲清楚每个字段。</p>
+
+<h2 class="section"><span class="secnum">3.1</span>5 行训完</h2>
+
+<pre><code>swift sft \
+    --model Qwen/Qwen2.5-7B-Instruct \
+    --train_type lora \
+    --dataset AI-ModelScope/alpaca-gpt4-data-zh \
+    --output_dir ./output \
+    --num_train_epochs 1 --learning_rate 1e-4 \
+    --per_device_train_batch_size 1 --gradient_accumulation_steps 16 \
+    --max_length 2048 --torch_dtype bfloat16 \
+    --lora_rank 16 --lora_alpha 32 \
+    --target_modules all-linear</code></pre>
+
+<p>跑完 <code>./output/v0-xxx/</code> 下产物：</p>
+
+<pre><code>checkpoint-200/
+├── adapter_config.json
+├── adapter_model.safetensors      # LoRA adapter ~10MB
+├── args.json                       # 训练参数全量记录
+├── trainer_state.json
+└── tokenizer files</code></pre>
+
+<h2 class="section"><span class="secnum">3.2</span>关键字段解读</h2>
+
+<table>
+  <thead><tr><th>字段</th><th>含义</th><th>建议</th></tr></thead>
+  <tbody>
+    <tr><td><code>--model</code></td><td>模型 ID（魔搭 / HF）</td><td>必填</td></tr>
+    <tr><td><code>--train_type</code></td><td>lora / full / dora / longlora / galore / ...</td><td>lora 默认</td></tr>
+    <tr><td><code>--dataset</code></td><td>数据集 ID 或本地 jsonl</td><td>魔搭 / HF / 本地都行</td></tr>
+    <tr><td><code>--output_dir</code></td><td>保存路径</td><td>自动加 v0-时间戳子目录</td></tr>
+    <tr><td><code>--torch_dtype</code></td><td>bfloat16 / float16</td><td>bf16 优先</td></tr>
+    <tr><td><code>--max_length</code></td><td>截断</td><td>2048-4096</td></tr>
+    <tr><td><code>--lora_rank / lora_alpha</code></td><td>LoRA 配置</td><td>16 / 32</td></tr>
+    <tr><td><code>--target_modules</code></td><td>"all-linear" / 列名列表</td><td>all-linear 起步</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">3.3</span>多卡训练</h2>
+
+<pre><code># 单机 8 卡（torchrun）
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
+NPROC_PER_NODE=8 \
+swift sft \
+    --model Qwen/Qwen2.5-7B-Instruct \
+    --train_type lora \
+    --dataset alpaca-zh \
+    --deepspeed default-zero2     # ★ 内置 DeepSpeed 配置</code></pre>
+
+<p><code>--deepspeed</code> 几个 preset：</p>
+
+<table>
+  <thead><tr><th>preset</th><th>对应</th></tr></thead>
+  <tbody>
+    <tr><td>default-zero0</td><td>纯 DDP，无 ZeRO</td></tr>
+    <tr><td>default-zero1</td><td>ZeRO-1（optim 切）</td></tr>
+    <tr><td>default-zero2</td><td>ZeRO-2（+grad 切）</td></tr>
+    <tr><td>default-zero3</td><td>ZeRO-3（+param 切）</td></tr>
+    <tr><td>default-zero2-offload</td><td>ZeRO-2 + CPU offload</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">3.4</span>QLoRA</h2>
+
+<pre><code>swift sft \
+    --model Qwen/Qwen2.5-7B-Instruct \
+    --train_type lora \
+    --dataset alpaca-zh \
+    --quant_method bnb \
+    --quant_bits 4 \
+    --bnb_4bit_compute_dtype bfloat16 \
+    --bnb_4bit_quant_type nf4 \
+    --bnb_4bit_use_double_quant true</code></pre>
+
+<h2 class="section"><span class="secnum">3.5</span>验证训完的模型</h2>
+
+<pre><code>swift infer \
+    --adapters ./output/v0-xxx/checkpoint-200 \
+    --stream true</code></pre>
+
+<p>或推理脚本：</p>
+
+<pre><code>from swift.llm import PtEngine, RequestConfig, InferRequest
+
+engine = PtEngine(model_id_or_path="./output/v0-xxx/checkpoint-200")
+resp = engine.infer(
+    [InferRequest(messages=[{"role":"user","content":"你好"}])],
+    RequestConfig(max_tokens=100),
+)
+print(resp[0].choices[0].message.content)</code></pre>
+
+<h2 class="section"><span class="secnum">3.6</span>第一次的常见坑</h2>
+
+<table>
+  <thead><tr><th>问题</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>模型下载慢</td><td>设 <code>USE_HF=1</code> 走 HuggingFace；或 <code>MODELSCOPE_CACHE</code> 持久化</td></tr>
+    <tr><td>OOM 第一步</td><td>开 <code>--gradient_checkpointing true</code></td></tr>
+    <tr><td>OOM 在 eval</td><td>降 <code>--per_device_eval_batch_size 1</code></td></tr>
+    <tr><td>chat template 报错</td><td>显式 <code>--template qwen</code></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">3.7</span>入口背后：从 <code>swift sft</code> 到 Trainer</h2>
+
+<p>"一行 <code>swift sft</code>"背后的真实调用栈（基线 commit <code>b58b1bd</code> 上的 v4 结构，<strong>跟旧 v3 的 <code>swift/llm/</code> 嵌套已经不一样了</strong>）：</p>
+
+<table>
+  <thead><tr><th style="width:50px">步</th><th>位置</th><th>做什么</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td><code>swift/cli/main.py</code> <code>ROUTE_MAPPING</code></td>            <td>按子命令名 dispatch（line 14–27）</td></tr>
+    <tr><td>2</td><td><code>swift/cli/sft.py</code></td>                                       <td>从 <code>swift.pipelines</code> 导入 <code>sft_main</code> 并调用</td></tr>
+    <tr><td>3</td><td>main.py line 38–71</td>                                                   <td>检测 <code>.yaml / .json</code> 首参数，merge 进 CLI args</td></tr>
+    <tr><td>4</td><td>main.py line 86–102</td>                                                   <td>训练命令（pt / sft / rlhf / infer）自动包 torchrun</td></tr>
+    <tr><td>5</td><td><code>swift/pipelines/train/sft.py</code> <code>SwiftSft.run()</code></td><td>SwiftPipeline 基类的 run 方法；下面是它内部 4 步</td></tr>
+    <tr><td>5a</td><td><code>swift/model/register.py</code></td>                                 <td><code>get_model_tokenizer()</code> 按 ModelType 查注册表加载</td></tr>
+    <tr><td>5b</td><td><code>swift/template/register.py</code></td>                              <td><code>get_template_meta()</code> 解析 template（指定或自动）</td></tr>
+    <tr><td>5c</td><td><code>swift/dataset/loader.py</code></td>                                 <td><code>get_dataset()</code> 加载 + preprocessor 归一化</td></tr>
+    <tr><td>5d</td><td><code>swift/trainers/trainer_factory.py</code></td>                       <td><code>TrainerFactory</code> 按 task_type / rlhf_type 选 trainer（DPO/GRPO/SFT/...）</td></tr>
+    <tr><td>6</td><td><code>swift/trainers/seq2seq_trainer.py:26</code></td>                     <td><code>Seq2SeqTrainer(SwiftMixin, DataLoaderMixin, HfSeq2SeqTrainer)</code>.train()</td></tr>
+  </tbody>
+</table>
+
+<p>三个关键观察：</p>
+
+<ul>
+  <li><strong>v4 目录扁平化</strong>：v3 时所有训练相关在 <code>swift/llm/</code> 下，v4 拆到 top-level（<code>swift/model/</code>、<code>swift/template/</code>、<code>swift/dataset/</code>、<code>swift/trainers/</code>、<code>swift/pipelines/</code>），互不嵌套；</li>
+  <li><strong>pipeline = 流程编排</strong>：<code>swift/pipelines/</code> 把"加载 → 构造 trainer → train"封装为一组类（<code>SwiftSft / SwiftRLHF / SwiftInfer</code> 等），实际不重写算法只编排；</li>
+  <li><strong>Trainer 用多继承</strong>：<code>Seq2SeqTrainer(SwiftMixin, DataLoaderMixin, HfSeq2SeqTrainer)</code> —— ms-swift 不抛弃 HF Trainer，而是 mixin 注入 template / 序列并行 / 插件优化器等扩展。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">3.8</span>这章你需要带走的</h2>
+<ul>
+  <li>核心命令：<code>swift sft --model ... --dataset ... --train_type lora</code>；</li>
+  <li>多卡用 <code>NPROC_PER_NODE=8</code> + <code>--deepspeed default-zero2</code>；</li>
+  <li>QLoRA 加四个 <code>--quant_*</code> 参数；</li>
+  <li>训完用 <code>swift infer --adapters …</code> 直接推理验证。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch02.html"><div class="direction">← 上一章</div><div class="title">安装与依赖</div></a>
+  <a class="next" href="ch04.html"><div class="direction">下一章 →</div><div class="title">ModelType / Template / Dataset</div></a>
+</div>
+</main></div></body></html>

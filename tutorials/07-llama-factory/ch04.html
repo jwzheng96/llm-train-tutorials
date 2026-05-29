@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 4 章 · 核心概念 · LLaMA-Factory</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({
+  startOnLoad: true,
+  theme: 'neutral',
+  themeVariables: {
+    fontFamily: '-apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", sans-serif',
+    fontSize: '14px',
+    primaryColor: '#fbfaf6',
+    primaryTextColor: '#2a2723',
+    primaryBorderColor: '#8b1538',
+    lineColor: '#4d4a44',
+    secondaryColor: '#f3f1e8',
+    tertiaryColor: '#e9e6d9',
+    background: '#fbfaf6',
+    mainBkg: '#fbfaf6',
+    secondBkg: '#f3f1e8',
+    tertiaryTextColor: '#2a2723',
+    nodeBorder: '#c2bea9',
+    clusterBkg: '#f6f4eb',
+    clusterBorder: '#d6d3c4',
+    titleColor: '#8b1538',
+    edgeLabelBackground: '#fbfaf6',
+    textColor: '#2a2723'
+  },
+  flowchart: { htmlLabels: true, curve: 'basis' }
+});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">LLaMA-Factory</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">环境准备与安装</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：跑通你的第一次 LoRA SFT</a></li>
+      <li class="current"><a data-num="04" href="ch04.html">核心概念：6 类 args / template / …</a></li>
+      <li><a data-num="05" href="ch05.html">配置系统：YAML 全字段拆解</a></li>
+      <li><a data-num="06" href="ch06.html">SFT：全参 / LoRA / QLoRA / 长上下文</a></li>
+      <li><a data-num="07" href="ch07.html">DPO / ORPO / SimPO：偏好对齐</a></li>
+      <li><a data-num="08" href="ch08.html">PPO 与 GRPO：RLHF 全流程</a></li>
+      <li><a data-num="09" href="ch09.html">多模态：LLaVA / Qwen2-VL / Qwen…</a></li>
+      <li><a data-num="10" href="ch10.html">加速集成：DeepSpeed / FSDP / Uns…</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与调试</a></li>
+      <li><a data-num="12" href="ch12.html">模型导出：merge、量化、推理服务</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：Trainer 继承链与文件地图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">LLaMA-Factory</a>
+  <span class="sep">›</span>
+  第 4 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 04</div>
+  <h1>核心概念：6 类 args / template / stage / data registry</h1>
+  <div class="meta"><span>📌 本章引用的源码路径与文件名基于 hiyouga/LlamaFactory · commit 01398eb18dd4 。</span></div>
+</div>
+
+<p>第 3 章你看到的那份 YAML 之所以"分成 5 个区段"，是因为 LLaMA-Factory 内部把所有配置切成了 <strong>6 类 dataclass</strong>，YAML 里看到的每一行都会被分发到这 6 个 args 对象里。本章先把这 6 类讲清楚，再讲三个最容易让初学者卡住的概念：<strong>template、stage、data registry</strong>。</p>
+
+<h2>4.1 六类 args 是什么、文件在哪</h2>
+<p>进入仓库：</p>
+<pre><code>ls src/llamafactory/hparams/
+# data_args.py   evaluation_args.py   finetuning_args.py
+# generating_args.py   model_args.py   training_args.py
+# parser.py   __init__.py</code></pre>
+
+<p>这 6 个 dataclass 各自负责一类配置，<strong>互不重叠</strong>：</p>
+
+<table>
+  <thead>
+    <tr><th style="width:170px">Args 类</th><th style="width:180px">文件</th><th style="width:260px">管什么</th><th>YAML 典型字段</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>ModelArguments</code></td>     <td><code>model_args.py</code></td>      <td>选模型、tokenizer、量化、信任远程代码</td><td><code>model_name_or_path</code>、<code>trust_remote_code</code>、<code>quantization_bit</code></td></tr>
+    <tr><td><code>DataArguments</code></td>      <td><code>data_args.py</code></td>       <td>选数据集、模板、切块、cutoff</td>          <td><code>dataset</code>、<code>template</code>、<code>cutoff_len</code>、<code>max_samples</code></td></tr>
+    <tr><td><code>FinetuningArguments</code></td><td><code>finetuning_args.py</code></td> <td><strong>选训练算法 + 算法专属超参</strong></td><td><code>stage</code>、<code>finetuning_type</code>、<code>lora_rank</code>、<code>pref_beta</code>、<code>ppo_*</code></td></tr>
+    <tr><td><code>TrainingArguments</code></td>  <td><code>training_args.py</code></td>   <td>复用 HF Trainer 的训练循环超参</td>       <td><code>per_device_train_batch_size</code>、<code>learning_rate</code>、<code>bf16</code>、<code>output_dir</code></td></tr>
+    <tr><td><code>GeneratingArguments</code></td><td><code>generating_args.py</code></td> <td>推理 / chat / api 时的生成参数</td>      <td><code>temperature</code>、<code>top_p</code>、<code>max_new_tokens</code></td></tr>
+    <tr><td><code>EvaluationArguments</code></td><td><code>evaluation_args.py</code></td> <td>评测任务参数</td>                          <td><code>task</code>、<code>lang</code>、<code>n_shot</code></td></tr>
+  </tbody>
+</table>
+
+<p><code>hparams/parser.py</code> 里的 <code>get_train_args()</code> / <code>get_infer_args()</code> / <code>get_eval_args()</code> 是 YAML/CLI → 这 6 个对象的统一解析入口。当你看到任何"YAML 字段不识别"的报错，<strong>第一步永远是去这 6 个文件里搜该字段名</strong>，能立刻定位它属于哪一类、默认值是什么。</p>
+
+<div class="callout">
+  <span class="label">提示</span>
+  <code>TrainingArguments</code> 是直接继承 HuggingFace <code>transformers.TrainingArguments</code> 的，因此你能用的字段集 = HF Trainer 全部字段 + LLaMA-Factory 加的几个。
+</div>
+
+<h2>4.2 stage：5 个训练阶段</h2>
+<p><code>FinetuningArguments.stage</code> 这一个字段决定你跑哪个训练管线：</p>
+
+<table>
+  <thead>
+    <tr><th style="width:170px"><code>stage</code> 值</th><th>干什么</th><th>对应代码</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>pt</code></td>  <td>继续预训练 (Pre-Training)</td>              <td><code>src/llamafactory/train/pt/</code></td></tr>
+    <tr><td><code>sft</code></td> <td>监督微调 (Supervised Fine-Tuning)</td>      <td><code>src/llamafactory/train/sft/</code></td></tr>
+    <tr><td><code>rm</code></td>  <td>奖励模型训练 (Reward Modeling)</td>          <td><code>src/llamafactory/train/rm/</code></td></tr>
+    <tr><td><code>ppo</code></td> <td>PPO（在线 RL）</td>                          <td><code>src/llamafactory/train/ppo/</code></td></tr>
+    <tr><td><code>dpo</code> / <code>kto</code> / <code>orpo</code> / <code>simpo</code></td><td>偏好优化（具体看 <code>pref_loss</code>）</td><td><code>src/llamafactory/train/dpo/</code></td></tr>
+  </tbody>
+</table>
+
+<p><strong>记忆口诀</strong>：<code>stage</code> 选大方向、<code>pref_loss</code> 选 DPO 系内部的具体算法。</p>
+
+<h2>4.3 finetuning_type：怎么"动"模型</h2>
+<p>正交于 <code>stage</code> 的第二维：选<strong>全参 / LoRA / 冻结</strong>：</p>
+
+<table>
+  <thead><tr><th style="width:140px"><code>finetuning_type</code></th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>full</code></td>   <td>全参微调，更新所有权重</td></tr>
+    <tr><td><code>lora</code></td>   <td>LoRA 低秩微调，只更新 LoRA 矩阵（最常用）</td></tr>
+    <tr><td><code>freeze</code></td> <td>冻结大部分层，只放开少数 transformer block</td></tr>
+  </tbody>
+</table>
+
+<p>加上量化 <code>quantization_bit: 4</code> 就是 QLoRA。</p>
+
+<h2>4.4 template：对话格式适配器</h2>
+<p>这是 LLaMA-Factory 最有特色、也最容易被踩坑的概念。</p>
+<p><strong>问题背景</strong>：每个对话模型都有自己的 prompt 拼接格式。Llama-3 用 <code>&lt;|begin_of_text|&gt;&lt;|start_header_id|&gt;user&lt;|end_header_id|&gt;...</code>；Qwen 用 ChatML；ChatGLM 用 <code>&lt;|user|&gt;</code> <code>&lt;|assistant|&gt;</code>；Mistral / Yi / DeepSeek / InternLM 各有各的写法。如果你用 Llama-3 的格式去训 Qwen，<strong>模型不会报错，但会被训坏</strong>。</p>
+<p><strong>LLaMA-Factory 的解决</strong>：在 <code>src/llamafactory/data/template.py</code> 里维护一个"模板注册表"。你在 YAML 里写 <code>template: qwen3_nothink</code>，框架就会拿对应模板去拼接对话。</p>
+
+<pre><code># 想看支持哪些模板，grep 一下：
+grep -E "^_register_template|^register_template" \
+     src/llamafactory/data/template.py | head -20</code></pre>
+
+<div class="callout warn">
+  <span class="label">两条铁律</span>
+  <ol>
+    <li><strong><code>template</code> 必须和 <code>model_name_or_path</code> 匹配</strong>：选错模板 = 训坏；</li>
+    <li><strong>chat / api / export 时也要传同一个 template</strong>，否则推理结果会乱码或质量塌方。</li>
+  </ol>
+</div>
+
+<h2>4.5 dataset registry：data/dataset_info.json</h2>
+<p>LLaMA-Factory 不让你"指定一个 jsonl 文件路径"，而是要求你<strong>先把数据集注册到 <code>data/dataset_info.json</code></strong>，然后 YAML 里用注册名引用。</p>
+
+<p>注册项的最简形式（见仓库 <code>data/dataset_info.json</code>）：</p>
+<pre><code>{
+  "alpaca_en_demo": {
+    "file_name": "alpaca_en_demo.json"
+  }
+}</code></pre>
+
+<p>更复杂的：</p>
+<pre><code>{
+  "glaive_toolcall_en_demo": {
+    "file_name": "glaive_toolcall_en_demo.json",
+    "formatting": "sharegpt",          // alpaca 还是 sharegpt 格式
+    "columns": {                       // 列名映射
+      "messages": "conversations",
+      "tools": "tools"
+    }
+  }
+}</code></pre>
+
+<p><strong>两种内置格式</strong>：</p>
+
+<table>
+  <thead><tr><th style="width:130px">formatting</th><th>典型 schema</th><th>适合</th></tr></thead>
+  <tbody>
+    <tr><td><code>alpaca</code></td>  <td><code>{"instruction":..., "input":..., "output":...}</code></td><td>单轮 SFT 数据</td></tr>
+    <tr><td><code>sharegpt</code></td><td><code>{"conversations":[{"from":"user","value":...}, ...]}</code></td><td>多轮对话</td></tr>
+  </tbody>
+</table>
+
+<p>YAML 里 <code>dataset: identity,alpaca_en_demo</code> 这种逗号分隔写法 = 多个数据集同时喂、自动拼接。</p>
+
+<h2>4.6 stage / finetuning_type / template / dataset 的相互约束</h2>
+<p>这四个字段经常一起出错，记下面这张"必须同时改"清单：</p>
+<ul>
+  <li><strong>换基座模型</strong> → <code>template</code> 通常要换</li>
+  <li><strong>换 <code>template</code></strong> → 数据集格式可能要换（多轮 vs 单轮）</li>
+  <li><strong>换 <code>stage</code></strong> → 数据集格式 <em>必须</em> 换：sft 用 alpaca/sharegpt、dpo 用 preference 格式、rm 用 pairwise</li>
+</ul>
+<p>例子（错误诊断）：你把 <code>examples/train_lora/qwen3_lora_dpo.yaml</code> 改成 SFT 但忘了换数据集 →  <code>dataset: dpo_en_demo</code> 是 preference 格式，SFT 处理不了 → 启动报错 "missing field 'output'"。</p>
+
+<h2>4.7 launcher：CLI 到底是怎么调度的</h2>
+<p><code>src/llamafactory/launcher.py</code> 的 <code>launch()</code> 函数大致流程：</p>
+
+<div class="mermaid">
+flowchart TB
+  argv["sys.argv[1] = command"] --> sw{"command 是哪个？"}
+  sw -->|train| chkTr{"需要 torchrun？<br/>(多卡 / DeepSpeed)"}
+  chkTr -->|是| torchrun["用 torchrun<br/>重新拉起 child"]
+  chkTr -->|否| inproc["in-process 调<br/>train.workflow.run_exp()"]
+  sw -->|chat| cli_chat["cli_chat"]
+  sw -->|webui| webui_app["webui_app"]
+  sw -->|api| api_app["api_app"]
+  sw -->|export| export_model["export_model"]
+</div>
+
+<p><strong>这就是为什么有的命令需要 <code>FORCE_TORCHRUN=1</code></strong>：单卡时框架会跳过 torchrun，但有时即使单卡你也想用 torchrun（比如 DeepSpeed 单卡 ZeRO-Offload），就强制打开。</p>
+
+<p><code>v1/</code> 目录是一套新的入口（启用环境变量 <code>USE_V1=1</code>），是仓库正在向 1.0 API 演进的产物，<strong>新功能会先在 v1 里出现</strong>。</p>
+
+<h2>4.8 一图收尾</h2>
+
+<div class="mermaid">
+flowchart TB
+  YAML["YAML / CLI args"] --> Parser["hparams/parser.py 分发"]
+  Parser --> MA[ModelArgs]
+  Parser --> DA[DataArgs]
+  Parser --> FA[FinetuningArgs]
+  Parser --> TA[TrainingArgs]
+  Parser --> GA[GeneratingArgs]
+  Parser --> EA[EvalArgs]
+  MA --> Load["模型加载 (HF / ModelScope)"]
+  DA --> DataPipe["data/template.py +<br/>dataset_info.json 拼数据"]
+  FA --> PickTr["按 stage + finetuning_type<br/>选 train/&lt;stage&gt;/"]
+  TA --> Loop["HF Trainer 训练循环"]
+  Load --> Loop
+  DataPipe --> Loop
+  PickTr --> Loop
+</div>
+
+<p>记住这张图，后续配置、PEFT、DeepSpeed、多模态、加速集成等高级章节都只是在某一格里加细节。</p>
+
+<h2>4.9 6 类 args 的真实 dataclass 锚点</h2>
+
+<p>本节给"哪个字段在哪个文件的哪行定义"的查表。下次看到 YAML 字段不识别时去对应行 grep：</p>
+
+<table>
+  <thead><tr><th style="width:230px">dataclass</th><th>file:line</th><th>继承 / 组合关系</th></tr></thead>
+  <tbody>
+    <tr><td><code>ModelArguments</code></td>           <td><code>hparams/model_args.py:542</code></td>     <td>聚合 <code>BaseModelArguments / QuantizationArguments / ProcessorArguments / ExportArguments / VllmArguments / SGLangArguments / KTransformersArguments</code> 七个 mixin</td></tr>
+    <tr><td><code>DataArguments</code></td>             <td><code>hparams/data_args.py:23</code></td>      <td>独立 dataclass；<code>__post_init__</code>(189) 自动启用 packing</td></tr>
+    <tr><td><code>TrainingArguments</code></td>          <td><code>hparams/training_args.py:143</code></td><td>继承 HF <code>Seq2SeqTrainingArguments</code>（或 <code>USE_MCA=1</code> 时的 <code>McaSeq2SeqTrainingArguments</code>）+ <code>ProfilerArguments / Fp8Arguments / RayArguments</code></td></tr>
+    <tr><td><code>FinetuningArguments</code></td>        <td><code>hparams/finetuning_args.py:444</code></td><td>聚合 <code>FreezeArguments / LoraArguments / OFTArguments / RLHFArguments / GaloreArguments / ApolloArguments / BAdamArgument / SwanLabArguments</code> 八个 mixin</td></tr>
+    <tr><td><code>GeneratingArguments</code></td>        <td><code>hparams/generating_args.py:22</code></td><td>独立；<code>to_dict(obey_generation_config)</code>(70) 过滤 HF 不认的字段</td></tr>
+    <tr><td><code>EvaluationArguments</code></td>        <td><code>hparams/evaluation_args.py</code></td>  <td>独立</td></tr>
+  </tbody>
+</table>
+
+<p>统一入口：<code>hparams/parser.py</code> 的 <code>get_train_args() / get_infer_args() / get_eval_args()</code>（line 304–534），内部用 <code>HfArgumentParser([ModelArguments, DataArguments, TrainingArguments, FinetuningArguments, GeneratingArguments])</code>。</p>
+
+<h2>4.10 "派生字段"：YAML 里不写但运行时存在的字段</h2>
+
+<p>读源码经常会看到 <code>model_args.compute_dtype</code> 之类，但 YAML 里从来没见这个字段——它是 <code>get_train_args()</code> 在 line 512–519 自动算出来的：</p>
+
+<table>
+  <thead><tr><th style="width:240px">派生字段</th><th>计算规则</th></tr></thead>
+  <tbody>
+    <tr><td><code>model_args.compute_dtype</code></td>          <td><code>torch.bfloat16</code> if <code>bf16</code> else <code>torch.float16</code> if <code>fp16</code> else None</td></tr>
+    <tr><td><code>model_args.device_map</code></td>             <td><code>{"": get_current_device()}</code>（单卡时）</td></tr>
+    <tr><td><code>model_args.model_max_length</code></td>       <td><code>data_args.cutoff_len</code></td></tr>
+    <tr><td><code>model_args.block_diag_attn</code></td>        <td><code>data_args.neat_packing</code></td></tr>
+    <tr><td><code>finetuning_args.lora_alpha</code></td>        <td><code>lora_rank * 2</code> 当用户没传时（finetuning_args.py:568）</td></tr>
+    <tr><td><code>finetuning_args.use_ref_model</code></td>     <td><code>stage == "dpo" and pref_loss not in ["orpo", "simpo"]</code>（line 574）</td></tr>
+    <tr><td><code>data_args.packing</code></td>                <td><code>True</code> 当 <code>stage == "pt"</code>（data_args.py:189）；<code>neat_packing=True</code> 时也自动设 True 并 <code>cutoff_len -= 1</code></td></tr>
+  </tbody>
+</table>
+
+<p>这些"看不见的派生字段"是新手最容易踩的坑：你以为只动了 <code>bf16: true</code>，实际上整条 dtype 链路都跟着变；改了 <code>lora_rank</code> 但忘了 <code>lora_alpha</code>——其实框架自动给你算了 <code>2 * lora_rank</code>。</p>
+
+<h2>4.11 template 注册：<code>_register_template</code> 真实签名</h2>
+
+<p>4.4 提到了 template 概念，这里展开 register 函数的真实签名（<code>data/template.py:490</code> 的 <code>register_template()</code>）：</p>
+
+<pre><code>register_template(
+    name,                          # 模板名，YAML 用
+    format_user,                   # 用户消息 Formatter
+    format_assistant,              # 助手消息 Formatter
+    format_system,                 # system 消息 Formatter
+    format_function,               # function call Formatter
+    format_observation,            # tool 结果 Formatter
+    format_tools,                  # tools 列表 Formatter
+    format_prefix,                 # 整段对话前缀
+    default_system,                # 默认 system prompt
+    stop_words,                    # 额外的停止词
+    thought_words,                 # &lt;think&gt;&lt;/think&gt; 等思考标记
+    tool_call_words,               # tool call 触发词
+    efficient_eos,                 # 是否把 eos_token 嵌进 slots
+    replace_eos,                   # 替换 tokenizer 的 EOS
+    enable_thinking,
+    preserve_thinking,
+    mm_plugin,                     # 多模态 plugin 对象
+)</code></pre>
+
+<p>所有 Formatter 都是 <code>StringFormatter(slots=[...])</code> 形式，slots 里能塞 <code>"&lt;|im_start|&gt;user\n"</code> 这种字面量，或 <code>{"content"}</code> 这种占位符。 line 487 的 <code>TEMPLATES</code> 全局 dict 是注册表，YAML <code>template: qwen3_nothink</code> 就是查这个 dict。</p>
+
+<p>"自动从 tokenizer 的 chat_template 推 template"也支持（<code>get_template_and_fix_tokenizer</code> at line 630–641）—— 当 YAML 不写 <code>template</code> 字段时，框架会尝试解析 tokenizer 自带的 chat_template；但生产环境强烈建议写明确名字。</p>
+
+<h2>4.12 <code>DatasetAttr</code>：dataset_info.json 的真实字段</h2>
+
+<p>4.5 给了 dataset_info 的两个例子，下面是 <code>data/parser.py:27</code> <code>DatasetAttr</code> 的全字段——把它和 dataset_info.json 的 JSON 对照看，你会发现 JSON 字段都是 dataclass 字段的镜像：</p>
+
+<table>
+  <thead><tr><th style="width:200px">字段</th><th>默认</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>load_from</code></td>      <td>—</td>                <td><code>hf_hub / ms_hub / om_hub / script / file</code></td></tr>
+    <tr><td><code>dataset_name</code></td>   <td>—</td>                <td>HF / MS / Modelers Hub 仓库 ID 或文件名</td></tr>
+    <tr><td><code>formatting</code></td>     <td><code>"alpaca"</code></td><td><code>alpaca / sharegpt / openai</code></td></tr>
+    <tr><td><code>ranking</code></td>        <td><code>False</code></td><td>是否是 pairwise（DPO / RM）数据</td></tr>
+    <tr><td><code>subset</code></td>         <td><code>None</code></td><td>HF dataset 的 subset</td></tr>
+    <tr><td><code>split</code></td>          <td><code>"train"</code></td><td>—</td></tr>
+    <tr><td><code>folder</code></td>         <td><code>None</code></td><td>子目录</td></tr>
+    <tr><td><code>num_samples</code></td>    <td><code>None</code></td><td>采样数量上限</td></tr>
+    <tr><td><code>prompt / query / response</code></td><td><code>instruction / input / output</code></td><td>alpaca 格式列名映射</td></tr>
+    <tr><td><code>history / messages</code></td><td><code>None / conversations</code></td><td>多轮对话字段</td></tr>
+    <tr><td><code>role_tag / content_tag</code></td><td><code>from / value</code></td><td>sharegpt 格式标签</td></tr>
+    <tr><td><code>user_tag / assistant_tag / system_tag / observation_tag / function_tag</code></td><td><code>human / gpt / system / observation / function_call</code></td><td>sharegpt 角色名</td></tr>
+    <tr><td><code>chosen / rejected / kto_tag</code></td><td>—</td><td>DPO / KTO 的偏好字段</td></tr>
+    <tr><td><code>images / videos / audios</code></td><td>—</td><td>多模态字段名</td></tr>
+  </tbody>
+</table>
+
+<p>"我自定义了一份数据，列名不一样要怎么用？" → 不改数据，改 dataset_info.json 的 columns 字段映射上去即可，不用动 LLaMA-Factory 任何 Python 代码。</p>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch03.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">快速上手：跑通你的第一次 LoRA SFT</div>
+  </a>
+  <a class="next" href="ch05.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">配置系统：YAML 全字段拆解</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

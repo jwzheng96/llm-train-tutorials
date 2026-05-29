@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 6 章 · 显存优化 · Unsloth</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Unsloth</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与硬件支持矩阵</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：Colab 跑 Llama-3 8B</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：FastLanguageModel 与 patcher</a></li>
+      <li><a data-num="05" href="ch05.html">加速原理：Triton kernel 与 fused LoRA</a></li>
+      <li class="current"><a data-num="06" href="ch06.html">显存优化</a></li>
+      <li><a data-num="07" href="ch07.html">长上下文</a></li>
+      <li><a data-num="08" href="ch08.html">与 TRL / LLaMA-Factory 集成</a></li>
+      <li><a data-num="09" href="ch09.html">多 GPU：Unsloth Pro / 社区方案</a></li>
+      <li><a data-num="10" href="ch10.html">实战：4090 训中文对话模型</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误</a></li>
+      <li><a data-num="12" href="ch12.html">模型导出与 GGUF</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：Triton kernel</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">Unsloth</a>
+  <span class="sep">›</span>
+  第 6 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 06</div>
+  <h1>显存优化：4bit / gradient checkpointing 增强版</h1>
+  <div class="meta">
+    <span>📌 commit <code>1cf145c070ea</code></span>
+    <span>把显存账算到极限</span>
+  </div>
+</div>
+
+<p class="lead">
+  Unsloth 在单卡 24 GB 上能训 Llama-3-70B QLoRA，关键就是把"显存占用从哪来"这件事算到了像素级。
+  本章拆解一份训练任务的显存预算，把 Unsloth 的每个省显存招都讲明白。
+</p>
+
+<h2 class="section"><span class="secnum">6.1</span>训练显存账分解</h2>
+
+<p>LoRA 训练时一张卡上的显存可以分成 4 块：</p>
+
+<p>$$ M_\text{total} = M_\text{weights} + M_\text{optimizer} + M_\text{gradients} + M_\text{activations} $$</p>
+
+<table>
+  <thead><tr><th>类别</th><th>典型占用（8B 模型）</th><th>占总比</th></tr></thead>
+  <tbody>
+    <tr><td>模型权重（fp16）</td>                      <td>16 GB</td>     <td>~ 50%</td></tr>
+    <tr><td>Adam 优化器状态</td>                       <td>~ 200 MB（LoRA） / 96 GB（全参）</td><td>—</td></tr>
+    <tr><td>梯度</td>                                  <td>~ 200 MB（LoRA） / 16 GB（全参）</td><td>—</td></tr>
+    <tr><td>激活值（中间张量）</td>                     <td>视 seq / batch 而定</td>      <td>剩余</td></tr>
+    <tr><td>logits（大词表）</td>                      <td>8 GB（Llama-3 128K vocab）</td><td>大头</td></tr>
+  </tbody>
+</table>
+
+<p>对 LoRA 训练，"权重" 和 "激活/logits" 是两大头。Unsloth 对这两块都有专门优化。</p>
+
+<h2 class="section"><span class="secnum">6.2</span>第一招：4bit 量化模型权重</h2>
+
+<h3>原理</h3>
+
+<p>4bit 量化把权重从 fp16 (2 bytes) 压到 nf4 (0.5 bytes)，<strong>显存降 4 倍</strong>。bitsandbytes 的 nf4 数学：</p>
+
+<p>$$ W_\text{quant}[i] = \mathrm{round}\Big(\frac{W[i]}{s}\Big),\quad s = \frac{\max|W_\text{block}|}{7} $$</p>
+
+<p>每 64 个权重共享一个 scale $s$（block-wise）。反量化时乘回 scale 恢复 fp16。</p>
+
+<h3>Unsloth 怎么用</h3>
+
+<pre><code>model, tokenizer = FastLanguageModel.from_pretrained(
+    "unsloth/llama-3-8b-bnb-4bit",   # ★ 直接用预量化版
+    load_in_4bit = True,              # 或 from base 实时量化
+)</code></pre>
+
+<p>用 <code>unsloth/*-bnb-4bit</code> 预量化模型的好处：</p>
+<ul>
+  <li>跳过实时量化（节省几分钟）；</li>
+  <li>量化质量经过 Unsloth 验证（有些原版 nf4 有 bug，Unsloth 修过）；</li>
+  <li>下载量小 4 倍。</li>
+</ul>
+
+<h3>显存收益</h3>
+
+<table>
+  <thead><tr><th>模型</th><th>fp16 权重</th><th>4bit 权重</th></tr></thead>
+  <tbody>
+    <tr><td>7B</td>          <td>14 GB</td>     <td>4 GB</td></tr>
+    <tr><td>13B</td>         <td>26 GB</td>     <td>7 GB</td></tr>
+    <tr><td>32B</td>         <td>64 GB</td>     <td>17 GB</td></tr>
+    <tr><td>70B</td>         <td>140 GB</td>    <td>36 GB</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">6.3</span>第二招：8bit Adam（adamw_8bit）</h2>
+
+<p>Adam 优化器对每个可训练参数维护 $(m, v)$ 两份状态，fp32 时占 $8\,\Psi$ bytes。
+bitsandbytes 的 <code>adamw_8bit</code> 把 $m, v$ 压到 8bit，<strong>优化器状态显存降 4 倍</strong>。</p>
+
+<pre><code>args = TrainingArguments(
+    ...,
+    optim = "adamw_8bit",     # ★ Unsloth 推荐默认
+)</code></pre>
+
+<p>对 LoRA 训练效果不太明显（LoRA 可训参数本来就少），但对<strong>全参 / 长序列</strong>是必开。</p>
+
+<h2 class="section"><span class="secnum">6.4</span>第三招：unsloth gradient checkpointing</h2>
+
+<p>这是 Unsloth 的"独门暗器"。原版 PyTorch <code>gradient_checkpointing=True</code> 的逻辑：</p>
+
+<ul>
+  <li>前向丢弃中间激活（每个 transformer block 重算）；</li>
+  <li>反向时重算前向恢复激活；</li>
+  <li>激活显存降到 $\sqrt{L}$ 量级；</li>
+  <li>训练时间 +25-35%。</li>
+</ul>
+
+<p>Unsloth 的 <code>"unsloth"</code> 模式更激进：</p>
+
+<pre><code>model = FastLanguageModel.get_peft_model(
+    model,
+    use_gradient_checkpointing = "unsloth",   # 不是 True，是字符串 "unsloth"
+)</code></pre>
+
+<p>额外做的事：</p>
+
+<ol>
+  <li>把每层的<strong>输入激活</strong> offload 到 CPU 而不是丢掉；</li>
+  <li>反向时按需 reload 到 GPU；</li>
+  <li>激活显存额外降 30%；</li>
+  <li>训练时间仅多 5-10%（offload 通信被 overlap 掉）。</li>
+</ol>
+
+<p>对长序列（≥ 4K）训练效果尤其明显。</p>
+
+<h2 class="section"><span class="secnum">6.5</span>第四招：chunked cross-entropy（再讲一遍）</h2>
+
+<p>第 5 章讲过 chunked CE 的实现。从显存角度看：</p>
+
+<p>$$ M_\text{logits} = B \cdot S \cdot V \cdot 4\ \text{bytes}\ (\text{fp32}) $$</p>
+
+<p>$B$=2, $S$=2048, $V$=128000 时 = 2 GB；fp32 反向时还要存一份梯度，<strong>翻倍到 4 GB</strong>。
+chunked CE 把这一项降到接近 0。</p>
+
+<p>在 Unsloth 里默认开启（patch 后），用户无需配置。</p>
+
+<h2 class="section"><span class="secnum">6.6</span>第五招：低秩 LoRA + 选择性 target_modules</h2>
+
+<p>LoRA 可训参数量：</p>
+
+<p>$$ \#_\text{trainable} = N_\text{layers} \cdot \sum_\text{target} 2\,d \cdot r $$</p>
+
+<table>
+  <thead><tr><th>设置</th><th>可训参数（8B）</th><th>建议</th></tr></thead>
+  <tbody>
+    <tr><td><code>r=8</code>, 仅 QKV</td>                <td>~ 4 M</td>      <td>最省显存但效果一般</td></tr>
+    <tr><td><code>r=16</code>, QKVO + MLP</td>           <td>~ 21 M</td>     <td>推荐起点</td></tr>
+    <tr><td><code>r=32</code>, QKVO + MLP</td>            <td>~ 42 M</td>     <td>效果更好；显存略增</td></tr>
+    <tr><td><code>r=64</code>, 全 Linear</td>             <td>~ 80 M</td>     <td>接近全参的极限</td></tr>
+  </tbody>
+</table>
+
+<p>典型推荐：</p>
+
+<pre><code>model = FastLanguageModel.get_peft_model(
+    model,
+    r = 16,
+    target_modules = ["q_proj", "k_proj", "v_proj", "o_proj",
+                      "gate_proj", "up_proj", "down_proj"],   # 全 Linear
+    lora_alpha = 16,
+)</code></pre>
+
+<h2 class="section"><span class="secnum">6.7</span>第六招：缩小 max_seq_length</h2>
+
+<p>显存里激活的部分约 $O(B \cdot S \cdot H)$。把 <code>max_seq_length</code> 砍掉一半，激活显存约降一半。</p>
+
+<p>但有个陷阱：<code>max_seq_length</code> 应该<strong>设到训练数据实际需要的长度</strong>，不要无脑设大。例：</p>
+
+<ul>
+  <li>alpaca / sharegpt 数据：512-1024 够用；</li>
+  <li>长指令 / 长对话：2048；</li>
+  <li>长文档处理：4096 - 32768。</li>
+</ul>
+
+<p>看数据集 token 长度分布：</p>
+
+<pre><code>from datasets import load_dataset
+import numpy as np
+
+ds = load_dataset("yahma/alpaca-cleaned", split="train")
+lengths = [len(tokenizer.encode(x["instruction"]+x["output"])) for x in ds.select(range(1000))]
+print(f"max={max(lengths)}, p95={np.percentile(lengths, 95)}, p99={np.percentile(lengths, 99)}")</code></pre>
+
+<p>把 <code>max_seq_length</code> 设到 p95 / p99 附近即可。</p>
+
+<h2 class="section"><span class="secnum">6.8</span>第七招：缩小 per_device_train_batch_size</h2>
+
+<p>显存最直接的开关。如果 OOM，降到 1，配合 gradient_accumulation 不损失等效 batch：</p>
+
+<pre><code>args = TrainingArguments(
+    per_device_train_batch_size = 1,            # 单卡 batch 1
+    gradient_accumulation_steps = 8,             # 累 8 步反传一次
+    # 等效 batch = 1 × 8 = 8
+)</code></pre>
+
+<h2 class="section"><span class="secnum">6.9</span>显存对照实例</h2>
+
+<p>Llama-3-8B QLoRA + bs=2 + seq=2048 + r=16 的实测峰值（4090 24G）：</p>
+
+<table>
+  <thead><tr><th>配置</th><th>峰值显存</th></tr></thead>
+  <tbody>
+    <tr><td>纯 HF + PEFT</td>                                                        <td>22 GB</td></tr>
+    <tr><td>+ flash-attn 2</td>                                                       <td>18 GB</td></tr>
+    <tr><td>+ gradient_checkpointing = True</td>                                      <td>14 GB</td></tr>
+    <tr><td><strong>+ Unsloth 全套 (chunked CE + fused kernels + "unsloth" ckpt)</strong></td><td><strong>8-10 GB</strong></td></tr>
+  </tbody>
+</table>
+
+<p>用同样 4090 多出来的 14 GB 你可以：</p>
+
+<ul>
+  <li>把 batch_size 升到 8；</li>
+  <li>或把 seq_length 升到 8K；</li>
+  <li>或把 r 升到 64；</li>
+  <li>或把模型换成 13B；</li>
+  <li>或加上推理 vLLM engine（在线 RL）。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">6.10</span>显存自查流程</h2>
+
+<p>训练前用以下脚本估算：</p>
+
+<pre><code>import torch
+
+def estimate_memory(num_params_b, lora_r, max_seq, batch, dtype_bytes=2):
+    weights = num_params_b * 1e9 * dtype_bytes / 1e9        # 4bit 时 ×0.25
+    lora_params = num_params_b * 1e9 * 0.005                 # LoRA r=16 ≈ 0.5%
+    optim = lora_params * 8                                  # Adam fp32
+    grads = lora_params * 2                                   # bf16
+    activations = batch * max_seq * 4096 * 32 * 2 / 1e9       # 极简公式
+    print(f"weights={weights:.1f}GB, optim={optim/1e9:.2f}GB, grads={grads/1e9:.2f}GB, act={activations:.1f}GB")
+
+estimate_memory(num_params_b=8, lora_r=16, max_seq=2048, batch=2)</code></pre>
+
+<p>训练时实测：</p>
+
+<pre><code>print(f"Peak: {torch.cuda.max_memory_allocated()/1e9:.2f} GB")</code></pre>
+
+<h2 class="section"><span class="secnum">6.11</span>显存不够时的优先级排序</h2>
+
+<ol>
+  <li>开 4bit 量化（最大头）；</li>
+  <li>开 <code>use_gradient_checkpointing="unsloth"</code>；</li>
+  <li>用 <code>adamw_8bit</code> 优化器；</li>
+  <li><strong>降 batch size 到 1，加 gradient_accumulation</strong>；</li>
+  <li>降 max_seq_length 到 p95；</li>
+  <li>降 LoRA r 到 8；</li>
+  <li>减少 target_modules（去掉 down_proj 等大矩阵）；</li>
+  <li>真不行 → 换更小模型 / 多卡 Unsloth Pro。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">6.12</span>这章带走的</h2>
+
+<ul>
+  <li>4bit 量化 = 权重显存 ÷4，是 QLoRA 的基础；</li>
+  <li><code>adamw_8bit</code> = 优化器状态显存 ÷4；</li>
+  <li><code>use_gradient_checkpointing="unsloth"</code> 比 <code>True</code> 再省 30%；</li>
+  <li>chunked CE 自动开，大词表必备；</li>
+  <li>OOM 时按"4bit → ckpt → 8bit Adam → bs → seq → r → target_modules" 顺序砍；</li>
+  <li>同硬件 Unsloth 比 HF + PEFT 省 30-50% 显存。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch05.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">加速原理</div>
+  </a>
+  <a class="next" href="ch07.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">长上下文</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

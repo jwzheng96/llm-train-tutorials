@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 11 章 · 常见错误 · ms-swift</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">ms-swift</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 swift sft</a></li>
+    <li><a data-num="04" href="ch04.html">ModelType / Template / Dataset</a></li>
+    <li><a data-num="05" href="ch05.html">命令行参数地图</a></li>
+    <li><a data-num="06" href="ch06.html">训练算法</a></li>
+    <li><a data-num="07" href="ch07.html">PEFT 全谱</a></li>
+    <li><a data-num="08" href="ch08.html">多模态</a></li>
+    <li><a data-num="09" href="ch09.html">Megatron 与多机</a></li>
+    <li><a data-num="10" href="ch10.html">推理与量化</a></li>
+    <li class="current"><a data-num="11" href="ch11.html">常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">阿里云 DSW / PAI 部署</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">ms-swift</a><span class="sep">›</span>第 11 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 11</div>
+  <h1>常见错误</h1>
+  <div class="meta"><span>📌 commit <code>b58b1bd</code></span><span>从下载、训练到推理的高频问题</span></div>
+</div>
+
+<p class="lead">ms-swift 配置层多，错误类型也分散。本章按"下载 / 训练 / 推理 / 量化 / 部署"五类列。</p>
+
+<h2 class="section"><span class="secnum">11.1</span>下载类</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>模型下载断网</td><td>重试；设 <code>MODELSCOPE_CACHE</code> 持久化避免重下</td></tr>
+    <tr><td>HF 模型 timeout</td><td>设 <code>HF_ENDPOINT=https://hf-mirror.com</code></td></tr>
+    <tr><td>魔搭模型不能匿名下</td><td>登录 <code>modelscope login</code></td></tr>
+    <tr><td>大模型下载磁盘满</td><td>大模型转 <code>--model /path/to/local</code> 本地路径</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.2</span>训练类</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>loss 不降 / 接近 ln(vocab)</td><td>检查 template；EOS / pad 是否对</td></tr>
+    <tr><td>OOM 第一步</td><td>开 <code>--gradient_checkpointing true</code>；降 micro_batch</td></tr>
+    <tr><td>OOM 在 eval</td><td>降 <code>--per_device_eval_batch_size</code></td></tr>
+    <tr><td>多卡只用 1 张</td><td>没设 <code>NPROC_PER_NODE</code></td></tr>
+    <tr><td>DeepSpeed ZeRO-3 + LoRA 报错</td><td>升级 peft &gt;= 0.11、transformers &gt;= 4.45</td></tr>
+    <tr><td>save 时 OOM</td><td>distributed save 不应 OOM；<code>--save_only_model true</code></td></tr>
+    <tr><td>训完 adapter_model 0 字节</td><td>save_steps 太小，第一次 save 时还没真训练</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.3</span>多模态训练类</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>image 找不到</td><td>用绝对路径，或设 <code>--media_dir</code></td></tr>
+    <tr><td>OOM 视觉 LLM</td><td>开 <code>--freeze_vit true</code>；降 <code>--max_pixels</code></td></tr>
+    <tr><td>视频抽帧很慢</td><td>装 decord；缩短视频或减少帧数</td></tr>
+    <tr><td>VLM LoRA 不学视觉</td><td>检查 target_modules 是否覆盖 vision projector</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.4</span>推理类</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>LoRA 加载后输出和训练时不一致</td><td>infer 时 torch_dtype 跟训练保持一致；不要降到 fp16</td></tr>
+    <tr><td>vLLM 不认识自定义模型</td><td>vLLM 主分支可能不支持新模型；用 nightly</td></tr>
+    <tr><td>swift deploy 启动慢</td><td>正常，vLLM 编译 CUDA graph 需 30-60s</td></tr>
+    <tr><td>多 adapter 同时部署</td><td>vLLM 自家 multi-LoRA 支持；ms-swift 用 <code>swift deploy --adapters a b c</code></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.5</span>量化类</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>AWQ OOM</td><td>降 quant_n_samples / quant_seqlen</td></tr>
+    <tr><td>GPTQ 慢</td><td>正常，AWQ 比 GPTQ 快 3-5×</td></tr>
+    <tr><td>量化后乱码</td><td>calibration 数据跟训练分布差太大；换更接近的</td></tr>
+    <tr><td>量化模型 vLLM 加载失败</td><td>vLLM 量化插件版本不匹配；升 vllm</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.6</span>RLHF 专属</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>DPO loss 不动</td><td>lr 太大；DPO 用 5e-6</td></tr>
+    <tr><td>GRPO advantage NaN</td><td>group reward std=0；提高 temperature</td></tr>
+    <tr><td>PPO reward 不升</td><td>RM 不准；先评估 RM accuracy</td></tr>
+    <tr><td>online GRPO vLLM 慢</td><td>设 <code>--vllm_gpu_memory_utilization 0.4</code></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.7</span>调试技巧</h2>
+
+<pre><code># 开 verbose
+export SWIFT_LOG_LEVEL=DEBUG
+export NCCL_DEBUG=INFO
+
+# 看完整 args
+cat ./output/v0-xxx/args.json | jq .
+
+# 用 0.5B 小模型先验证
+swift sft --model Qwen/Qwen2.5-0.5B --dataset alpaca-zh#100 \
+    --train_type lora --num_train_epochs 1
+</code></pre>
+
+<h2 class="section"><span class="secnum">11.8</span>Sequence Parallel 启用 checklist</h2>
+
+<p>v4 的 SP（<code>swift/sequence_parallel/</code>）启用前必须满足的几个前置——少一条就 hang：</p>
+
+<table>
+  <thead><tr><th style="width:280px">条件</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td>必须开 flash-attn 2</td>                             <td><code>--use_flash_attn true</code>；eager / SDPA 与 SP 不兼容</td></tr>
+    <tr><td><code>sequence_parallel_size</code> 整除 nproc</td>  <td>调 SP 度或调 GPU 数；<code>SP × DP = nproc</code></td></tr>
+    <tr><td>启用 packing</td>                                    <td><code>--packing true</code>，否则 SP 没意义</td></tr>
+    <tr><td>不可同时开 TP &gt; 1（HF 路径）</td>                  <td>Megatron 路径下另说，详见 ch09.8 五维并行</td></tr>
+    <tr><td>跨机用 zigzag_ring 而不是 ulysses</td>                 <td><code>--sequence_parallel_mode zigzag_ring</code> 省带宽</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.9</span>多模态 packing 不兼容场景</h2>
+
+<p>2025-06 引入的多模态 packing 强大但不是万能。已知不兼容：</p>
+
+<table>
+  <thead><tr><th style="width:280px">不兼容</th><th>替代</th></tr></thead>
+  <tbody>
+    <tr><td>动态分辨率 VLM（InternVL3 / MiniCPM-V）+ packing</td>     <td>关 packing；或固定 <code>--max_pixels</code></td></tr>
+    <tr><td>视频训练 + packing</td>                                    <td>抽帧后视为图像批；否则关 packing</td></tr>
+    <tr><td>grounding 训练 + packing</td>                              <td>bbox 坐标依赖单样本边界，packing 会破坏</td></tr>
+    <tr><td>SP + 多模态 + packing 三连</td>                            <td>实测有 hang 案例，先两两组合测</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.10</span>Megatron HF 转换错误</h2>
+
+<p>9.6 提到 to_mcore 转换 OOM。其它常见转换坑：</p>
+
+<table>
+  <thead><tr><th style="width:280px">现象</th><th>原因</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td><code>KeyError</code> 找不到 <code>linear_qkv.weight</code></td><td>Megatron 命名跟 HF 不一样</td>    <td>mcore-bridge 升到 &ge; 1.3.0；某些自定义层需要 swift PR 加适配</td></tr>
+    <tr><td>转换后 forward 输出不一致</td>                                <td>RoPE / norm 实现微差</td>             <td>对比 <code>swift export --to_hf</code> 反向再训一步看 loss</td></tr>
+    <tr><td>LoRA Megatron 路径 target_modules 不匹配</td>                  <td>Megatron 层命名 <code>linear_qkv / linear_proj</code>，跟 HF 的 <code>q_proj / v_proj</code> 不同</td><td>用 <code>--target_modules linear_qkv,linear_proj</code> 或 <code>all-linear</code></td></tr>
+    <tr><td>FP8 训练 grad scale 飘</td>                                   <td>H100 / H200 才支持，A100 不行</td>     <td>关 <code>--fp8</code>；或换硬件</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.11</span>v3 → v4 升级注意</h2>
+
+<p>本书基线 commit 上 v4 是默认。从 v3 升 v4 的常见坑：</p>
+
+<table>
+  <thead><tr><th style="width:280px">v3 路径</th><th>v4 路径</th></tr></thead>
+  <tbody>
+    <tr><td><code>from swift.llm import register_model</code></td>           <td><code>from swift.model import register_model</code></td></tr>
+    <tr><td><code>from swift.llm import register_template</code></td>         <td><code>from swift.template import register_template</code></td></tr>
+    <tr><td><code>from swift.llm import register_dataset</code></td>           <td><code>from swift.dataset import register_dataset</code></td></tr>
+    <tr><td><code>from swift.llm.train.sft import SftPipeline</code></td>      <td><code>from swift.pipelines import SwiftSft / sft_main</code></td></tr>
+    <tr><td>插件路径 <code>--plugin_path my.py</code></td>                    <td><code>--external_plugins my.py</code></td></tr>
+  </tbody>
+</table>
+
+<p>"我的 v3 代码升到 v4 import 全错" → grep <code>swift.llm.</code> 改成扁平 import 即可，<strong>99% 路径是直接迁移</strong>。CLI 字段名 v3 → v4 基本不变。</p>
+
+<h2 class="section"><span class="secnum">11.12</span>这章你需要带走的</h2>
+<ul>
+  <li>下载问题 90% 来自网络，用 <code>HF_ENDPOINT</code> 镜像或本地路径；</li>
+  <li>多卡未生效优先查 <code>NPROC_PER_NODE</code>；</li>
+  <li>VLM OOM 首选 <code>--freeze_vit true</code>；</li>
+  <li>量化乱码看 calibration 数据是否对路；</li>
+  <li>0.5B 小模型 + 100 条数据是验证 pipeline 的快捷方式。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch10.html"><div class="direction">← 上一章</div><div class="title">推理与量化</div></a>
+  <a class="next" href="ch12.html"><div class="direction">下一章 →</div><div class="title">阿里云部署</div></a>
+</div>
+</main></div></body></html>

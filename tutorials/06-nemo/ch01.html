@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 1 章 · 项目背景与定位 · NeMo</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">NeMo</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+    <li class="current"><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装：Docker 是首选</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手</a></li>
+    <li><a data-num="04" href="ch04.html">NeMo Megatron 与 Megatron-Core</a></li>
+    <li><a data-num="05" href="ch05.html">Hydra 配置系统</a></li>
+    <li><a data-num="06" href="ch06.html">数据准备</a></li>
+    <li><a data-num="07" href="ch07.html">PEFT in NeMo</a></li>
+    <li><a data-num="08" href="ch08.html">NeMo Aligner</a></li>
+    <li><a data-num="09" href="ch09.html">多模态</a></li>
+    <li><a data-num="10" href="ch10.html">TensorRT-LLM 集成</a></li>
+    <li><a data-num="11" href="ch11.html">调试与调优</a></li>
+    <li><a data-num="12" href="ch12.html">Checkpoint 转换</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">NeMo</a>
+  <span class="sep">›</span>
+  第 1 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 01</div>
+  <h1>项目背景与定位</h1>
+  <div class="meta"><span>📌 本章基于 NVIDIA-NeMo/NeMo · commit 2ea3e0f05b24 （2026-05-26）。</span></div>
+</div>
+
+<h2>1.1 一句话定位</h2>
+<p>NeMo 是 NVIDIA 出品的、<strong>端到端的多模态生成式 AI 工具箱</strong>。它涵盖大语言模型、自动语音识别（ASR）、文本转语音（TTS）、计算机视觉等多种模态，把训练、对齐、量化、部署这一整条工业流水线全装在一个仓库里。在 LLM 这条线上，它的底座是 NVIDIA 自家的 <strong>Megatron-Core</strong>，做的是"把 Megatron 的并行能力包成 Hydra / PyTorch Lightning 风格的开箱产品"。</p>
+<p>如果说 Megatron-LM 像 NVIDIA 的"原料车间"，NeMo 就是用这些原料做出的"工业整机"——客户拿到能直接生产。</p>
+
+<h2>1.2 为什么会有 NeMo</h2>
+<p>NVIDIA 的 ASR / TTS 团队（OpenSeq2Seq → NeMo 1.0）和 LLM 团队（Megatron）原本是两条线。2022 年之后，企业客户出现强烈需求：<strong>"我希望一个框架就能把语音、视觉、语言全训了，最好结尾还能直接吐 TensorRT 引擎给我部署。"</strong> 这正是 NeMo 2.x 之后逐渐成为的样子。</p>
+
+<p>它的核心驱动力是商业化：</p>
+<ul>
+  <li>NVIDIA 卖 H100 / DGX，需要一份"买我们的卡，配套这份框架就能直接出产品"的样板；</li>
+  <li>客户对训练框架的诉求不只是"快"，还包括<strong>和后续推理生态打通</strong>（TensorRT-LLM、Triton Inference Server）；</li>
+  <li>客户也希望"PEFT、对齐、量化"这些步骤都不用换工具。</li>
+</ul>
+
+<h2>1.3 它在 NVIDIA 训练栈里的位置</h2>
+
+<table>
+  <thead><tr><th style="width:120px">层</th><th style="width:200px">名字</th><th>角色</th></tr></thead>
+  <tbody>
+    <tr><td>底层算子</td>     <td>TransformerEngine、cuBLAS、cuDNN</td><td>FP8 / fused / softmax 加速</td></tr>
+    <tr><td>通信</td>         <td>NCCL</td>                            <td>GPU 间通信</td></tr>
+    <tr><td>并行库</td>       <td><strong>Megatron-Core</strong></td>  <td>TP/PP/SP/EP/CP 实现</td></tr>
+    <tr><td>训练框架</td>     <td><strong>Megatron-LM</strong></td>    <td>直接基于 Core 的 GPT 训练脚本</td></tr>
+    <tr><td>端到端框架</td>   <td><strong>NeMo</strong></td>           <td>Hydra 配置 + Lightning + 多模态 + 部署</td></tr>
+    <tr><td>部署</td>         <td><strong>TensorRT-LLM</strong> + Triton</td><td>推理引擎 + 服务</td></tr>
+  </tbody>
+</table>
+
+<p><strong>经验法则</strong>：如果你只想"训 GPT，用最少抽象"，用 Megatron-LM；如果你想"配置一次跑完 SFT → LoRA → DPO → TRT 部署"，用 NeMo。</p>
+
+<h2>1.4 设计哲学：配置驱动 + 与 NV 生态共生</h2>
+<ol>
+  <li><strong>Hydra 配置 + PyTorch Lightning 训练循环</strong>。基本上你不用写训练 Python 代码，只需要：
+    <pre><code>python megatron_gpt_pretraining.py \
+  --config-path=conf --config-name=megatron_gpt_config \
+  model.num_layers=32 model.hidden_size=4096</code></pre>
+    YAML + 命令行 override 的组合，把"调参体验"做到了极致。</li>
+  <li><strong>深度绑定 NVIDIA 生态</strong>。FP8 默认走 TransformerEngine，量化默认走 ModelOpt，推理默认导出到 TensorRT-LLM。</li>
+</ol>
+
+<p>代价是：<strong>对非 NVIDIA 硬件几乎没考虑</strong>；仓库巨大（~50 万行），跨语言、跨模态；版本迭代快，旧文档容易过期。</p>
+
+<h2>1.5 它适合用来做什么、不适合做什么</h2>
+
+<table>
+  <thead><tr><th style="width:90px">判断</th><th>典型场景</th></tr></thead>
+  <tbody>
+    <tr><td><strong>✅ 适合</strong></td><td>企业 / 实验室有 NVIDIA 集群，要做端到端从训练到部署</td></tr>
+    <tr><td></td><td>业务横跨多模态（语言 + 语音 + 视觉），不想拼框架</td></tr>
+    <tr><td></td><td>需要 SteerLM、Reward Model、DPO 这些 NV 实现的对齐流程</td></tr>
+    <tr><td></td><td>需要训练完直接出 TensorRT-LLM 推理引擎</td></tr>
+    <tr><td><strong>❌ 不适合</strong></td><td>想用很少卡训小模型 —— 体量太重</td></tr>
+    <tr><td></td><td>不在 NVIDIA 卡上跑</td></tr>
+    <tr><td></td><td>学习"分布式训练底层原理"——它把底层都封装起来了</td></tr>
+    <tr><td></td><td>需要快速 fork 改代码 —— 仓库太大</td></tr>
+  </tbody>
+</table>
+
+<h2>1.6 本书将怎么带你走完这趟旅程</h2>
+<p>NeMo 体量大，本书会<strong>只取 LLM 主线</strong>：</p>
+<ul>
+  <li><strong>第 2 章</strong>强烈推荐 Docker 安装，并给出版本矩阵；</li>
+  <li><strong>第 3 章</strong>跑通一个最小的 NeMo Megatron 预训练；</li>
+  <li><strong>第 4 章</strong>讲清楚 NeMo Megatron 和底层 Megatron-Core 的关系；</li>
+  <li><strong>第 5-6 章</strong>Hydra 配置 + 数据准备；</li>
+  <li><strong>第 7-8 章</strong>PEFT 与 NeMo Aligner（SFT/DPO/SteerLM）；</li>
+  <li><strong>第 9 章</strong>蜻蜓点水带一下多模态分支；</li>
+  <li><strong>第 10 章</strong>把 NeMo 训出的模型 export 给 TensorRT-LLM；</li>
+  <li><strong>第 11-13 章</strong>调试、checkpoint 互转、源码地图。</li>
+</ul>
+
+<h2>1.7 NeMo 2.x：仓库已分家（重要）</h2>
+
+<p>2024 年下半年起，<code>NVIDIA/NeMo</code> 仓库做了一次<strong>战略性重组</strong>。如今你看到的本仓库（v2.8+）：</p>
+
+<table>
+  <thead><tr><th style="width:200px">现在仓库</th><th>含什么</th><th>访问方式</th></tr></thead>
+  <tbody>
+    <tr><td><strong>NVIDIA/NeMo</strong>（本仓库）</td>          <td>★ 语音 / ASR / TTS / 多模态语音 LLM（SALM、Canary、Parakeet）</td>      <td><code>nemo/collections/{asr,tts,audio,speechlm2,common}</code></td></tr>
+    <tr><td><strong>NVIDIA/NeMo-Framework</strong></td>           <td>★ 纯 LLM 预训练 / SFT / DPO / GRPO / multimodal-VLM</td>                <td>独立仓库 <code>NVIDIA/NeMo-Framework</code></td></tr>
+    <tr><td><strong>NVIDIA/NeMo-RL</strong></td>                   <td>★ 强化学习专用（PPO / GRPO / DPO 大规模）</td>                            <td>独立仓库 <code>NVIDIA/NeMo-RL</code></td></tr>
+    <tr><td><strong>NVIDIA/NeMo-Curator</strong></td>              <td>★ 数据预处理 / 去重 / quality filter</td>                                 <td>独立仓库</td></tr>
+    <tr><td><strong>NVIDIA/Megatron-Bridge</strong></td>           <td>★ Megatron ↔ HF / NeMo ↔ HF 互转</td>                                    <td>独立仓库</td></tr>
+  </tbody>
+</table>
+
+<p><strong>本书定位</strong>：第 1–5、12、13 章覆盖<strong>历史上一直延续的 NeMo + Hydra + Megatron 集成模式</strong>（NeMo 1.x），同时也是 NeMo-Framework v2 的底座；第 6–8、10、11 章里 LLM 训练 / DPO / TRT-LLM 那部分，<strong>真实代码现已迁到 NeMo-Framework 与 NeMo-RL 仓库</strong>，本书在内容上保留是因为整体架构思路依旧适用，但 import path 和文件位置在新仓库里会变。</p>
+
+<p>第 9 章和本书附录会基于<strong>当前 nemo/ 仓库（语音版）</strong>给真实文件路径——即 <code>collections/speechlm2/</code>、<code>collections/asr/</code>、<code>collections/tts/</code> 那条线。</p>
+
+<h2>1.8 2024–2026 大事件时间线</h2>
+
+<table>
+  <thead><tr><th style="width:120px">时间</th><th>事件</th></tr></thead>
+  <tbody>
+    <tr><td>2024-Q3</td>  <td>NeMo 2.0 发布：抽出 <code>nemo/lightning/</code> + 推出 fdl_runner / nemo-run launcher</td></tr>
+    <tr><td>2024-Q4</td>  <td>NeMo-Framework 独立仓库立项（LLM 内容）</td></tr>
+    <tr><td>2025-Q1</td>  <td>NeMo-RL 独立仓库（GRPO / 大规模 PPO）</td></tr>
+    <tr><td>2025-Q2</td>  <td>SALM（Speech-Audio-Language Model）发布；Canary / Parakeet 新 ASR 系列</td></tr>
+    <tr><td>2025-Q3</td>  <td>FSDP2 / DTensor 在 speechlm2 落地；纯 PyTorch 不依赖 Megatron 的训练路径</td></tr>
+    <tr><td>2025-Q4</td>  <td>nemo-automodel：HF transformers 模型免迁移直接用 NeMo 训</td></tr>
+    <tr><td>2026-Q1</td>  <td>NeMo Voice Agent 全栈（streaming STT + LLM + TTS）</td></tr>
+  </tbody>
+</table>
+
+<div class="chapter-foot">
+  <a class="prev" href="index.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">本书目录</div>
+  </a>
+  <span></span>
+</div>
+</main>
+</div>
+</body>
+</html>

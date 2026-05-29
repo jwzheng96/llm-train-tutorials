@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 8 章 · DeepSpeed / FSDP · Axolotl</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Axolotl</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装：Docker / Modal / 本地</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 QLoRA</a></li>
+    <li><a data-num="04" href="ch04.html">配置文件结构</a></li>
+    <li><a data-num="05" href="ch05.html">数据集格式与 type</a></li>
+    <li><a data-num="06" href="ch06.html">训练算法</a></li>
+    <li><a data-num="07" href="ch07.html">PEFT 与量化</a></li>
+    <li class="current"><a data-num="08" href="ch08.html">DeepSpeed / FSDP</a></li>
+    <li><a data-num="09" href="ch09.html">自定义 prompt 模板</a></li>
+    <li><a data-num="10" href="ch10.html">实战 Hermes 风格对话</a></li>
+    <li><a data-num="11" href="ch11.html">常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">导出与 Inference</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">Axolotl</a><span class="sep">›</span>第 8 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 08</div>
+  <h1>多 GPU：DeepSpeed / FSDP 配置</h1>
+  <div class="meta"><span>📌 commit <code>ab1a0d8</code></span><span>两种主流多卡方案在 Axolotl 里的写法</span></div>
+</div>
+
+<p class="lead">Axolotl 通过 accelerate 支持 DeepSpeed 和 FSDP 两条路径。本章给推荐配方和何时选哪个的判断。</p>
+
+<h2 class="section"><span class="secnum">8.1</span>DeepSpeed</h2>
+
+<pre><code>deepspeed: deepspeed_configs/zero2.json
+# 或 inline
+deepspeed:
+  zero_optimization:
+    stage: 2
+    offload_optimizer:
+      device: cpu
+      pin_memory: true
+  bf16:
+    enabled: true
+  train_batch_size: auto
+  train_micro_batch_size_per_gpu: auto
+  gradient_accumulation_steps: auto
+  gradient_clipping: 1.0</code></pre>
+
+<p>Axolotl 自带 4 个 ds 配置：</p>
+
+<table>
+  <thead><tr><th>文件</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>deepspeed_configs/zero1.json</code></td><td>ZeRO-1（切 optim）</td></tr>
+    <tr><td><code>zero2.json</code></td><td>ZeRO-2（+grad）★ 常用</td></tr>
+    <tr><td><code>zero3.json</code></td><td>ZeRO-3（+param）</td></tr>
+    <tr><td><code>zero3_bf16.json</code></td><td>ZeRO-3 + bf16 配方</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">8.2</span>FSDP</h2>
+
+<pre><code>fsdp:
+  - full_shard
+  - auto_wrap
+fsdp_config:
+  fsdp_offload_params: false
+  fsdp_sync_module_states: true
+  fsdp_use_orig_params: true             # ★ PEFT 必须 true
+  fsdp_cpu_ram_efficient_loading: true
+  fsdp_state_dict_type: SHARDED_STATE_DICT
+  fsdp_transformer_layer_cls_to_wrap: LlamaDecoderLayer
+  fsdp_activation_checkpointing: true</code></pre>
+
+<h2 class="section"><span class="secnum">8.3</span>DeepSpeed vs FSDP 选哪个</h2>
+
+<table>
+  <thead><tr><th>场景</th><th>选</th><th>原因</th></tr></thead>
+  <tbody>
+    <tr><td>13B 8 卡 LoRA</td><td>DeepSpeed ZeRO-2</td><td>最简单稳定</td></tr>
+    <tr><td>70B 8 卡 QLoRA</td><td>DeepSpeed ZeRO-3</td><td>切 param 必备</td></tr>
+    <tr><td>多机 70B 全参</td><td>DeepSpeed ZeRO-3</td><td>成熟</td></tr>
+    <tr><td>PyTorch 原生 + 长上下文</td><td>FSDP</td><td>HSDP（hybrid shard）有优势</td></tr>
+    <tr><td>跟 torch.compile 配</td><td>FSDP</td><td>DeepSpeed 暂不兼容</td></tr>
+    <tr><td>非 NVIDIA GPU (AMD/Intel)</td><td>FSDP</td><td>DeepSpeed CUDA-only</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">8.4</span>多机启动</h2>
+
+<pre><code># 节点 0
+accelerate launch \
+    --num_processes 16 \
+    --num_machines 2 \
+    --machine_rank 0 \
+    --main_process_ip 10.0.0.5 \
+    --main_process_port 12345 \
+    -m axolotl.cli.train my_qlora.yml
+
+# 节点 1（同样命令，machine_rank=1）</code></pre>
+
+<h2 class="section"><span class="secnum">8.5</span>13B 8 卡 SFT 配方（DeepSpeed ZeRO-2）</h2>
+
+<pre><code>base_model: meta-llama/Meta-Llama-3-8B
+adapter: lora
+lora_r: 32
+lora_alpha: 64
+lora_target_modules: [q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj]
+
+deepspeed: deepspeed_configs/zero2.json
+
+sequence_len: 4096
+sample_packing: true
+micro_batch_size: 4
+gradient_accumulation_steps: 4
+num_epochs: 1
+learning_rate: 2e-4
+optimizer: adamw_torch_fused
+bf16: auto
+flash_attention: true
+gradient_checkpointing: true</code></pre>
+
+<h2 class="section"><span class="secnum">8.6</span>70B QLoRA 配方（DeepSpeed ZeRO-3）</h2>
+
+<pre><code>base_model: meta-llama/Meta-Llama-3-70B
+load_in_4bit: true
+adapter: qlora
+lora_r: 16
+
+deepspeed: deepspeed_configs/zero3_bf16.json
+
+sequence_len: 2048
+sample_packing: true
+micro_batch_size: 1
+gradient_accumulation_steps: 16
+num_epochs: 1
+learning_rate: 1e-4
+optimizer: paged_adamw_8bit
+bf16: auto
+flash_attention: true
+gradient_checkpointing: true</code></pre>
+
+<h2 class="section"><span class="secnum">8.7</span>常见踩坑</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>FSDP + LoRA "param has no attribute _fsdp_wrapped_module"</td><td>开 <code>fsdp_use_orig_params: true</code></td></tr>
+    <tr><td>ZeRO-3 + LoRA save 时 OOM</td><td>用 <code>save_safetensors: true</code> + <code>save_only_model: true</code></td></tr>
+    <tr><td>多机 NCCL hang</td><td>用 IB；查 NCCL_SOCKET_IFNAME</td></tr>
+    <tr><td>FSDP + torch.compile 慢启动</td><td>warmup compile 几步丢掉</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">8.8</span>仓库自带的 8 份 DeepSpeed config</h2>
+
+<p>不需要自己写 ds_config.json。<code>deepspeed_configs/</code> 下 8 份 preset，按需选：</p>
+
+<table>
+  <thead><tr><th style="width:280px">文件</th><th>ZeRO stage</th><th>典型场景</th></tr></thead>
+  <tbody>
+    <tr><td><code>zero1.json</code></td>                                   <td>1（optimizer state 切）</td>     <td>小模型；速度优先</td></tr>
+    <tr><td><code>zero1_torch_compile.json</code></td>                     <td>1 + torch.compile</td>           <td>小模型 + 编译加速</td></tr>
+    <tr><td><code>zero2.json</code></td>                                   <td>2（+ gradient 切）</td>          <td>★ 中等模型最常用</td></tr>
+    <tr><td><code>zero2_torch_compile.json</code></td>                     <td>2 + torch.compile</td>           <td>同上配 fused 算子</td></tr>
+    <tr><td><code>zero3.json</code></td>                                   <td>3（+ param 切）</td>             <td>70B 全参 SFT</td></tr>
+    <tr><td><code>zero3_bf16.json</code></td>                              <td>3 + bf16 优化</td>                <td>同上但 H100/A100</td></tr>
+    <tr><td><code>zero3_bf16_cpuoffload_params.json</code></td>             <td>3 + param CPU offload</td>      <td>显存极紧；速度降 30-50%</td></tr>
+    <tr><td><code>zero3_bf16_cpuoffload_all.json</code></td>                <td>3 + 全部 offload</td>             <td>最省显存；速度降 60%+</td></tr>
+  </tbody>
+</table>
+
+<p>用法：<code>deepspeed: deepspeed_configs/zero3_bf16.json</code> 一行字段，axolotl 自动用 accelerate 接入。</p>
+
+<h2 class="section"><span class="secnum">8.9</span>FSDP1 vs FSDP2</h2>
+
+<p>v2025-Q3 之后 Axolotl 同时支持 FSDP1 和 FSDP2。<code>fsdp_version</code> 字段控制：</p>
+
+<table>
+  <thead><tr><th style="width:200px">维度</th><th>FSDP1</th><th>FSDP2（推荐）</th></tr></thead>
+  <tbody>
+    <tr><td>YAML 触发</td>                <td><code>fsdp_version: 1</code></td>              <td><code>fsdp_version: 2</code></td></tr>
+    <tr><td>底层 API</td>                  <td><code>FullyShardedDataParallel</code></td>     <td><code>fully_shard()</code>（DTensor）</td></tr>
+    <tr><td>支持 ND 并行</td>              <td>否</td>                                          <td>✅（DP × CP × TP）</td></tr>
+    <tr><td>QLoRA 兼容</td>                <td>需要 patch</td>                                  <td>✅ 原生</td></tr>
+    <tr><td>LoRA 与 trainable / frozen 混合</td><td>需 <code>fsdp_use_orig_params: true</code></td><td>✅ 自动</td></tr>
+    <tr><td>checkpoint save</td>           <td>SHARDED_STATE_DICT</td>                          <td>DTensor checkpoint</td></tr>
+  </tbody>
+</table>
+
+<p>新项目首选 FSDP2。老 YAML 升级时把 <code>fsdp_version: 1</code> 改成 <code>2</code>，<code>fsdp_config</code> 子字段大部分兼容。</p>
+
+<h2 class="section"><span class="secnum">8.10</span>ND Parallelism（2025-Q3 新）</h2>
+
+<p>FSDP2 + Context Parallel + Tensor Parallel 三维并行。配置示例：</p>
+
+<pre><code>fsdp_version: 2
+fsdp_config:
+  fsdp_offload_params: false
+
+# 三个维度
+context_parallel_size: 2     # CP 维（沿 seq 切）
+tensor_parallel_size: 2      # TP 维（沿权重切）
+# DP 维 = nproc / (CP * TP)，自动算
+
+# 长上下文必备
+sequence_len: 32768
+sample_packing: true</code></pre>
+
+<p>实战：8 卡机配 <code>CP=2 TP=2 DP=2</code>，能训 32K 上下文的 70B 模型 LoRA。这是 Axolotl 跟 verl / Megatron-LM 路径拉平的关键能力。</p>
+
+<h2 class="section"><span class="secnum">8.11</span>Sequence Parallelism / Ring Attention</h2>
+
+<p>2025-Q2 引入的 SP 走 <code>src/axolotl/monkeypatch/ring_attn/</code>。启用：</p>
+
+<pre><code>sequence_parallel_size: 4
+sequence_parallel_mode: ring_attn   # 或 ulysses
+flash_attention: true               # 必须配 fa2</code></pre>
+
+<p>跟 ND Parallelism 互斥（都管 seq 维）；想要极长 CoT 训练时<strong>选 SP；想三维并行 / TP 时选 ND</strong>。</p>
+
+<h2 class="section"><span class="secnum">8.12</span>这章你需要带走的</h2>
+<ul>
+  <li>Axolotl 多卡支持 DeepSpeed 和 FSDP；</li>
+  <li>常规场景 DeepSpeed ZeRO-2 最稳；70B 用 ZeRO-3；</li>
+  <li>FSDP + LoRA 必须 <code>fsdp_use_orig_params: true</code>；</li>
+  <li>多机用 accelerate launch 配 num_machines / machine_rank。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch07.html"><div class="direction">← 上一章</div><div class="title">PEFT 与量化</div></a>
+  <a class="next" href="ch09.html"><div class="direction">下一章 →</div><div class="title">自定义 prompt 模板</div></a>
+</div>
+</main></div></body></html>

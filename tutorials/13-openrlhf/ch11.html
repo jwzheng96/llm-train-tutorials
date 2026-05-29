@@ -1,0 +1,417 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 11 章 · 常见错误与排查 · OpenRLHF</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">OpenRLHF</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：单机 PPO demo</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：四个角色</a></li>
+      <li><a data-num="05" href="ch05.html">Ray 在 OpenRLHF 里做什么</a></li>
+      <li><a data-num="06" href="ch06.html">vLLM rollout 采样后端</a></li>
+      <li><a data-num="07" href="ch07.html">DeepSpeed 训练后端</a></li>
+      <li><a data-num="08" href="ch08.html">三种部署模式</a></li>
+      <li><a data-num="09" href="ch09.html">算法：PPO / GRPO / RLOO / REINFORCE++</a></li>
+      <li><a data-num="10" href="ch10.html">自定义 Reward 与数据</a></li>
+      <li class="current"><a data-num="11" href="ch11.html">常见错误与排查</a></li>
+      <li><a data-num="12" href="ch12.html">案例：70B PPO 全流程</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">OpenRLHF</a>
+  <span class="sep">›</span>
+  第 11 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 11</div>
+  <h1>常见错误：Ray 死锁、显存爆、KL 失控</h1>
+  <div class="meta">
+    <span>📌 commit <code>6c6056daa522</code></span>
+    <span>按训练时间线组织 — 启动 / 训练中 / 算法层</span>
+  </div>
+</div>
+
+<p class="lead">
+  OpenRLHF 的故障范围比纯训练框架大一档，因为多了 Ray 调度 + vLLM 异步 + 4 个角色协同。
+  本章按"故障发生在哪个阶段"组织，给一份"看到这种现象 → 去哪里查"的对照表。
+</p>
+
+<h2 class="section"><span class="secnum">11.1</span>故障调试金线</h2>
+
+<p>遇到任何问题，按这个顺序排查：</p>
+
+<ol>
+  <li><strong>看 Ray dashboard</strong>：<code>http://&lt;head_ip&gt;:8265</code>，看哪个 actor 是 DEAD；</li>
+  <li><strong>看那个 actor 的 stderr</strong>：在 dashboard 里点进去，或 <code>ray logs actor &lt;ID&gt;</code>；</li>
+  <li><strong>看 Ray placement_group</strong>：<code>ray list placement-groups</code>；</li>
+  <li><strong>看 NCCL debug log</strong>：<code>NCCL_DEBUG=INFO</code>；</li>
+  <li><strong>用 max_samples=8 dry run</strong>：确认配置本身不是问题；</li>
+  <li><strong>对照 examples/scripts/ 里的官方脚本</strong>：diff 自己的脚本，看缺啥。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">11.2</span>启动阶段错误</h2>
+
+<table>
+  <thead>
+    <tr><th style="width:300px">现象</th><th>原因</th><th>修复</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>ray.exceptions.RaySystemError</code></td>
+      <td>之前的 Ray 实例没关</td>
+      <td><code>ray stop --force</code> 再 <code>ray start --head</code></td>
+    </tr>
+    <tr>
+      <td><code>PlacementGroup waiting forever</code></td>
+      <td>请求的 GPU 资源 &gt; 实际拥有</td>
+      <td><code>ray status</code> 看实际资源；检查 <code>--xxx.num_gpus_per_node</code></td>
+    </tr>
+    <tr>
+      <td>vLLM init 极慢（&gt; 10 分钟）</td>
+      <td>flash-attn 编译 CUDA arch 不匹配</td>
+      <td><code>export TORCH_CUDA_ARCH_LIST="8.0;9.0"</code></td>
+    </tr>
+    <tr>
+      <td><code>RuntimeError: CUDA out of memory</code> 启动时</td>
+      <td>colocate 模式但没开 sleep</td>
+      <td>加 <code>--vllm.enable_sleep --ds.enable_sleep</code></td>
+    </tr>
+    <tr>
+      <td><code>ImportError: cannot import LLM from vllm</code></td>
+      <td>vLLM 版本不兼容</td>
+      <td>对照 <code>requirements.txt</code> 重装；考虑用 docker</td>
+    </tr>
+    <tr>
+      <td>模型下载超时</td>
+      <td>HF Hub 访问慢</td>
+      <td>国内用 <code>export HF_ENDPOINT=https://hf-mirror.com</code></td>
+    </tr>
+    <tr>
+      <td>tokenizer chat template 缺失</td>
+      <td>base 模型没有 chat_template</td>
+      <td>显式传 <code>--data.tokenizer_chat_template</code></td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.3</span>训练阶段错误</h2>
+
+<h3>OOM</h3>
+
+<table>
+  <thead><tr><th>现象</th><th>原因</th><th>修复路径</th></tr></thead>
+  <tbody>
+    <tr>
+      <td>rollout 阶段 OOM</td>
+      <td>vLLM <code>gpu_memory_utilization</code> 太大</td>
+      <td>降到 0.4-0.5</td>
+    </tr>
+    <tr>
+      <td>训练阶段 OOM</td>
+      <td>actor 训练显存超</td>
+      <td>开 <code>gradient_checkpointing</code>、降 <code>max_tokens_per_gpu</code>、上 <code>adam_offload</code></td>
+    </tr>
+    <tr>
+      <td>resharding 阶段 OOM</td>
+      <td>actor 权重 gather 后峰值过大</td>
+      <td>用 fully distributed 模式；或加 TP</td>
+    </tr>
+    <tr>
+      <td>第 N 步突然 OOM</td>
+      <td>遇到一条特别长的样本</td>
+      <td>开 <code>--data.max_len</code> 卡上限；filter overlong samples</td>
+    </tr>
+    <tr>
+      <td>checkpoint 保存时 OOM</td>
+      <td>ZeRO-3 gather 完整权重</td>
+      <td>用 <code>ckpt_ds_zero_to_universal.sh</code> 分布式 save</td>
+    </tr>
+  </tbody>
+</table>
+
+<h3>NCCL hang</h3>
+
+<table>
+  <thead><tr><th>现象</th><th>原因</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr>
+      <td>训练前几步 hang</td>
+      <td>actor↔vLLM 的 NCCL group 没建好</td>
+      <td>看 actor 和 vllm 进程 stderr，对齐 master_addr / master_port</td>
+    </tr>
+    <tr>
+      <td>多机训练 hang</td>
+      <td>跨节点网络不通</td>
+      <td><code>NCCL_DEBUG=INFO + NCCL_IB_DISABLE=0</code></td>
+    </tr>
+    <tr>
+      <td>训练若干 step 后 hang</td>
+      <td>某 actor crash 但其他还在等 RPC</td>
+      <td>Ray dashboard 找 DEAD actor，看其 stderr</td>
+    </tr>
+    <tr>
+      <td>NCCL timeout</td>
+      <td>默认 30 分钟太短</td>
+      <td><code>export NCCL_TIMEOUT=3600</code></td>
+    </tr>
+  </tbody>
+</table>
+
+<h3>NaN / 数值不稳</h3>
+
+<table>
+  <thead><tr><th>现象</th><th>原因</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr>
+      <td>第 1 步就 NaN</td>
+      <td>数据格式坏 / template 错</td>
+      <td>跑 SFT 模型 baseline 验证数据</td>
+    </tr>
+    <tr>
+      <td>训了几十步 NaN</td>
+      <td>梯度爆炸 / fp16 数值范围窄</td>
+      <td>用 bf16；开 <code>--algo.adam.grad_clip 1.0</code></td>
+    </tr>
+    <tr>
+      <td>policy_loss = inf</td>
+      <td>importance ratio 飘到极端值</td>
+      <td>降 lr；开 <code>--algo.advantage.is_correction_enable</code></td>
+    </tr>
+    <tr>
+      <td>value_loss 不下降</td>
+      <td>critic lr 太小或没初始化好</td>
+      <td>critic lr 升到 1e-5；检查是否从 RM 初始化</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.4</span>算法层的"不对劲"</h2>
+
+<table>
+  <thead>
+    <tr><th>症状</th><th>多半原因</th><th>调哪几个字段</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>reward 不涨</td>
+      <td>lr 太小 / KL 太重</td>
+      <td>升 <code>actor.adam.lr</code>；降 <code>algo.kl.init_coef</code></td>
+    </tr>
+    <tr>
+      <td>reward 飙升但生成质量降</td>
+      <td>reward hacking</td>
+      <td>补 length / format 惩罚；缩 epoch</td>
+    </tr>
+    <tr>
+      <td>KL 失控（涨到 100+）</td>
+      <td>lr 太大 / KL coef 太小</td>
+      <td>开 <code>algo.kl.use_adaptive</code>；降 lr</td>
+    </tr>
+    <tr>
+      <td>熵坍塌（entropy → 0）</td>
+      <td>策略变 deterministic</td>
+      <td>升 temperature；clip-higher（DAPO 风格）</td>
+    </tr>
+    <tr>
+      <td>response 越训越长（GRPO 常见）</td>
+      <td>长 response reward 更高</td>
+      <td>开 token-level loss；加 length 惩罚</td>
+    </tr>
+    <tr>
+      <td>训了一会儿模型变蠢</td>
+      <td>policy 漂离 reference 过远</td>
+      <td>升 <code>kl.init_coef</code>；停训重启 lr 减半</td>
+    </tr>
+    <tr>
+      <td>clipfrac &gt; 0.5</td>
+      <td>lr 过高 / clip 过紧</td>
+      <td>降 lr；clip 放宽到 0.3</td>
+    </tr>
+    <tr>
+      <td>grad_norm 爆涨</td>
+      <td>梯度异常</td>
+      <td>开 <code>--algo.adam.grad_clip 1.0</code></td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.5</span>vLLM 相关问题</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr>
+      <td>权重同步慢</td>
+      <td>检查 <code>--vllm.sync_backend nccl</code> 而不是 gloo；NVLink 是否通</td>
+    </tr>
+    <tr>
+      <td>rollout 阶段速度抖动</td>
+      <td>关 <code>--vllm.enforce_eager</code>，让 CUDA graph 优化</td>
+    </tr>
+    <tr>
+      <td>vLLM logits 和训练 logits 偏差大</td>
+      <td>开 <code>--algo.advantage.is_correction_enable</code></td>
+    </tr>
+    <tr>
+      <td>sleep mode 报错</td>
+      <td>vLLM 版本 &lt; 0.9 不支持，升级或去掉 enable_sleep</td>
+    </tr>
+    <tr>
+      <td>vLLM init 时报 <code>memory utilization too high</code></td>
+      <td>colocate 时降 <code>gpu_memory_utilization</code> 到 0.4</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.6</span>多机训练专属问题</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr>
+      <td>Ray worker 跨机连不上 head</td>
+      <td>防火墙开 10001 / 8265 / 6379 端口</td>
+    </tr>
+    <tr>
+      <td>跨节点 NCCL 带宽极低（&lt; 10 GB/s）</td>
+      <td>查 <code>nvidia-smi topo -m</code>；IB 没启用</td>
+    </tr>
+    <tr>
+      <td>跨节点 placement_group 永远 PENDING</td>
+      <td><code>STRICT_PACK</code> 凑不齐；改 <code>PACK</code> 或减少需求</td>
+    </tr>
+    <tr>
+      <td>checkpoint 路径在某节点找不到</td>
+      <td>用 NFS / S3 / 共享存储</td>
+    </tr>
+    <tr>
+      <td>SLURM 调度时间不同步</td>
+      <td>所有节点 NTP 校时</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.7</span>监控指标速查（再贴一次）</h2>
+
+<table>
+  <thead><tr><th>指标</th><th>正常区间</th><th>异常预警</th></tr></thead>
+  <tbody>
+    <tr><td><code>reward/mean</code></td>            <td>缓慢上升</td>           <td>飞涨 → 检查 reward 设计</td></tr>
+    <tr><td><code>kl_coef</code></td>                <td>初值附近浮动</td>        <td>飙升 → policy 漂离过快</td></tr>
+    <tr><td><code>kl</code></td>                     <td>0.001 – 0.1</td>        <td>&gt; 1 → 策略坏了</td></tr>
+    <tr><td><code>actor/entropy</code></td>          <td>2 – 6</td>               <td>&lt; 1 → 熵坍塌</td></tr>
+    <tr><td><code>actor/grad_norm</code></td>        <td>0.1 – 1</td>             <td>&gt; 10 → 梯度爆炸</td></tr>
+    <tr><td><code>actor/clipfrac</code></td>          <td>0.05 – 0.3</td>          <td>&gt; 0.5 → lr 过高</td></tr>
+    <tr><td><code>response_length/mean</code></td>   <td>稳定或缓升</td>           <td>暴涨 → length hacking</td></tr>
+    <tr><td><code>throughput/sps</code></td>          <td>—</td>                  <td>跌 → 网络 / vLLM 异常</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.8</span>提 issue 的最小清单</h2>
+
+<ol>
+  <li>OpenRLHF commit + version；</li>
+  <li><code>pip list | grep -iE 'torch|vllm|deepspeed|ray|flash|transformers'</code>；</li>
+  <li>启动脚本（隐去模型路径）；</li>
+  <li>Ray dashboard 截图 + DEAD actor 的 stderr；</li>
+  <li><code>NCCL_DEBUG=INFO</code> 的 log；</li>
+  <li>能否在 <code>max_samples=8</code> 上复现？</li>
+  <li>能否在 docker 镜像里复现？</li>
+</ol>
+
+<h2 class="section"><span class="secnum">11.9</span>异步训练（async_enable）的踩坑</h2>
+
+<p>2025-05 引入的 <code>--train.async_enable</code> 让 generate 和 train 并行（ch08.10 提过）。新坑：</p>
+
+<table>
+  <thead><tr><th style="width:280px">现象</th><th>真实原因</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td>开了 async 后训练精度反而降</td>           <td>generate 用的是 N step 前的 policy → off-policy 太严重</td><td>调小 <code>--train.async_queue_size</code>（默认 4，可降到 2）</td></tr>
+    <tr><td>开 async + colocate_all 启动报错</td>     <td>两个互斥</td>                                                    <td>async 时不要 <code>colocate_all</code>，可保留 colocate_actor_ref</td></tr>
+    <tr><td>IS ratio 经常 &gt; 2 或 &lt; 0.5</td>      <td>off-policy 偏离过远</td>                                          <td>开 <code>--algo.advantage.is_correction_enable --algo.is.mode icepop</code></td></tr>
+    <tr><td>vLLM 卡在 generate 不返回</td>             <td>async 模式下 vLLM 任务 queue 满</td>                                <td>降 <code>--train.async_queue_size</code> 或调大 <code>--vllm.num_engines</code></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.10</span>Partial rollout 模式的 caveat</h2>
+
+<p>OpenRLHF 还有个更激进的 <code>--train.partial_rollout_enable</code>：让 vLLM 在中途 pause / resume，跟训练步交错执行。优点：吞吐再提 20-40%；代价：</p>
+
+<ul>
+  <li>vLLM ≥ 0.8 才支持 pause/resume API；</li>
+  <li>所有 reward function 必须支持"半完成 trajectory"（要么算部分 reward，要么 return 0 等下次）；</li>
+  <li>调试比 async 更难——hang 时 vLLM 的内部状态机不容易看；</li>
+  <li>不要和 multi-turn agent 同开（语义冲突）。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">11.11</span>Dynamic batch 的设置陷阱</h2>
+
+<p><code>--train.dynamic_batch_enable</code> + <code>--train.max_tokens_per_gpu</code> 让 batch 按 token 数算（而不是按样本数）。看起来很美，但有两个常见坑：</p>
+
+<table>
+  <thead><tr><th style="width:280px">坑</th><th>避坑</th></tr></thead>
+  <tbody>
+    <tr><td><code>max_tokens_per_gpu</code> 设太大，OOM 在某个长样本</td>   <td>从 8192 起调；ZeRO-3 时翻倍要小心</td></tr>
+    <tr><td>batch 数不稳定，wandb 上看 step 时间忽长忽短</td>             <td>正常现象；按 token / sec 而不是 step / sec 评估吞吐</td></tr>
+    <tr><td>grad_accum 算不对</td>                                          <td>dynamic batch 自动调整 grad_accum_steps 使 token 总数 = global_batch_token_size</td></tr>
+    <tr><td>跟 packing_samples 重复</td>                                    <td>两者可以同开，packing 在数据侧，dynamic batch 在调度侧</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.12</span>Ring Attention 长 CoT 启用 checklist</h2>
+
+<p>训长 CoT（&gt; 16K context）时几乎一定要开 ring attention。但开错一个 flag 就 hang。来源 <code>openrlhf/models/ring_attn_utils.py:9</code>。</p>
+
+<ul>
+  <li><strong>必须开 flash-attn 2</strong>，eager / SDPA 与 ring attn 不兼容；</li>
+  <li><code>--ds.ring_attn_size</code> 必须能整除 <code>actor.num_gpus_per_node × actor.num_nodes</code>；</li>
+  <li><strong>不要</strong>同时开 <code>tensor_parallel_size &gt; 1</code> 和 <code>ring_attn_size &gt; 1</code>，除非显式构建 3D mesh；</li>
+  <li>vLLM 端 <code>--vllm.tensor_parallel_size</code> <strong>独立配</strong>，跟训练 ring_attn 不挂钩；</li>
+  <li>packing_samples 必开（否则 ring attn 没意义）。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">11.13</span>心法</h2>
+
+<div class="callout tip">
+  <span class="label">三句话</span>
+  <p>1. <strong>能用 docker 不要自己装</strong>——把环境问题排除掉一半；</p>
+  <p>2. <strong>max_samples=8 dry run</strong>——任何修改先 dry run 验证；</p>
+  <p>3. <strong>看 Ray dashboard 找 DEAD actor</strong>——RLHF 多进程 hang 几乎都是某个 actor 死了，其他在等。</p>
+</div>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch10.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">自定义 Reward 与数据</div>
+  </a>
+  <a class="next" href="ch12.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">案例：70B PPO 全流程</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

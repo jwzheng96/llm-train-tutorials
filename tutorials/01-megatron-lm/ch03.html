@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 3 章 · 快速上手 · Megatron-LM</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({
+  startOnLoad: true,
+  theme: 'neutral',
+  themeVariables: {
+    fontFamily: '-apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", sans-serif',
+    fontSize: '14px',
+    primaryColor: '#fbfaf6',
+    primaryTextColor: '#2a2723',
+    primaryBorderColor: '#8b1538',
+    lineColor: '#4d4a44',
+    secondaryColor: '#f3f1e8',
+    tertiaryColor: '#e9e6d9',
+    background: '#fbfaf6',
+    mainBkg: '#fbfaf6',
+    secondBkg: '#f3f1e8',
+    tertiaryTextColor: '#2a2723',
+    nodeBorder: '#c2bea9',
+    clusterBkg: '#f6f4eb',
+    clusterBorder: '#d6d3c4',
+    titleColor: '#8b1538',
+    edgeLabelBackground: '#fbfaf6',
+    textColor: '#2a2723'
+  },
+  flowchart: { htmlLabels: true, curve: 'basis' }
+});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Megatron-LM</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">环境准备与安装</a></li>
+      <li class="current"><a data-num="03" href="ch03.html">快速上手：跑通最小可见的训练循环</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：rank / parallel state …</a></li>
+      <li><a data-num="05" href="ch05.html">配置系统：arguments.py 全字段拆解</a></li>
+      <li><a data-num="06" href="ch06.html">数据流水线：indexed dataset 与 mmap</a></li>
+      <li><a data-num="07" href="ch07.html">张量并行 TP 与列并行 / 行并行的实现</a></li>
+      <li><a data-num="08" href="ch08.html">流水线并行 PP 与 interleaved sche…</a></li>
+      <li><a data-num="09" href="ch09.html">序列并行 SP / 上下文并行 CP</a></li>
+      <li><a data-num="10" href="ch10.html">性能优化：fused kernel / flash-a…</a></li>
+      <li><a data-num="11" href="ch11.html">OOM、NCCL hang、loss spike 排查…</a></li>
+      <li><a data-num="12" href="ch12.html">Checkpoint：Megatron ↔ Huggi…</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：从 pretrain_gpt.py 顺藤摸瓜</a></li>
+      <li><a data-num="A" href="appendix-a.html">论文与延伸阅读</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">Megatron-LM</a>
+  <span class="sep">›</span>
+  第 3 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 03</div>
+  <h1>快速上手：跑通最小可见的训练循环</h1>
+  <div class="meta"><span>📌 本章命令均基于 NVIDIA/Megatron-LM · commit 432d76b2b8bf 。如果你的本地 repo 已经更新，部分函数签名可能已经动过。</span></div>
+</div>
+
+<h2>3.1 两条路径的选择</h2>
+<p>Megatron 入门有两条路：</p>
+
+<table>
+  <thead>
+    <tr><th style="width:160px">路径</th><th style="width:280px">文件</th><th>学到什么</th><th style="width:120px">跑得动吗</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>A. 最小可见循环</strong></td>
+      <td><code>examples/run_simple_mcore_train_loop.py</code></td>
+      <td>用 Megatron-Core 的最小积木从零搭一个 2 层 GPT，看清初始化 → 数据 → forward → backward → checkpoint 的全链路</td>
+      <td>单卡 1 GB 显存都能跑</td>
+    </tr>
+    <tr>
+      <td><strong>B. 工业级预训练入口</strong></td>
+      <td><code>pretrain_gpt.py</code> + <code>gpt_builders.py</code></td>
+      <td>看 NVIDIA 自己用来训 175B 的入口长什么样，调用栈深</td>
+      <td>至少 8 × A100 才有意义</td>
+    </tr>
+  </tbody>
+</table>
+
+<p><strong>本章走 A 路径</strong>，因为它<strong>全部代码都在一个文件里</strong>，不到 300 行，看完就懂"Megatron 在搞什么"。看完 A 再去翻 B 会顺很多。</p>
+
+<h2>3.2 把这个最小循环读一遍</h2>
+<p><code>examples/run_simple_mcore_train_loop.py</code> 在你本地 <code>repos/megatron-lm/examples/run_simple_mcore_train_loop.py</code>。它的核心 5 个函数：</p>
+
+<pre><code>initialize_distributed()        # 设置 NCCL + Megatron parallel groups
+model_provider()                # 造一个 2 层、hidden=12 的 GPTModel
+get_train_data_iterator()       # 用 MockGPTDataset 造随机数据
+forward_step_func()             # 跑一次 forward 并返回 loss
+save_distributed_checkpoint()   # （可选）保存</code></pre>
+
+<p>把它和你熟悉的"普通 PyTorch 训练"对照一下：</p>
+
+<table>
+  <thead>
+    <tr><th>普通 PyTorch</th><th>Megatron 这里</th><th>差别在哪</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>torch.distributed.init_process_group()</code></td>
+      <td><code>initialize_distributed()</code> 内部还会调 <code>parallel_state.initialize_model_parallel()</code></td>
+      <td>多了"模型并行 group"的概念</td>
+    </tr>
+    <tr>
+      <td><code>model = MyTransformer()</code></td>
+      <td><code>model = GPTModel(config=TransformerConfig(...), ...)</code></td>
+      <td>用 <code>TransformerConfig</code> 一份配置驱动模型构建</td>
+    </tr>
+    <tr>
+      <td>自己写 <code>for x in loader: loss = model(x).backward()</code></td>
+      <td><code>forward_backward_func(...)</code> 一次包办</td>
+      <td>forward/backward 被封装因为要支持 pipeline 调度</td>
+    </tr>
+  </tbody>
+</table>
+
+<p><strong>这就是 Megatron 的"长相"</strong>：用一组高度抽象的工具函数代替你自己写训练循环。</p>
+
+<h2>3.3 真的跑一次</h2>
+<pre><code># 进入克隆好的源码目录
+cd /Users/zjw/Documents/LLM/train/repos/megatron-lm
+
+# 单卡跑（torchrun 即使单卡也用，方便和多卡共享代码）
+torchrun --nproc_per_node 1 examples/run_simple_mcore_train_loop.py</code></pre>
+
+<p>你会看到类似这样的输出（数字可能略有不同）：</p>
+<pre><code>[Megatron] step 1 ... lm loss = 4.6051
+[Megatron] step 2 ... lm loss = 4.5912
+...</code></pre>
+
+<p>跑得通说明你已经完成了一次完整的 Megatron-Core 训练循环。出错走 2.5 节去查。整体调度流程在脑子里是这样的：</p>
+
+<div class="mermaid">
+flowchart TB
+  A["torchrun --nproc_per_node N"] --> B["initialize_distributed()<br/>init_process_group + initialize_model_parallel"]
+  B --> C["model_provider() →<br/>TransformerConfig + GPTModel"]
+  B --> D["get_train_data_iterator() →<br/>BlendedMegatronDatasetBuilder + MockGPTDataset"]
+  C --> E["forward_backward_func(<br/>forward_step_func, data_iterator,<br/>model, num_microbatches, ...)"]
+  D --> E
+  E --> F["optimizer.step()"]
+  F --> G{"达到 max_steps?"}
+  G -- 否 --> E
+  G -- 是 --> H["save_distributed_checkpoint()"]
+</div>
+
+<h2>3.4 看一眼"工业版"入口</h2>
+<p>现在打开另一份脚本，对照感受落差：</p>
+<pre><code>repos/megatron-lm/examples/gpt3/train_gpt3_175b_distributed.sh</code></pre>
+
+<p>关键几行（行号取自基线 commit）：</p>
+<pre><code>GPUS_PER_NODE=8                                            # L7
+WORLD_SIZE=$(($GPUS_PER_NODE*$NUM_NODES))                  # L13
+
+torchrun \                                                  # L21~
+    --nproc_per_node $GPUS_PER_NODE \
+    ... \
+    pretrain_gpt.py \
+    --num-layers 96 \                                       # 175B 的层数
+    --hidden-size 12288 \
+    --seq-length 2048 \
+    --micro-batch-size 1 \
+    --global-batch-size 1536 \
+    --tensor-model-parallel-size 8 \                        # TP=8
+    --pipeline-model-parallel-size 16                       # PP=16</code></pre>
+
+<p>你看到的就是 GPT-3 175B 的标准训练命令模板：<strong>8 卡 TP × 16 路 PP × 12 路 DP = 1536 卡训练</strong>。用第 1 章 1.2 节的公式验证：</p>
+<p>$$W = \mathrm{TP} \times \mathrm{PP} \times \mathrm{DP} = 8 \times 16 \times 12 = 1536$$</p>
+
+<p><code>pretrain_gpt.py</code> 文件本身在仓库根目录。它和 <code>examples/run_simple_mcore_train_loop.py</code> 解决的是同一件事，但：</p>
+<ul>
+  <li>后者把所有抽象拍平在一个文件，可读但牺牲了灵活性；</li>
+  <li>前者通过 <code>gpt_builders.py</code> + 一长串 CLI flag 把"模型 / 数据 / 优化器 / 并行" 全部模块化，工业可用但读起来需要跳着看。</li>
+</ul>
+
+<h2>3.5 跑 345M 小预训练（中等难度，单机 8 卡）</h2>
+<p>如果你手上有一台 8 卡 A100/H100，可以试试官方的 <code>examples/gpt3</code> 配置改小版（README 链接给的"Your First Training Run"页面里有完整流程）。简化的最小步骤：</p>
+<ol>
+  <li>准备 tokenizer 和数据：使用 GPT-2 词表 + <code>wikipedia</code> 或 <code>openwebtext</code> 的一个小子集，经过 <code>tools/preprocess_data.py</code> 处理成 Megatron 的 indexed dataset 二进制；</li>
+  <li>把 <code>examples/gpt3/train_gpt3_175b_distributed.sh</code> 复制出来，改这些 flag：
+    <ul>
+      <li><code>--num-layers 12 --hidden-size 1024 --num-attention-heads 16</code>（345M 配置）</li>
+      <li><code>--micro-batch-size 4 --global-batch-size 32</code></li>
+      <li><code>--tensor-model-parallel-size 1 --pipeline-model-parallel-size 1</code>（小模型不用并行）</li>
+    </ul>
+  </li>
+  <li><code>bash train_gpt345m.sh</code> 启动。</li>
+</ol>
+
+<p>完整数据处理流程留到第 6 章。本章目标只是让你<strong>看到 loss 真的在降</strong>，对 Megatron 的"长相"和"启动方式"有个直观印象。</p>
+
+<h2>3.6 这章给你留下的应该是什么</h2>
+<ul>
+  <li>知道 Megatron 入口长这样：<code>torchrun + pretrain_gpt.py + 一长串 CLI flag</code>；</li>
+  <li>知道有一份"用 Python 直接写训练循环"的更教学化的范本在 <code>examples/run_simple_mcore_train_loop.py</code>；</li>
+  <li>看 175B 配置不再发怵——只是把上面那些 flag 数值放大；</li>
+  <li>还不需要懂"TP=8 到底切了什么"——下一章会讲。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch02.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">环境准备与安装</div>
+  </a>
+  <a class="next" href="ch04.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">核心概念：rank / parallel state / micro-batch</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

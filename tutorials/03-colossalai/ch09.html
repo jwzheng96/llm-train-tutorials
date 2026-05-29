@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 9 章 · ColossalChat RLHF · ColossalAI</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'neutral',themeVariables:{fontFamily:'-apple-system,sans-serif',primaryColor:'#fbfaf6',primaryTextColor:'#2a2723',primaryBorderColor:'#8b1538',lineColor:'#4d4a44',background:'#fbfaf6'}});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">ColossalAI</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：单卡到 8 卡</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：Booster / Plugin / ShardFormer</a></li>
+      <li><a data-num="05" href="ch05.html">Gemini 异构显存</a></li>
+      <li><a data-num="06" href="ch06.html">HybridParallelPlugin</a></li>
+      <li><a data-num="07" href="ch07.html">ShardFormer 自动切模型</a></li>
+      <li><a data-num="08" href="ch08.html">实战：Colossal-LLaMA 中文增强</a></li>
+      <li class="current"><a data-num="09" href="ch09.html">实战：ColossalChat RLHF</a></li>
+      <li><a data-num="10" href="ch10.html">性能优化</a></li>
+      <li><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+      <li><a data-num="12" href="ch12.html">Checkpoint 与 HF 互转</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读与生态</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">ColossalAI</a>
+  <span class="sep">›</span>
+  第 9 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 09</div>
+  <h1>实战：ColossalChat 的 SFT → RM → PPO 流水线</h1>
+  <div class="meta">
+    <span>📌 commit <code>4f9953be335e</code></span>
+    <span>把 InstructGPT 三段式 RLHF 完整跑一遍</span>
+  </div>
+</div>
+
+<p class="lead">
+  ColossalChat 是 ColossalAI 团队 2023 年开源、首批中文友好的 InstructGPT 复刻项目。
+  整套 RLHF 三段式 pipeline （SFT → RM → PPO）的代码都集中在 <code>applications/ColossalChat/</code>，
+  本章一段一段拆给你看。
+</p>
+
+<h2 class="section"><span class="secnum">9.1</span>项目结构总览</h2>
+
+<pre><code>applications/ColossalChat/
+├── examples/
+│   ├── training_scripts/
+│   │   ├── train_sft.py
+│   │   ├── train_rm.py
+│   │   ├── train_ppo.py             ★ PPO 主脚本
+│   │   ├── train_dpo.py
+│   │   ├── train_orpo.py
+│   │   ├── train_kto.py
+│   │   └── train_grpo.py
+│   ├── data_preparation_scripts/
+│   │   ├── prepare_sft_dataset.py
+│   │   ├── prepare_preference_dataset.py
+│   │   └── prepare_prompt_dataset.py
+│   └── inference/
+├── coati/
+│   ├── trainer/
+│   │   ├── sft.py
+│   │   ├── rm.py
+│   │   ├── ppo.py                    ★ PPOTrainer
+│   │   ├── dpo.py
+│   │   └── kto.py
+│   ├── models/
+│   │   ├── reward_model.py
+│   │   ├── critic.py
+│   │   └── lora.py
+│   ├── experience_maker/             ★ rollout 引擎
+│   │   └── naive.py
+│   ├── experience_buffer/
+│   ├── dataset/
+│   └── utils/
+└── tests/</code></pre>
+
+<p>三段式数据流：</p>
+
+<div class="mermaid">
+flowchart LR
+  Base[预训练 base] -->|train_sft.py| SFT[SFT 模型]
+  Pref[偏好数据] -->|train_rm.py| RM[Reward Model]
+  SFT --> PPO
+  RM --> PPO
+  Prompt[prompt-only 数据] --> PPO
+  PPO[train_ppo.py] --> Final[RLHF 模型]
+</div>
+
+<h2 class="section"><span class="secnum">9.2</span>段 1：SFT</h2>
+
+<p>SFT 跟第 8 章基本一样，重点是用 chat template。看 <code>train_sft.py</code>：</p>
+
+<pre><code>colossalai run --nproc_per_node 8 train_sft.py \
+    --pretrain meta-llama/Meta-Llama-3-8B \
+    --tokenizer_dir meta-llama/Meta-Llama-3-8B \
+    --dataset ./sft_data/ \
+    --plugin zero2 \
+    --batch_size 4 --lr 5e-6 \
+    --max_len 2048 \
+    --save_path ./out_sft \
+    --conversation_template_config ./conf/conversation_template/llama3.json</code></pre>
+
+<p>核心代码（简化）：</p>
+
+<pre><code>from coati.trainer import SFTTrainer
+
+trainer = SFTTrainer(
+    model=model,
+    booster=booster,
+    optim=optimizer,
+    lr_scheduler=scheduler,
+    max_epochs=1,
+    accumulation_steps=1,
+    use_flash_attn=True,
+)
+trainer.fit(train_dataloader, eval_dataloader)</code></pre>
+
+<h2 class="section"><span class="secnum">9.3</span>段 2：Reward Model</h2>
+
+<p>RM 把语言模型的 <code>lm_head</code> 换成一个标量 head：</p>
+
+<pre><code>class RewardModel(nn.Module):
+    def __init__(self, base_model):
+        super().__init__()
+        self.base = base_model              # transformer body
+        d = base_model.config.hidden_size
+        self.value_head = nn.Linear(d, 1)   # 输出单一标量
+
+    def forward(self, input_ids, attention_mask):
+        h = self.base(input_ids, attention_mask).last_hidden_state
+        # 取最后一个非 pad token 的 hidden
+        last_idx = attention_mask.sum(dim=1) - 1
+        last_hidden = h[torch.arange(h.size(0)), last_idx]
+        return self.value_head(last_hidden).squeeze(-1)</code></pre>
+
+<p>训练 loss 是 <strong>Bradley-Terry pairwise</strong>：</p>
+
+<p>$$\mathcal{L}_{\text{RM}} = -\mathbb{E}_{(x,y_w,y_l) \sim D}\Big[\log \sigma\big(R(x,y_w) - R(x,y_l)\big)\Big]$$</p>
+
+<p>其中 $y_w$ 是被偏好的回答、$y_l$ 是被拒绝的回答。</p>
+
+<pre><code>colossalai run --nproc_per_node 8 train_rm.py \
+    --pretrain ./out_sft \
+    --dataset ./preference_data/ \
+    --plugin zero2 \
+    --batch_size 4 --lr 5e-6 \
+    --max_len 2048 \
+    --save_path ./out_rm</code></pre>
+
+<h2 class="section"><span class="secnum">9.4</span>段 3：PPO 主流程</h2>
+
+<p>PPO 同时维护四个模型：</p>
+
+<table>
+  <thead><tr><th>模型</th><th>角色</th><th>是否更新</th><th>初始权重</th></tr></thead>
+  <tbody>
+    <tr><td>Actor</td>      <td>当前策略，生成 response</td>     <td>✅ 更新</td>     <td>SFT</td></tr>
+    <tr><td>Critic</td>     <td>价值函数 V(s)，预测累积 reward</td><td>✅ 更新</td>     <td>RM</td></tr>
+    <tr><td>Reward Model</td><td>给 (prompt, response) 打分</td>  <td>❌ 冻结</td>     <td>RM</td></tr>
+    <tr><td>Reference</td>  <td>SFT base，KL 散度参考</td>        <td>❌ 冻结</td>     <td>SFT</td></tr>
+  </tbody>
+</table>
+
+<p>显存压力是 SFT 的 4 倍，所以 PPO 通常需要 TP / Gemini / LoRA。</p>
+
+<h3>PPO objective</h3>
+
+<p>$$\mathcal{L}_\text{PPO} = -\mathbb{E}_t\Big[\min\!\big(r_t \hat A_t,\,\text{clip}(r_t,\,1\!-\!\epsilon,\,1\!+\!\epsilon)\hat A_t\big)\Big] + \beta\,\text{KL}\big(\pi_\theta\|\pi_\text{ref}\big)$$</p>
+
+<p>$r_t = \pi_\theta(a_t|s_t)/\pi_{\theta_\text{old}}(a_t|s_t)$ 是策略比、$\hat A_t$ 是 GAE advantage、$\beta$ 是 KL 惩罚强度。</p>
+
+<h3>每个 step 干什么</h3>
+
+<div class="mermaid">
+flowchart TB
+  S1["1. 从 prompt 池采一批 prompt"]
+  S2["2. Actor.generate() 出 response (rollout)"]
+  S3["3. RM 给 reward"]
+  S4["4. Reference 算 KL"]
+  S5["5. Critic 算 value"]
+  S6["6. GAE 计算 advantage"]
+  S7["7. 对 Actor + Critic 跑若干 epoch PPO update"]
+  S8["8. 旧策略 := 新策略"]
+  S1 --> S2 --> S3 --> S4 --> S5 --> S6 --> S7 --> S8
+</div>
+
+<h3>启动 PPO</h3>
+
+<pre><code>colossalai run --nproc_per_node 8 train_ppo.py \
+    --pretrain ./out_sft \
+    --rm_pretrain ./out_rm \
+    --prompt_dataset ./prompt_data/ \
+    --pretrain_dataset ./sft_data/ \    # 防遗忘的 PT-Mixin
+    --plugin hybrid_parallel \
+    --tp 2 --zero_stage 1 \
+    --max_length 2048 \
+    --num_episodes 1 \
+    --num_collect_steps 4 \
+    --num_update_steps 4 \
+    --train_batch_size 4 \
+    --experience_batch_size 8 \
+    --lr 1e-6 \
+    --kl_coef 0.1 \
+    --save_path ./out_ppo \
+    --use_flash_attn</code></pre>
+
+<h2 class="section"><span class="secnum">9.5</span>experience_maker：rollout 引擎</h2>
+
+<p>看 <code>coati/experience_maker/naive.py</code>：</p>
+
+<pre><code>class NaiveExperienceMaker:
+    def __init__(self, actor, critic, reward_model, ref_model, tokenizer, kl_coef, ...):
+        self.actor = actor
+        self.critic = critic
+        self.reward_model = reward_model
+        self.ref_model = ref_model
+
+    @torch.no_grad()
+    def make_experience(self, prompts):
+        # 1) Actor 生成
+        sequences = self.actor.generate(prompts, max_length=...)
+        # 2) 计算 log-probs（actor 和 ref）
+        action_log_probs = compute_log_probs(self.actor, sequences)
+        ref_log_probs    = compute_log_probs(self.ref_model, sequences)
+        # 3) Reward
+        rewards = self.reward_model(sequences)
+        # 4) KL 惩罚（per-token）
+        kl = action_log_probs - ref_log_probs
+        rewards_with_kl = rewards - self.kl_coef * kl.sum(-1)
+        # 5) Value
+        values = self.critic(sequences)
+        # 6) GAE advantage
+        advantages = compute_gae(rewards_with_kl, values, gamma, lam)
+        return Experience(sequences, action_log_probs, advantages, ...)</code></pre>
+
+<h2 class="section"><span class="secnum">9.6</span>显存 / 时间预算</h2>
+
+<p>LLaMA-3-8B PPO、8×A100-80GB、TP=2、ZeRO-1、seqlen=2048：</p>
+
+<table>
+  <thead><tr><th>阶段</th><th>显存峰值/卡</th><th>耗时（每 episode）</th></tr></thead>
+  <tbody>
+    <tr><td>rollout (Actor generate)</td>     <td>~50 GB</td>   <td>~3 min</td></tr>
+    <tr><td>reward / ref / critic forward</td><td>~62 GB</td>   <td>~1 min</td></tr>
+    <tr><td>PPO update</td>                   <td>~70 GB</td>   <td>~4 min</td></tr>
+    <tr><td><strong>合计/episode</strong></td><td>—</td>         <td>~8 min</td></tr>
+    <tr><td>10k episodes 总训</td>            <td>—</td>         <td>~55 h</td></tr>
+  </tbody>
+</table>
+
+<p>显存不够时常用招：</p>
+<ul>
+  <li>把 reference 和 reward 合并部署到一组卡（共用 base 权重）；</li>
+  <li>actor 上 LoRA，只更新 LoRA 部分；</li>
+  <li>开 gradient checkpointing。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">9.7</span>DPO / GRPO 的位置</h2>
+
+<p>ColossalChat 同时支持 DPO（去 RM 直接训）和 GRPO（去 critic）：</p>
+
+<table>
+  <thead><tr><th>算法</th><th>需要 RM</th><th>需要 critic</th><th>rollout</th></tr></thead>
+  <tbody>
+    <tr><td>PPO</td>   <td>✅</td>  <td>✅</td>  <td>✅</td></tr>
+    <tr><td>DPO</td>   <td>❌</td>  <td>❌</td>  <td>❌</td></tr>
+    <tr><td>KTO</td>   <td>❌</td>  <td>❌</td>  <td>❌</td></tr>
+    <tr><td>ORPO</td>  <td>❌</td>  <td>❌</td>  <td>❌</td></tr>
+    <tr><td>GRPO</td>  <td>✅(或 rule reward)</td>  <td>❌</td>  <td>✅</td></tr>
+  </tbody>
+</table>
+
+<p>显存紧时优先用 DPO（一份模型 + reference 就够），效果接近 PPO 但工程复杂度低一个数量级。</p>
+
+<h2 class="section"><span class="secnum">9.8</span>常见踩坑</h2>
+
+<table>
+  <thead><tr><th style="width:240px">现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>reward 突然飙到很高但回答质量崩</td>
+        <td>典型 reward hacking：减小 lr、加大 kl_coef、用 reward whitening</td></tr>
+    <tr><td>KL 一直涨</td>
+        <td>kl_coef 过小，回归 0.1–0.2</td></tr>
+    <tr><td>Critic loss 不下降</td>
+        <td>检查 critic 初始化（应从 RM 复制）、把 critic_lr 提到 actor 的 3–5×</td></tr>
+    <tr><td>训练后期吞吐变慢</td>
+        <td>rollout 时模型变更 KV cache miss 多；定期清 cache</td></tr>
+    <tr><td>OOM in rollout</td>
+        <td>降 <code>experience_batch_size</code> 而不是 <code>train_batch_size</code></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">9.9</span>这章你需要带走的</h2>
+
+<ul>
+  <li>InstructGPT RLHF 三段式：<strong>SFT → RM → PPO</strong>，ColossalChat 全部提供官方实现；</li>
+  <li>PPO 维护 4 个模型（Actor / Critic / RM / Reference），显存压力是 SFT 的 4 倍；</li>
+  <li>experience_maker 是核心 rollout 引擎，串起来 generate / reward / KL / GAE；</li>
+  <li>显存紧选 DPO；rule-based reward 选 GRPO；</li>
+  <li>典型问题 = reward hacking，靠 kl_coef + reward normalization 控制；</li>
+  <li>训练时间最大头是 rollout（~50% 时间）。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch08.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">Colossal-LLaMA 中文增强</div>
+  </a>
+  <a class="next" href="ch10.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">性能优化</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

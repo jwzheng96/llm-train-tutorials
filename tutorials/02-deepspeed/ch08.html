@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 8 章 · HF Trainer 集成 · DeepSpeed</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({
+  startOnLoad: true,
+  theme: 'neutral',
+  themeVariables: {
+    fontFamily: '-apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", sans-serif',
+    fontSize: '14px',
+    primaryColor: '#fbfaf6',
+    primaryTextColor: '#2a2723',
+    primaryBorderColor: '#8b1538',
+    lineColor: '#4d4a44',
+    secondaryColor: '#f3f1e8',
+    tertiaryColor: '#e9e6d9',
+    background: '#fbfaf6',
+    mainBkg: '#fbfaf6',
+    secondBkg: '#f3f1e8',
+    tertiaryTextColor: '#2a2723',
+    nodeBorder: '#c2bea9',
+    clusterBkg: '#f6f4eb',
+    clusterBorder: '#d6d3c4',
+    titleColor: '#8b1538',
+    edgeLabelBackground: '#fbfaf6',
+    textColor: '#2a2723'
+  },
+  flowchart: { htmlLabels: true, curve: 'basis' }
+});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">DeepSpeed</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与版本矩阵</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：第一次跑通 DeepSpeed</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：DeepSpeedEngine 与初始化流程</a></li>
+      <li><a data-num="05" href="ch05.html">ZeRO 三阶段拆解：到底分了什么、什么时候 all-…</a></li>
+      <li><a data-num="06" href="ch06.html">Offload：CPU / NVMe 卸载的代价与收益</a></li>
+      <li><a data-num="07" href="ch07.html">DeepSpeed config 全字段词典</a></li>
+      <li class="current"><a data-num="08" href="ch08.html">与 HuggingFace Trainer 集成的源码…</a></li>
+      <li><a data-num="09" href="ch09.html">Pipeline 引擎 / 3D 并行 / MoE</a></li>
+      <li><a data-num="10" href="ch10.html">DeepSpeed-Inference 与 DeepS…</a></li>
+      <li><a data-num="11" href="ch11.html">性能调优：bucket size / overlap …</a></li>
+      <li><a data-num="12" href="ch12.html">常见错误与解决：cpu_adam、stage 3 ha…</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：从 deepspeed.initialize…</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">DeepSpeed</a>
+  <span class="sep">›</span>
+  第 8 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 08</div>
+  <h1>与 HuggingFace Trainer 集成的源码路径</h1>
+  <div class="meta"><span>📌 本章追的是 transformers 主仓的 src/transformers/trainer.py 与 src/transformers/integrations/deepspeed.py 的调用链；DS 这边对应 commit 510ebe58e4e4 。两端版本要"看得见 deepspeed"，参考第 2 章版本矩阵。</span></div>
+</div>
+
+<h2>8.1 为什么 HF Trainer 用户"看不见 DeepSpeed"</h2>
+
+<p>第 3 章演示了"加一行 <code>deepspeed: ds_config.json</code> 就开 ZeRO"。在 LLaMA-Factory（见 <a href="../07-llama-factory/ch10.html">07-llama-factory ch10</a>）里更夸张：YAML 只写路径，剩下的几乎透明。本章打开这个"魔法箱子"。</p>
+
+<h2>8.2 入口：TrainingArguments.deepspeed</h2>
+
+<p>HF Trainer 的入口是 <code>TrainingArguments.deepspeed</code> 字段。它接受三种形式：</p>
+
+<table>
+  <thead><tr><th style="width:240px">值的类型</th><th>意思</th></tr></thead>
+  <tbody>
+    <tr><td>None（默认）</td>                <td>不启用</td></tr>
+    <tr><td>str（文件路径）</td>             <td>读 JSON 配置</td></tr>
+    <tr><td>dict</td>                        <td>直接传配置</td></tr>
+  </tbody>
+</table>
+
+<h2>8.3 启动调用栈</h2>
+
+<div class="mermaid">
+flowchart TB
+  T0["Trainer(model, args=TrainingArguments(deepspeed=...))"]
+  T0 --> T1["Trainer.__init__:<br/>从 args 检测 is_deepspeed_zero3_enabled() 等标志"]
+  T1 --> T2["trainer.train()"]
+  T2 --> T3["_inner_training_loop()"]
+  T3 --> T4["accelerator.prepare()<br/>(transformers ≥ 4.30 走 accelerate)"]
+  T4 --> T5["integrations/deepspeed.py · deepspeed_init()"]
+  T5 --> T6["HfDeepSpeedConfig: <br/>把 'auto' 字段替换为 args 的值"]
+  T6 --> T7["调 deepspeed.initialize(model,<br/>optimizer, lr_scheduler, config_params=...)"]
+  T7 --> T8["返回 model_engine, optimizer,<br/>train_dataloader, lr_scheduler"]
+  T8 --> T9[训练循环: 每步 model_engine.backward + step]
+</div>
+
+<p>关键：HF 维护 <strong>HfDeepSpeedConfig</strong> 这个适配器类，它做了两件事：</p>
+
+<ol>
+  <li><strong>"auto" 填充</strong>：把 ds_config.json 里所有写成 <code>"auto"</code> 的字段，用 TrainingArguments 对应值替换；</li>
+  <li><strong>互斥校验</strong>：和 args 比对，确保 <code>bf16</code>、<code>gradient_checkpointing</code>、<code>per_device_train_batch_size</code> 等没冲突。</li>
+</ol>
+
+<h2>8.4 "auto" 字段对照表</h2>
+
+<table>
+  <thead><tr><th style="width:280px">ds_config.json 中</th><th>取自 TrainingArguments</th></tr></thead>
+  <tbody>
+    <tr><td><code>train_micro_batch_size_per_gpu</code> = "auto"</td><td><code>per_device_train_batch_size</code></td></tr>
+    <tr><td><code>gradient_accumulation_steps</code> = "auto"</td>   <td><code>gradient_accumulation_steps</code></td></tr>
+    <tr><td><code>train_batch_size</code> = "auto"</td>              <td>micro × accum × world_size</td></tr>
+    <tr><td><code>gradient_clipping</code> = "auto"</td>             <td><code>max_grad_norm</code></td></tr>
+    <tr><td><code>bf16.enabled</code> = "auto"</td>                  <td><code>bf16</code> 或 <code>bf16_full_eval</code></td></tr>
+    <tr><td><code>fp16.enabled</code> = "auto"</td>                  <td><code>fp16</code> 或 <code>fp16_full_eval</code></td></tr>
+    <tr><td><code>optimizer.params.lr</code> = "auto"</td>           <td><code>learning_rate</code></td></tr>
+    <tr><td><code>optimizer.params.weight_decay</code> = "auto"</td> <td><code>weight_decay</code></td></tr>
+    <tr><td><code>optimizer.params.betas</code> = "auto"</td>        <td>(<code>adam_beta1</code>, <code>adam_beta2</code>)</td></tr>
+    <tr><td><code>scheduler.params.total_num_steps</code> = "auto"</td><td>由 Trainer 计算（dataset 长度 × epochs / batch）</td></tr>
+    <tr><td><code>scheduler.params.warmup_num_steps</code> = "auto"</td><td><code>warmup_steps</code> 或 <code>warmup_ratio × total</code></td></tr>
+  </tbody>
+</table>
+
+<p><strong>"auto" 越多越好</strong>：让 Trainer 推算，避免不一致。</p>
+
+<h2>8.5 谁定义 optimizer 与 scheduler</h2>
+
+<p>有两种模式：</p>
+
+<table>
+  <thead><tr><th style="width:230px">模式</th><th>谁定义 optimizer</th><th>谁定义 scheduler</th></tr></thead>
+  <tbody>
+    <tr><td><strong>DS 定义（推荐）</strong></td><td>ds_config.json 写 <code>"optimizer":{...}</code></td><td>同上 <code>"scheduler":{...}</code></td></tr>
+    <tr><td><strong>HF 定义</strong></td>        <td>不在 ds_config.json 写，由 Trainer 创建</td><td>同上</td></tr>
+    <tr><td><strong>混合</strong></td>           <td>ds_config 写 optimizer，scheduler 留给 Trainer</td><td>反之亦然</td></tr>
+  </tbody>
+</table>
+
+<p>三种都合法，但<strong>实战推荐让 ds_config 控 optimizer，HF 控 scheduler</strong>：</p>
+
+<ul>
+  <li>optimizer 走 DS：能用 cpu_adam / fused_adam 等加速；</li>
+  <li>scheduler 走 HF：写 <code>warmup_ratio: 0.1</code>，比 ds_config 里换算 steps 简单。</li>
+</ul>
+
+<h2>8.6 启动方式 = torchrun 或 deepspeed</h2>
+
+<table>
+  <thead><tr><th style="width:230px">命令</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>torchrun --nproc_per_node 4 train.py</code></td>          <td>HF 推荐；Trainer 内部检测 deepspeed 并接管</td></tr>
+    <tr><td><code>deepspeed --num_gpus 4 train.py</code></td>                <td>DS 原生 launcher；等效</td></tr>
+    <tr><td><code>accelerate launch ... train.py</code></td>                 <td>用 accelerate config 时</td></tr>
+  </tbody>
+</table>
+
+<p>对一份用 HF Trainer 的脚本，<strong>三种 launcher 都能跑出相同结果</strong>，因为它们都只负责把环境变量准备好，初始化 process group 的工作在 <code>deepspeed.initialize()</code> 完成。</p>
+
+<h2>8.7 LLaMA-Factory 是怎么用的</h2>
+
+<p>串起来看：</p>
+
+<div class="mermaid">
+flowchart TB
+  YAML["LLaMA-Factory YAML<br/>deepspeed: examples/deepspeed/ds_z3_config.json"]
+  YAML --> Lf["llamafactory-cli train xxx.yaml"]
+  Lf --> Launch["launcher.py 检测<br/>deepspeed 字段 → 强制 torchrun"]
+  Launch --> TR["torchrun → train.workflow.run_exp()"]
+  TR --> TA["TrainingArguments(<br/>deepspeed='examples/.../ds_z3_config.json',<br/>...其他 args...)"]
+  TA --> Hf["transformers.Trainer<br/>检测 deepspeed → 调 deepspeed_init()"]
+  Hf --> DI["deepspeed.initialize()"]
+  DI --> Eng[DeepSpeedEngine 训练循环]
+</div>
+
+<p>所以你看 LLaMA-Factory 一份 SFT YAML，<strong>从应用层到 GPU 上的真正 backward，跨过了 4 个层次</strong>：YAML → CLI → Trainer → DS。这层叠并不是冗余 —— 每一层都给上层屏蔽了一些"不该让用户操心"的细节。</p>
+
+<h2>8.8 ZeRO-3 + HF 模型保存的特殊处理</h2>
+
+<p>ZeRO-3 里每张卡只有 1/N 的参数，<code>model.state_dict()</code> 拿到的不是完整模型。HF Trainer 在保存时会自动调：</p>
+
+<pre><code>self.deepspeed.save_16bit_model(output_dir, "pytorch_model.bin")</code></pre>
+
+<p>它会触发跨卡的 all-gather，把所有参数收集到 rank 0 然后保存。这就是为什么 ds_config 里 ZeRO-3 段必须有：</p>
+
+<pre><code>"stage3_gather_16bit_weights_on_model_save": true</code></pre>
+
+<p>不开的话保存会失败 / 保存出来的是 shard。</p>
+
+<h2>8.9 多 epoch / 多 rank 时的 dataloader sampler</h2>
+
+<p>HF Trainer 会自动给 train dataset 套 <code>DistributedSampler</code>（或者 ZeRO-3 时可能用 <code>ZeroDistributedSampler</code>）。常踩的坑：</p>
+
+<ul>
+  <li>自定义 collate_fn 时返回的 dict 必须包含 <code>labels</code>，否则 Trainer 不知道怎么算 loss；</li>
+  <li>shuffle 由 Sampler 控制，不要在 Dataset 内部自己再 shuffle；</li>
+  <li>跨 epoch 间要让 sampler.set_epoch(epoch)，HF Trainer 内部已经做了，但自己写 loop 时记得调。</li>
+</ul>
+
+<h2>8.10 当 ds_config 与 TrainingArguments 冲突</h2>
+
+<p>HF 的处理优先级（从高到低）：</p>
+
+<ol>
+  <li>显式不写 "auto" 的 ds_config 字段（强约束，Trainer 不会覆盖）；</li>
+  <li>"auto" 字段 → 从 TrainingArguments 取；</li>
+  <li>什么都没写 → DS 默认值。</li>
+</ol>
+
+<p>例如：</p>
+
+<table>
+  <thead><tr><th>ds_config.json</th><th>TrainingArguments</th><th>实际生效</th></tr></thead>
+  <tbody>
+    <tr><td><code>"bf16": { "enabled": "auto" }</code></td><td><code>bf16=True</code></td><td>bf16 开启</td></tr>
+    <tr><td><code>"bf16": { "enabled": true }</code></td>  <td><code>bf16=False</code></td><td>报错冲突</td></tr>
+    <tr><td>不写 bf16 字段</td>                              <td><code>bf16=True</code></td><td>不开（DS 默认 fp16）</td></tr>
+  </tbody>
+</table>
+
+<p>所以推荐：<strong>能写 "auto" 就写 "auto"</strong>。</p>
+
+<h2>8.11 自己写脚本而不用 HF Trainer 时</h2>
+
+<p>HF Trainer 集成的所有事都是 <code>deepspeed.initialize()</code> 完成的；你完全可以自己手写：</p>
+
+<pre><code>import json
+from transformers import AutoModelForCausalLM
+import deepspeed
+
+model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-4B-Instruct-2507", torch_dtype="bfloat16")
+ds_config = json.load(open("ds_config.json"))
+# 把"auto"字段自己填了，或者就用具体数值
+
+engine, opt, _, sched = deepspeed.initialize(
+    model=model,
+    model_parameters=filter(lambda p: p.requires_grad, model.parameters()),
+    config=ds_config,
+)
+# 然后写训练循环</code></pre>
+
+<p>这是不依赖 transformers Trainer 的"原生 DS"用法。后续第 9 章讲的 3D 并行 / Pipeline 也常常走这条路。</p>
+
+<h2>8.12 跟进 <code>HfDeepSpeedConfig</code> 的实现</h2>
+
+<p>HF 这边的"魔法" 落在 <code>transformers/src/transformers/integrations/deepspeed.py</code>。不在本仓库内，但代码很短，理解一次就好。关键路径（按调用顺序）：</p>
+
+<pre><code>Trainer.__init__()
+  └── 检测 TrainingArguments.deepspeed → 构造 HfTrainerDeepSpeedConfig(ds_config)
+        └── HfDeepSpeedConfig.__init__ : 把 JSON 读成 dict、记下 stage / dtype
+              └── 调 trainer_config_process(args) : 把 args 里的 lr / wd / batch ...
+                       塞进 ds_config 里的"占位字段"（凡未写就用 args 值）
+
+trainer.train()
+  └── trainer._inner_training_loop()
+        └── accelerator.prepare(model, optimizer, scheduler, dataloader)
+              └── (accelerate 里的) DeepSpeedPlugin.deepspeed_config_process(args)
+                     └── 把"auto"字段（见 8.4 表）真正替换成 args 值
+              └── trainer_config_finalize(args, model, num_training_steps)
+                     └── 算 scheduler.total_num_steps / scheduler.warmup_num_steps
+                     └── 把 hidden_size 等模型形状灌给 stage3 的 auto 字段
+              └── deepspeed.initialize(model, optimizer, ..., config=ds_config)</code></pre>
+
+<p>两个"replace 'auto'"步骤分两次发生，原因是：早期 <code>trainer_config_process()</code> 还不知道总训练步数和模型形状，要等模型 / dataset 都拿到后 <code>trainer_config_finalize()</code> 再补一遍。</p>
+
+<h2>8.13 accelerate / DeepSpeedPlugin 与原生 DS</h2>
+
+<p>新版 transformers（≥ 4.30）默认走 <strong>accelerate</strong> 后端。它给 DeepSpeed 包了一层 <code>DeepSpeedPlugin</code>，<code>accelerate config</code> 生成的 yaml 里的几个段对应到 ds_config：</p>
+
+<table>
+  <thead><tr><th style="width:280px">accelerate yaml 字段</th><th>对应 ds_config 字段</th></tr></thead>
+  <tbody>
+    <tr><td><code>deepspeed_config_file</code></td>          <td>整份 ds_config.json 的路径；写了这个，下面字段都被覆盖</td></tr>
+    <tr><td><code>deepspeed_multinode_launcher</code></td>    <td>等价 <code>deepspeed</code> 命令的 <code>--launcher</code></td></tr>
+    <tr><td><code>zero_stage</code></td>                      <td><code>zero_optimization.stage</code></td></tr>
+    <tr><td><code>offload_optimizer_device</code></td>        <td><code>zero_optimization.offload_optimizer.device</code></td></tr>
+    <tr><td><code>offload_param_device</code></td>            <td><code>zero_optimization.offload_param.device</code></td></tr>
+    <tr><td><code>gradient_accumulation_steps</code></td>     <td><code>gradient_accumulation_steps</code></td></tr>
+    <tr><td><code>gradient_clipping</code></td>               <td><code>gradient_clipping</code></td></tr>
+    <tr><td><code>zero3_init_flag</code></td>                 <td>开 <code>zero.Init()</code> context manager；模型加载时即按 ZeRO-3 分片，省一次完整模型驻留</td></tr>
+    <tr><td><code>zero3_save_16bit_model</code></td>          <td><code>stage3_gather_16bit_weights_on_model_save</code></td></tr>
+  </tbody>
+</table>
+
+<p><strong>选哪条路？</strong>团队经验：</p>
+
+<ul>
+  <li>纯 DS 训练脚本 → 直接 <code>deepspeed</code> CLI；</li>
+  <li>HF Trainer → 配 <code>TrainingArguments.deepspeed=path</code>，启动 <code>torchrun</code> 或 <code>deepspeed</code> 都行；</li>
+  <li>accelerate 用户 → 在 <code>accelerate config</code> 里指 <code>deepspeed_config_file</code>，启动 <code>accelerate launch</code>；</li>
+  <li>LLaMA-Factory / 类似上层框架 → 它们内部其实都走 HF Trainer 这一条，自己只是包了 YAML。</li>
+</ul>
+
+<h2>8.14 DS 仓库里自带的 ds_config 模板</h2>
+
+<p>装好 DS 后，源码树有几份"开箱可用"的模板，<strong>对照着改自己的 config 比从空白写要稳</strong>：</p>
+
+<table>
+  <thead><tr><th style="width:280px">路径（DS 仓库内）</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>tests/unit/runtime/zero/...</code></td>                              <td>单元测试里散落的最小 config，能找到每个字段的极简用法</td></tr>
+    <tr><td><code>blogs/deepspeed-zero/...</code></td>                                  <td>各篇技术 blog 配套的完整 config</td></tr>
+    <tr><td><code>tests/unit/inference/...</code></td>                                  <td>推理 init_inference 的最小 config</td></tr>
+  </tbody>
+</table>
+
+<p>HF 那一侧（<code>transformers/tests/deepspeed/</code>）也维护着几份代表性的 <code>ds_config_zero{2,3}.json</code>，命名干净，跑 CI 就用它们——非常适合拿来当起点。LLaMA-Factory 仓库下 <code>examples/deepspeed/</code> 提供 <code>ds_z0/z2/z2_offload/z3/z3_offload_config.json</code> 五件套，本系列书第 7 章 LLaMA-Factory ch10 里有展开。</p>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch07.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">DeepSpeed config 全字段词典</div>
+  </a>
+  <a class="next" href="ch09.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">Pipeline 引擎 / 3D 并行 / MoE</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

@@ -1,0 +1,370 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 2 章 · 安装与依赖 · OpenRLHF</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">OpenRLHF</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li class="current"><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：单机 PPO demo</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：四个角色</a></li>
+      <li><a data-num="05" href="ch05.html">Ray 在 OpenRLHF 里做什么</a></li>
+      <li><a data-num="06" href="ch06.html">vLLM rollout 采样后端</a></li>
+      <li><a data-num="07" href="ch07.html">DeepSpeed 训练后端</a></li>
+      <li><a data-num="08" href="ch08.html">三种部署模式</a></li>
+      <li><a data-num="09" href="ch09.html">算法：PPO / GRPO / RLOO / REINFORCE++</a></li>
+      <li><a data-num="10" href="ch10.html">自定义 Reward 与数据</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与排查</a></li>
+      <li><a data-num="12" href="ch12.html">案例：70B PPO 全流程</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">OpenRLHF</a>
+  <span class="sep">›</span>
+  第 2 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 02</div>
+  <h1>安装与依赖：Ray + DeepSpeed + vLLM 三件套</h1>
+  <div class="meta">
+    <span>📌 commit <code>6c6056daa522</code></span>
+    <span>OpenRLHF v0.10.3</span>
+  </div>
+</div>
+
+<p class="lead">
+  装 OpenRLHF 比装 LLaMA-Factory / TRL 难一档，原因是它把 RLHF 训练拆成三种异构进程
+  （训练 / 采样 / 调度），每种进程都要依赖各自的底层库。任何一个版本对不上，启动就会 crash。
+  本章给你一份"版本钉死 + 三条安装路径"的最稳法。
+</p>
+
+<h2 class="section"><span class="secnum">2.1</span>装之前要承认的事</h2>
+
+<p>OpenRLHF 不是单个 pip 包能装好的"应用层框架"，它是<strong>把三种进程 orchestrate 在一起</strong>的胶水：</p>
+
+<table>
+  <thead>
+    <tr><th>角色</th><th>底层依赖</th><th>用途</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>训练进程（actor / critic / reward / ref）</td><td>DeepSpeed + PyTorch + flash-attn</td><td>反向 + 优化器 step</td></tr>
+    <tr><td>采样进程（rollout）</td><td>vLLM</td><td>把 prompt 生成 response</td></tr>
+    <tr><td>调度（编排谁在哪张卡跑、传消息）</td><td>Ray</td><td>actor / placement group / RPC</td></tr>
+  </tbody>
+</table>
+
+<p>这三家的版本要<strong>同时满足</strong>各自的 CUDA / PyTorch / Python 矩阵。仓库 <code>requirements.txt</code> 已经把关键版本钉死，不要随便升。</p>
+
+<h2 class="section"><span class="secnum">2.2</span>硬性依赖（钉死的版本）</h2>
+
+<p><code>requirements.txt</code> 关键行：</p>
+
+<pre><code>deepspeed==0.18.9
+flash-attn==2.8.3
+ray[default]==2.55.0
+transformers==5.7.0
+torch                # 不限制版本，跟着 PyTorch 自己装
+peft
+accelerate
+huggingface_hub&gt;=1.0.0
+optree&gt;=0.15.0
+pynvml&gt;=12.0.0
+wandb
+tensorboard</code></pre>
+
+<p>vLLM 没列在 <code>requirements.txt</code>，但 OpenRLHF 强依赖。需要单独装一个<strong>和 OpenRLHF 兼容的 vLLM 版本</strong>。当前基线版本对应：</p>
+
+<table>
+  <thead><tr><th>组件</th><th>推荐版本</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td>PyTorch</td>      <td>2.5+</td>             <td>跟着 vLLM 走</td></tr>
+    <tr><td>CUDA</td>          <td>12.4 / 12.6 / 12.8</td><td>H100 用 12.8</td></tr>
+    <tr><td>vLLM</td>          <td>0.9 ~ 0.10</td>        <td>0.10 后内核接口变动，确认 OpenRLHF 同版本</td></tr>
+    <tr><td>DeepSpeed</td>     <td>0.18.9（pin）</td>     <td>不要升 0.19+，cpu_adam ABI 变了</td></tr>
+    <tr><td>flash-attn</td>    <td>2.8.3（pin）</td>      <td>编译时长 15-30 分钟</td></tr>
+    <tr><td>Ray</td>           <td>2.55.0（pin）</td>     <td>placement group API 变化敏感</td></tr>
+    <tr><td>Python</td>        <td>3.10 / 3.11</td>       <td>3.12 部分依赖编译有问题</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">2.3</span>三条安装路线</h2>
+
+<h3>路线 A：官方 Docker 镜像（推荐第一次用）</h3>
+
+<p>仓库 <code>dockerfile</code> 是官方维护的镜像构建脚本。最快的用法是直接 pull：</p>
+
+<pre><code># Hugging Face 上有官方发的镜像
+docker pull openrlhf/openrlhf:latest
+
+# 启动容器
+docker run --gpus all -it --rm --ipc=host --net=host \
+    -v $(pwd):/workspace \
+    -v ${HOME}/.cache/huggingface:/root/.cache/huggingface \
+    openrlhf/openrlhf:latest bash
+
+# 进容器后克隆代码
+cd /workspace
+git clone https://github.com/OpenRLHF/OpenRLHF.git
+cd OpenRLHF
+pip install -e .</code></pre>
+
+<div class="callout tip">
+  <span class="label">建议</span>
+  把 <code>~/.cache/huggingface</code> 挂到容器里，避免每次重新下模型。
+  RLHF 训练经常会下 base model + reward model 两份，单次能省几十 GB 流量。
+</div>
+
+<h3>路线 B：源码 pip 安装</h3>
+
+<pre><code># 1. 装好对应版 PyTorch
+pip install torch==2.5.1 torchvision \
+    --index-url https://download.pytorch.org/whl/cu126
+
+# 2. 装 flash-attn（耗时 15-30 分钟）
+MAX_JOBS=4 pip install flash-attn==2.8.3 --no-build-isolation
+
+# 3. 装 vLLM（CUDA 版本要和 PyTorch 一致）
+pip install vllm==0.10.0
+
+# 4. 装 OpenRLHF
+git clone https://github.com/OpenRLHF/OpenRLHF.git
+cd OpenRLHF
+pip install -e .
+
+# 5. 装 wandb（可选，但强烈建议）
+wandb login</code></pre>
+
+<h3>路线 C：从本地已克隆 repo 装</h3>
+
+<p>本项目已克隆到 <code>repos/openrlhf/</code>（commit <code>6c6056daa522</code>）：</p>
+
+<pre><code>cd /Users/zjw/Documents/LLM/train/repos/openrlhf
+pip install -e .</code></pre>
+
+<h2 class="section"><span class="secnum">2.4</span>验证安装</h2>
+
+<pre><code># 1. 包能 import
+python -c "import openrlhf; print('OpenRLHF OK')"
+python -c "import ray; print(ray.__version__)"
+python -c "import vllm; print(vllm.__version__)"
+python -c "import deepspeed; print(deepspeed.__version__)"
+python -c "import flash_attn; print(flash_attn.__version__)"
+
+# 2. Ray 单机能起来
+ray start --head
+ray status               # 看是否打印出 GPU 资源
+ray stop
+
+# 3. vLLM 能 generate
+python -c "
+from vllm import LLM
+llm = LLM(model='Qwen/Qwen3-0.6B', gpu_memory_utilization=0.5)
+print(llm.generate(['hello'])[0].outputs[0].text)
+"
+
+# 4. CLI 能识别
+python -m openrlhf.cli.train_ppo_ray --help | head -30
+python -m openrlhf.cli.train_sft --help | head -30</code></pre>
+
+<h2 class="section"><span class="secnum">2.5</span>硬件要求</h2>
+
+<table>
+  <thead>
+    <tr><th>训练目标</th><th>最低硬件</th><th>典型配置</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>7B SFT</td>           <td>1 × 24 GB GPU</td>       <td>1 × A100 40G</td></tr>
+    <tr><td>7B Reward Model</td>  <td>1 × 24 GB GPU</td>       <td>1 × A100 40G</td></tr>
+    <tr><td>7B PPO</td>            <td>4 × A100 40G</td>        <td>8 × A100 80G</td></tr>
+    <tr><td>13B PPO</td>           <td>8 × A100 80G</td>        <td>16 × A100 80G</td></tr>
+    <tr><td>70B PPO</td>           <td>16 × A100 80G</td>       <td>32 × H100</td></tr>
+    <tr><td>70B GRPO</td>          <td>8 × A100 80G（无 critic）</td><td>16 × H100</td></tr>
+    <tr><td>VLM RLHF (Qwen3.5-VL)</td><td>8 × A100 80G</td>     <td>16 × H100</td></tr>
+  </tbody>
+</table>
+
+<p><strong>注意</strong>：PPO 需要同时驻留 4 个模型（policy / reference / critic / reward），加上 vLLM rollout 的 KV cache，
+显存峰值很容易是 SFT 的 4-6 倍。后面第 8 章会讲三种部署模式怎么省显存。</p>
+
+<h2 class="section"><span class="secnum">2.6</span>装不上的常见原因</h2>
+
+<table>
+  <thead>
+    <tr><th style="width:300px">现象</th><th>原因</th><th>修复</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>RuntimeError: flash-attn not built for CUDA 12.x</code></td>
+      <td>flash-attn 编译时用的 CUDA 与运行时 PyTorch 不一致</td>
+      <td>统一 CUDA 版本，<code>nvcc --version</code> 和 <code>torch.version.cuda</code> 主版本一致</td>
+    </tr>
+    <tr>
+      <td>vLLM import 报符号缺失</td>
+      <td>vLLM / PyTorch / CUDA 三者不兼容</td>
+      <td>用 docker 镜像；或严格按 vLLM Release Notes 装对应 wheel</td>
+    </tr>
+    <tr>
+      <td>Ray dashboard 起不来</td>
+      <td>缺 <code>ray[default]</code></td>
+      <td><code>pip install "ray[default]==2.55.0"</code></td>
+    </tr>
+    <tr>
+      <td>DeepSpeed cpu_adam 编译失败</td>
+      <td>g++ 太旧 / libaio 缺</td>
+      <td><code>apt install libaio-dev</code>；用 g++ 9+</td>
+    </tr>
+    <tr>
+      <td>训练启动 NCCL hang</td>
+      <td>没设 <code>NCCL_P2P_DISABLE=1</code> 在某些 PCIe 拓扑</td>
+      <td>多机看第 11 章</td>
+    </tr>
+    <tr>
+      <td>启动报 <code>ImportError: cannot import name '...' from 'transformers'</code></td>
+      <td>transformers 版本不是 5.7.0</td>
+      <td><code>pip install -U transformers==5.7.0</code></td>
+    </tr>
+    <tr>
+      <td>vLLM enable_sleep / sleep mode 不可用</td>
+      <td>vLLM 版本不支持该 API</td>
+      <td>升级 vLLM 到 0.9+ 或在脚本里去掉 <code>--vllm.enable_sleep</code></td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">2.7</span>装完后要扫一眼的几个文件</h2>
+
+<p>装好后第一次跑训练前，<strong>对照这些位置心里有数</strong>，能省后续大量时间：</p>
+
+<table>
+  <thead><tr><th>位置</th><th>看什么</th></tr></thead>
+  <tbody>
+    <tr><td><code>requirements.txt</code></td>             <td>钉死版本，是排查依赖问题的真相源</td></tr>
+    <tr><td><code>openrlhf/cli/</code></td>                <td>4 个训练入口：<code>train_sft / train_rm / train_dpo / train_ppo_ray</code></td></tr>
+    <tr><td><code>openrlhf/trainer/</code></td>             <td>训练逻辑实现</td></tr>
+    <tr><td><code>openrlhf/trainer/ray/</code></td>         <td>Ray actor 封装，是分布式训练的灵魂</td></tr>
+    <tr><td><code>examples/scripts/</code></td>             <td>20+ 个生产级启动脚本（按算法分）</td></tr>
+    <tr><td><code>examples/python/</code></td>              <td>自定义 reward / agent 的范例</td></tr>
+    <tr><td><code>dockerfile</code></td>                    <td>官方 Docker 镜像构建步骤，可以参考</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">2.8</span><code>examples/scripts/</code> 速查（18 个生产级脚本）</h2>
+
+<p>OpenRLHF 不像 LLaMA-Factory 用 YAML，<strong>每个训练配置是一份 .sh 文件</strong>。先扫一眼有哪些，挑最像自己业务的那份直接改：</p>
+
+<table>
+  <thead><tr><th style="width:340px">脚本</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>train_sft.sh</code></td>                                                <td>基线 SFT</td></tr>
+    <tr><td><code>train_sft_mixtral_lora.sh</code></td>                                  <td>LoRA / QLoRA SFT 示例</td></tr>
+    <tr><td><code>train_rm.sh</code></td>                                                <td>Reward Model 训练</td></tr>
+    <tr><td><code>train_dpo_llama.sh</code></td>                                          <td>DPO / IPO 偏好对齐</td></tr>
+    <tr><td><code>train_kto_llama.sh</code></td>                                          <td>KTO 单标签偏好</td></tr>
+    <tr><td><code>train_ppo_ray_hybrid_engine.sh</code></td>                              <td><strong>★ 标准 PPO recipe</strong>（8 GPU、Hybrid Engine）</td></tr>
+    <tr><td><code>train_ppo_ray_70b.sh</code></td>                                        <td>70B PPO 多节点分布式</td></tr>
+    <tr><td><code>train_grpo_ray_hybrid_engine.sh</code></td>                             <td>GRPO（R1 同款）</td></tr>
+    <tr><td><code>train_rloo_ray_hybrid_engine.sh</code></td>                             <td>RLOO 无 critic RL</td></tr>
+    <tr><td><code>train_reinforce_baseline_hybrid_engine.sh</code></td>                   <td><strong>REINFORCE++-baseline + 多轮 agent</strong></td></tr>
+    <tr><td><code>train_reinforce_baseline_ray_agent_async.sh</code></td>                  <td>异步多轮推理 PPO</td></tr>
+    <tr><td><code>train_prorlv2_math_hybrid_engine.sh</code></td>                          <td><strong>ProRL V2</strong>：1.5B 推理 SOTA 配方</td></tr>
+    <tr><td><code>train_dapo_ray_hybrid_engine.sh</code></td>                              <td>DAPO 动态采样 + 过滤</td></tr>
+    <tr><td><code>train_vlm_math_hybrid_engine.sh</code></td>                              <td>VLM 多模态 RL（Qwen3.5-VL）</td></tr>
+    <tr><td><code>train_ppo_with_reward_fn.sh</code></td>                                  <td>用自定义 reward function（不要 RM 模型）</td></tr>
+    <tr><td><code>train_ppo_with_remote_rm.sh</code></td>                                  <td>用远程 HTTP reward server</td></tr>
+    <tr><td><code>train_continue_pretrain.sh</code></td>                                  <td>继续预训练（不是 RL）</td></tr>
+    <tr><td><code>train_kd_llama.sh</code></td>                                            <td>Knowledge Distillation</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">2.9</span><code>examples/python/</code> 速查（自定义扩展）</h2>
+
+<p>"我想在训练中插自己的逻辑"——不动 OpenRLHF 源码，写这两类 .py 即可：</p>
+
+<table>
+  <thead><tr><th style="width:300px">文件</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>reward_func.py</code></td>                            <td>自定义 reward 函数模板，<code>--reward.remote_url path/reward_func.py</code> 加载</td></tr>
+    <tr><td><code>math_reward_func.py</code></td>                       <td>数学题答案验证（math_verify）</td></tr>
+    <tr><td><code>agent_func.py</code></td>                              <td>简单多轮环境</td></tr>
+    <tr><td><code>agent_func_gem_multiturn.py</code></td>                <td>Gem 模型多轮推理</td></tr>
+    <tr><td><code>agent_func_openai_server_executor.py</code></td>        <td>把 OpenAI 兼容 API 包成 reward 服务</td></tr>
+    <tr><td><code>vlm_multiturn_agent.py</code></td>                    <td>VLM 图像反馈多轮 agent</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">2.10</span>关键环境变量</h2>
+
+<table>
+  <thead><tr><th style="width:280px">变量</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>RAY_DEDUP_LOGS=0</code></td>                          <td>多 Ray actor 日志去重关掉，调试时必开</td></tr>
+    <tr><td><code>NCCL_DEBUG=WARN</code></td>                           <td>跨进程 NCCL 通信调试</td></tr>
+    <tr><td><code>VLLM_USE_RAY_SPMD_WORKER=1</code></td>                <td>vLLM 走 Ray 的 SPMD worker</td></tr>
+    <tr><td><code>VLLM_USE_RAY_COMPILED_DAG=1</code></td>                <td>vLLM 加速 batch generation</td></tr>
+    <tr><td><code>TORCH_NCCL_AVOID_RECORD_STREAMS=1</code></td>          <td>避免 NCCL 记录卡内存</td></tr>
+    <tr><td><code>CUDA_DEVICE_MAX_CONNECTIONS=1</code></td>             <td>NCCL kernel 启动并发数</td></tr>
+    <tr><td><code>HUGGINGFACE_HUB_TOKEN=...</code></td>                  <td>下私有模型用</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">2.11</span>Docker 用法（强烈推荐）</h2>
+
+<pre><code># 拉官方镜像（已装好 CUDA / DeepSpeed / vLLM / Ray）
+docker pull openrlhf/openrlhf:latest
+
+# 启动容器
+docker run --rm -it --gpus=all --network host --ipc=host \
+    -v $(pwd):/workspace \
+    openrlhf/openrlhf:latest bash
+
+# 容器里直接跑
+cd /workspace
+bash examples/scripts/train_ppo_ray_hybrid_engine.sh</code></pre>
+
+<p>"为什么强烈推荐 docker？" → OpenRLHF 的依赖关系（DeepSpeed/Flash-attn/vLLM/Ray 四件套）版本对齐<strong>极其严格</strong>，0.1.x 版本之间也常踩兼容性坑。镜像里这套已经过 CI 验证。</p>
+
+<h2 class="section"><span class="secnum">2.12</span>这章带走的</h2>
+
+<ul>
+  <li>OpenRLHF 是"训练 + 采样 + 调度"三件套的胶水；</li>
+  <li>版本钉死：<code>deepspeed==0.18.9</code>、<code>flash-attn==2.8.3</code>、<code>ray==2.55.0</code>、<code>transformers==5.7.0</code>；</li>
+  <li>第一次用强烈建议拉 docker 镜像，不要自己装；</li>
+  <li>装完跑 4 条 import + Ray + vLLM 自检，<strong>都过了再开始训练</strong>；</li>
+  <li>PPO 显存峰值 ≈ SFT 的 4-6 倍，做硬件规划要预留。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch01.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">项目背景与定位</div>
+  </a>
+  <a class="next" href="ch03.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">快速上手：单机 PPO demo</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

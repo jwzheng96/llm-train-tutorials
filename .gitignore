@@ -1,0 +1,6 @@
+.DS_Store
+clone.log
+*.log
+node_modules/
+.vscode/
+.idea/

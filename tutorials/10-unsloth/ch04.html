@@ -1,0 +1,354 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 4 章 · 核心概念 · Unsloth</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'neutral',themeVariables:{fontFamily:'-apple-system,sans-serif',primaryColor:'#fbfaf6',primaryTextColor:'#2a2723',primaryBorderColor:'#8b1538',lineColor:'#4d4a44',background:'#fbfaf6'}});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Unsloth</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与硬件支持矩阵</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：Colab 跑 Llama-3 8B</a></li>
+      <li class="current"><a data-num="04" href="ch04.html">核心概念：FastLanguageModel 与 patcher</a></li>
+      <li><a data-num="05" href="ch05.html">加速原理：Triton kernel 与 fused LoRA</a></li>
+      <li><a data-num="06" href="ch06.html">显存优化</a></li>
+      <li><a data-num="07" href="ch07.html">长上下文</a></li>
+      <li><a data-num="08" href="ch08.html">与 TRL / LLaMA-Factory 集成</a></li>
+      <li><a data-num="09" href="ch09.html">多 GPU：Unsloth Pro / 社区方案</a></li>
+      <li><a data-num="10" href="ch10.html">实战：4090 训中文对话模型</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误</a></li>
+      <li><a data-num="12" href="ch12.html">模型导出与 GGUF</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：Triton kernel</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">Unsloth</a>
+  <span class="sep">›</span>
+  第 4 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 04</div>
+  <h1>核心概念：FastLanguageModel 与 patcher</h1>
+  <div class="meta">
+    <span>📌 commit <code>1cf145c070ea</code></span>
+    <span>"看不见的加速"是怎么实现的</span>
+  </div>
+</div>
+
+<p class="lead">
+  Unsloth 的全部"魔法"，本质上是<strong>monkey patch + Triton kernel 替换</strong>。
+  本章把 <code>FastLanguageModel</code> 这一个公开 API 背后发生的事拆开：
+  哪些函数被替换、什么时候发生、为什么这种设计能"对用户透明"。
+</p>
+
+<h2 class="section"><span class="secnum">4.1</span>三件套：FastLanguageModel / FastVisionModel / Fast*Model</h2>
+
+<p>Unsloth 对外的核心 API 是几个 <code>Fast*Model</code> 类：</p>
+
+<table>
+  <thead><tr><th>类</th><th>用途</th><th>所在文件</th></tr></thead>
+  <tbody>
+    <tr><td><code>FastLanguageModel</code></td>           <td>LLM 微调（最常用）</td>          <td><code>unsloth/models/loader.py</code></td></tr>
+    <tr><td><code>FastVisionModel</code></td>             <td>VLM 微调</td>                    <td><code>unsloth/models/vision.py</code></td></tr>
+    <tr><td><code>FastTextToSpeechModel</code></td>       <td>TTS 微调</td>                    <td>—</td></tr>
+    <tr><td><code>SentenceTransformerModel</code></td>    <td>Embedding 模型</td>              <td><code>unsloth/models/sentence_transformer.py</code></td></tr>
+    <tr><td><code>FastMLXModel</code></td>                 <td>Apple Silicon (MLX)</td>          <td><code>unsloth_zoo.mlx.loader</code></td></tr>
+  </tbody>
+</table>
+
+<p>本章主要讲 <code>FastLanguageModel</code>，其他几个原理类似。</p>
+
+<h2 class="section"><span class="secnum">4.2</span>FastLanguageModel.from_pretrained 做了什么</h2>
+
+<div class="mermaid">
+flowchart TB
+  Call["FastLanguageModel.from_pretrained('unsloth/llama-3-8b-bnb-4bit', ...)"]
+  Call --> Step1["1. 识别模型架构<br/>llama / mistral / qwen / gemma / ..."]
+  Step1 --> Step2["2. 加载预量化 base model<br/>(若 model_name 是 *-bnb-4bit)"]
+  Step2 --> Step3["3. monkey-patch 关键函数：<br/>· LlamaAttention.forward<br/>· LlamaMLP.forward<br/>· LlamaRMSNorm.forward<br/>· rotary_emb<br/>· cross_entropy"]
+  Step3 --> Step4["4. 把 nn.Linear 替换为<br/>Unsloth fast_lora.Linear"]
+  Step4 --> Step5["5. 设 tokenizer 的 padding_side='right'<br/>等小修小补"]
+  Step5 --> Return["返回 (model, tokenizer)"]
+</div>
+
+<p>对调用者完全透明 —— 你拿到的还是一个普通 HF <code>PreTrainedModel</code>，可以接 TRL <code>SFTTrainer</code>、可以 <code>model.generate()</code>。
+但内部所有 forward 调用都已经走 Triton kernel。</p>
+
+<h2 class="section"><span class="secnum">4.3</span>哪些函数被 patch 了</h2>
+
+<p>看 <code>unsloth/models/llama.py</code>，能列出所有 patch 点：</p>
+
+<table>
+  <thead>
+    <tr><th>原 HuggingFace 函数</th><th>替换成 Unsloth 实现</th><th>所在文件</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>LlamaAttention.forward</code></td>
+      <td>fused attention + flash-attn 接入</td>
+      <td><code>unsloth/models/llama.py</code></td>
+    </tr>
+    <tr>
+      <td><code>LlamaMLP.forward</code></td>
+      <td>fused SwiGLU</td>
+      <td><code>unsloth/kernels/swiglu.py</code></td>
+    </tr>
+    <tr>
+      <td><code>LlamaRMSNorm.forward</code></td>
+      <td>Triton fused RMSNorm</td>
+      <td><code>unsloth/kernels/rms_layernorm.py</code></td>
+    </tr>
+    <tr>
+      <td><code>LlamaRotaryEmbedding.forward</code></td>
+      <td>Triton fused RoPE</td>
+      <td><code>unsloth/kernels/rope_embedding.py</code></td>
+    </tr>
+    <tr>
+      <td><code>CrossEntropyLoss</code></td>
+      <td>chunked + fused cross entropy</td>
+      <td><code>unsloth/kernels/cross_entropy_loss.py</code></td>
+    </tr>
+    <tr>
+      <td><code>peft.LoraLayer</code> 的 forward / backward</td>
+      <td>fused LoRA (Triton)</td>
+      <td><code>unsloth/kernels/fast_lora.py</code></td>
+    </tr>
+    <tr>
+      <td><code>torch.utils.checkpoint.checkpoint</code></td>
+      <td>"unsloth" 模式（更省显存）</td>
+      <td><code>unsloth/models/_utils.py</code></td>
+    </tr>
+    <tr>
+      <td>Gemma / Phi-4 / GPT-OSS 等架构</td>
+      <td>各自的 <code>unsloth/models/gemma.py</code> 等</td>
+      <td>架构特定 patch</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">4.4</span>patcher 的实现风格</h2>
+
+<p>看 <code>unsloth/models/llama.py</code> 的 <code>FastLlamaModel.pre_patch()</code> 大致结构：</p>
+
+<pre><code>class FastLlamaModel:
+    @staticmethod
+    def pre_patch():
+        # 1. 把 LlamaAttention.forward 替换为自家实现
+        from transformers.models.llama.modeling_llama import LlamaAttention
+        LlamaAttention.forward = unsloth_attention_forward
+
+        # 2. 把 RMSNorm 替换
+        from transformers.models.llama.modeling_llama import LlamaRMSNorm
+        LlamaRMSNorm.forward = unsloth_rms_forward
+
+        # 3. 把 RoPE 替换
+        ...
+
+        # 4. 把 cross entropy 替换
+        import transformers
+        transformers.modeling_utils.cross_entropy_loss = unsloth_cross_entropy
+
+        # 5. 修正一些 bug（gpt-oss, phi-4, qwen3 等）
+        ...</code></pre>
+
+<p>这种<strong>替换类的方法</strong>，是 Python 动态语言的能力 —— 任何 import 之后的代码看到的都是被替换后的版本。<strong>不用改 transformers 源码</strong>。</p>
+
+<h2 class="section"><span class="secnum">4.5</span>为什么 patch 优于 fork transformers</h2>
+
+<table>
+  <thead><tr><th>方案</th><th>优点</th><th>缺点</th></tr></thead>
+  <tbody>
+    <tr>
+      <td>Fork transformers（如 ColossalAI 部分模块）</td>
+      <td>实现自由</td>
+      <td>跟不上 HF 更新；用户要装定制版</td>
+    </tr>
+    <tr>
+      <td>Monkey patch（Unsloth）</td>
+      <td>不改 HF 源码；用户 pip install 就用</td>
+      <td>对 HF 版本极敏感（HF 升级会破坏 patch）</td>
+    </tr>
+    <tr>
+      <td>自家从头写模型（如 Megatron-LM）</td>
+      <td>完全可控</td>
+      <td>每加一种新架构要写一份</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>Unsloth 选 patch 路线 ≈ "对 HF 用户最友好 + 对 Unsloth 团队最痛苦" 的组合。每次 transformers 大版本更新都会破坏 patch，Unsloth 团队要紧跟修。</p>
+
+<h2 class="section"><span class="secnum">4.6</span>FastLanguageModel.get_peft_model</h2>
+
+<p>第二步：加 LoRA。Unsloth 的 PEFT 接入是<strong>套 peft.get_peft_model 再 patch LoraLayer</strong>：</p>
+
+<pre><code>def get_peft_model(model, r, target_modules, lora_alpha, ...):
+    # 1. 先调 peft 标准 API
+    from peft import LoraConfig, get_peft_model as peft_get_peft_model
+    lora_cfg = LoraConfig(r=r, lora_alpha=lora_alpha, target_modules=target_modules, ...)
+    model = peft_get_peft_model(model, lora_cfg)
+
+    # 2. 把所有 peft 的 LoraLayer 替换为 unsloth fast_lora
+    apply_fast_lora_patches(model)
+
+    # 3. 处理 use_gradient_checkpointing = "unsloth" 这种特殊值
+    if use_gradient_checkpointing == "unsloth":
+        model = patch_unsloth_gradient_checkpointing(model)
+
+    return model</code></pre>
+
+<h2 class="section"><span class="secnum">4.7</span>FastLanguageModel.for_inference 与 for_training</h2>
+
+<p>训练和推理模式的差异：</p>
+
+<table>
+  <thead><tr><th>方法</th><th>做什么</th></tr></thead>
+  <tbody>
+    <tr>
+      <td><code>FastLanguageModel.for_inference(model)</code></td>
+      <td>开 eval 模式；禁 dropout；优化 KV cache；用更激进的 inference kernel</td>
+    </tr>
+    <tr>
+      <td><code>FastLanguageModel.for_training(model)</code></td>
+      <td>切回训练模式；开 dropout；用支持 backward 的 kernel</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>训练完跑 chat / 推理时<strong>必须切到 for_inference</strong>，否则会用训练 kernel 跑推理（慢 5 倍 + 浪费显存）。</p>
+
+<h2 class="section"><span class="secnum">4.8</span>模型注册与扩展</h2>
+
+<p><code>unsloth/registry/</code> 维护了 Unsloth 支持的模型注册表。新加一种模型架构通常要：</p>
+
+<ol>
+  <li>在 <code>unsloth/models/</code> 新增一个文件（如 <code>my_arch.py</code>），写 <code>FastMyArchModel.pre_patch()</code>；</li>
+  <li>在 <code>unsloth/registry/</code> 里注册 model_type → class 映射；</li>
+  <li>在 <code>unsloth/models/mapper.py</code> 加 HF 模型名 → Unsloth 预量化版的映射。</li>
+</ol>
+
+<p>当前已支持的架构（看 <code>unsloth/models/</code>）：Llama 系（含 Llama-4）、Mistral、Mixtral、Qwen2/3、Qwen3-MoE、Gemma 1-3、Phi-3/4、Cohere（Command-R）、Falcon-H1、Granite、GLM4-MoE。
+新架构通常发布几天内 Unsloth 团队会加上。</p>
+
+<h2 class="section"><span class="secnum">4.9</span>tokenizer 也被 patch 了</h2>
+
+<p>除了模型，Unsloth 还会动 tokenizer：</p>
+
+<ul>
+  <li><strong>padding_side 强制 = "right"</strong>：很多 SFT 训练默认用 right padding，但 HF 默认 left padding；</li>
+  <li><strong>修 chat_template</strong>：很多模型的官方 chat_template 有 bug，Unsloth 替换为修复版（如 Llama-3 早期版本）；</li>
+  <li><strong>注入 EOS / PAD token</strong>：base model 没有 pad token 时用 EOS 顶替。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">4.10</span>"看不见的加速"心智模型</h2>
+
+<div class="callout tip">
+  <span class="label">一句话总结</span>
+  <p>用户写的代码<strong>看上去是 HF + PEFT + TRL</strong>，
+  但因为模型是用 <code>FastLanguageModel.from_pretrained</code> 起的，
+  内部所有 forward / backward / LoRA / norm / RoPE / cross-entropy 都已经被替换成 Triton 实现。</p>
+</div>
+
+<p>这意味着：</p>
+
+<ul>
+  <li>你可以照搬任意 HF / TRL 教程的代码，唯一改动是<strong>第一行 import</strong>；</li>
+  <li>你可以接 LLaMA-Factory / Axolotl 等上层框架，它们只要知道用 <code>FastLanguageModel</code> 就行；</li>
+  <li>你不需要懂 Triton，但<strong>Triton 在帮你跑</strong>。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">4.11</span>查看哪些 patch 被应用</h2>
+
+<p>启动训练时 Unsloth 会打印一份"patcher report"：</p>
+
+<pre><code>==((====))==  Unsloth 2026.5.4: Fast Llama patching.
+   \\   /|    Transformers: 4.46.2. ★ patched
+O^O/ \_/ \    SDPA = True (Flash-Attn 2)
+\        /    RMSNorm = TRITON (fused)
+ "-____-"     RoPE = TRITON (fused)
+              CrossEntropy = TRITON (chunked)
+              LoRA = TRITON (fused)
+              Gradient Checkpointing = UNSLOTH (extra savings)</code></pre>
+
+<p>看到 <code>= TRITON</code> 说明 patch 生效；看到 <code>= PYTORCH</code> 或 <code>= DISABLED</code> 说明回退到原版 —— 那就 grep stderr 看为什么 fallback。</p>
+
+<h2 class="section"><span class="secnum">4.12</span>FastLanguageModel 源码定位</h2>
+
+<table>
+  <thead><tr><th style="width:280px">符号</th><th>位置</th></tr></thead>
+  <tbody>
+    <tr><td><code>FastLanguageModel.from_pretrained</code></td>      <td><code>unsloth/models/loader.py:243</code></td></tr>
+    <tr><td>三条 dispatch 路（4bit / 8bit / full）</td>            <td><code>loader.py:329-363</code></td></tr>
+    <tr><td><code>get_peft_model</code>（Llama）</td>                  <td><code>models/llama.py:2833</code></td></tr>
+    <tr><td><code>get_peft_model</code>（Vision）</td>                  <td><code>models/vision.py:1340</code></td></tr>
+    <tr><td><code>FastVisionModel</code></td>                          <td><code>models/vision.py</code>（73KB）</td></tr>
+    <tr><td><code>FastModel</code>（2026 统一入口）</td>              <td><code>models/loader.py</code></td></tr>
+    <tr><td><code>FastSentenceTransformer</code></td>                  <td><code>models/sentence_transformer.py</code>（98KB）</td></tr>
+    <tr><td><code>UnslothTrainer</code></td>                            <td><code>unsloth/trainer.py</code></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">4.13</span>2026 支持的模型家族</h2>
+
+<table>
+  <thead><tr><th style="width:200px">家族</th><th>模型文件</th></tr></thead>
+  <tbody>
+    <tr><td>Llama / Llama 3.x / Llama 4</td>      <td><code>models/llama.py</code>（149KB）</td></tr>
+    <tr><td>Mistral / Ministral / Nemo</td>       <td><code>models/mistral.py</code>（含 <code>patch_mistral_nemo_attention</code> line 416）</td></tr>
+    <tr><td>Qwen2 / Qwen3 / Qwen3-MoE</td>        <td><code>models/qwen2.py / qwen3.py / qwen3_moe.py</code></td></tr>
+    <tr><td>Gemma 1 / Gemma 2</td>                  <td><code>models/gemma.py / gemma2.py</code></td></tr>
+    <tr><td>Granite / Granite-VL</td>             <td><code>models/granite.py</code>（line 135 VL 路径）</td></tr>
+    <tr><td>Cohere / Falcon H1</td>               <td><code>models/cohere.py / falcon_h1.py</code></td></tr>
+    <tr><td>Vision（Llama 3.2 Vision / Qwen2-VL / Llava）</td><td><code>models/vision.py</code></td></tr>
+    <tr><td>RL（GRPO / DPO / ORPO / KTO）</td>     <td><code>models/rl.py</code>（98KB）</td></tr>
+    <tr><td>Embeddings</td>                        <td><code>models/sentence_transformer.py</code></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">4.14</span>这章带走的</h2>
+
+<ul>
+  <li>Unsloth 的核心是<strong>动态 monkey patch HF 模型</strong>；</li>
+  <li>每种架构在 <code>unsloth/models/&lt;arch&gt;.py</code> 有自己的 patcher；</li>
+  <li>LoRA 走 <code>fast_lora.py</code>（Triton 版）；norm / RoPE / cross-entropy / MLP 各有 fused kernel；</li>
+  <li>用户对外只接触 <code>Fast*Model.from_pretrained / get_peft_model / for_inference</code> 三个 API；</li>
+  <li>训练完<strong>必须切 for_inference</strong> 才能正确推理；</li>
+  <li>启动时看 "patcher report"，确认 TRITON 全开。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch03.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">快速上手</div>
+  </a>
+  <a class="next" href="ch05.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">加速原理：Triton kernel 与 fused LoRA</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

@@ -1,0 +1,388 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 12 章 · 模型导出与 GGUF · Unsloth</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'neutral',themeVariables:{fontFamily:'-apple-system,sans-serif',primaryColor:'#fbfaf6',primaryTextColor:'#2a2723',primaryBorderColor:'#8b1538',lineColor:'#4d4a44',background:'#fbfaf6'}});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Unsloth</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与硬件支持矩阵</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：Colab 跑 Llama-3 8B</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：FastLanguageModel 与 patcher</a></li>
+      <li><a data-num="05" href="ch05.html">加速原理：Triton kernel 与 fused LoRA</a></li>
+      <li><a data-num="06" href="ch06.html">显存优化</a></li>
+      <li><a data-num="07" href="ch07.html">长上下文</a></li>
+      <li><a data-num="08" href="ch08.html">与 TRL / LLaMA-Factory 集成</a></li>
+      <li><a data-num="09" href="ch09.html">多 GPU：Unsloth Pro / 社区方案</a></li>
+      <li><a data-num="10" href="ch10.html">实战：4090 训中文对话模型</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误</a></li>
+      <li class="current"><a data-num="12" href="ch12.html">模型导出与 GGUF</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：Triton kernel</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">Unsloth</a>
+  <span class="sep">›</span>
+  第 12 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 12</div>
+  <h1>模型导出：merge / GGUF / 推理服务</h1>
+  <div class="meta">
+    <span>📌 commit <code>1cf145c070ea</code></span>
+    <span>训完到部署的最后一公里</span>
+  </div>
+</div>
+
+<p class="lead">
+  Unsloth 训出的模型本质是<strong>"4bit 基座 + LoRA adapter"</strong>，不能直接部署。
+  本章覆盖几条主流"出口"：merge 成完整 HF 模型、转 GGUF 跑 Ollama / llama.cpp、转 vLLM、转 GPTQ / AWQ。
+</p>
+
+<h2 class="section"><span class="secnum">12.1</span>训完之后的三条路</h2>
+
+<div class="mermaid">
+flowchart LR
+  Train["训完: 4bit base + LoRA adapter"]
+  Train --> A["A. 不 merge<br/>带 adapter 推理"]
+  Train --> B["B. merge<br/>HF 完整模型"]
+  Train --> C["C. merge + 量化<br/>GGUF / GPTQ / AWQ"]
+
+  A --> A1["FastLanguageModel +<br/>load_adapter()"]
+  B --> B1["transformers / vLLM / SGLang"]
+  C --> C1["Ollama / llama.cpp /<br/>TensorRT-LLM"]
+</div>
+
+<h2 class="section"><span class="secnum">12.2</span>导出 API 总览</h2>
+
+<table>
+  <thead><tr><th>方法</th><th>产物</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>model.save_pretrained("lora_model")</code></td>                              <td>只有 LoRA adapter（~50-200 MB）</td><td>给别人复用 / hub 上传</td></tr>
+    <tr><td><code>model.save_pretrained_merged("merged_16bit", tok, save_method="merged_16bit")</code></td><td>完整 fp16 HF 模型（~16 GB / 8B）</td><td>vLLM / TGI / 通用推理</td></tr>
+    <tr><td><code>model.save_pretrained_merged("merged_4bit", tok, save_method="merged_4bit_forced")</code></td><td>合并后 4bit（约 5 GB）</td><td>显存极紧的部署</td></tr>
+    <tr><td><code>model.save_pretrained_gguf("gguf_q4", tok, quantization_method="q4_k_m")</code></td><td>GGUF 量化（~5 GB）</td><td>Ollama / llama.cpp / 移动端</td></tr>
+    <tr><td><code>model.save_pretrained_gguf(..., quantization_method=["q4_k_m","q5_k_m","q8_0"])</code></td><td>多份不同量化</td><td>一次性出多套</td></tr>
+    <tr><td><code>model.push_to_hub_merged(...)</code></td>                                  <td>推到 HF Hub</td><td>公开分享</td></tr>
+    <tr><td><code>model.push_to_hub_gguf(...)</code></td>                                   <td>GGUF 推 HF Hub</td><td>同上</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">12.3</span>路径 A：不 merge 直接推理</h2>
+
+<p>训完后：</p>
+
+<pre><code>model.save_pretrained("lora_model")
+tokenizer.save_pretrained("lora_model")</code></pre>
+
+<p>下次加载推理：</p>
+
+<pre><code>from unsloth import FastLanguageModel
+
+# 加载 base 模型（Unsloth 优化版）
+model, tokenizer = FastLanguageModel.from_pretrained(
+    "unsloth/llama-3-8b-bnb-4bit",
+    max_seq_length=2048, load_in_4bit=True,
+)
+# 挂上自己的 LoRA
+model.load_adapter("lora_model")
+
+# 切推理模式
+FastLanguageModel.for_inference(model)</code></pre>
+
+<p>用途：</p>
+<ul>
+  <li>多个 LoRA 切换（多 task / 多用户）；</li>
+  <li>不想占盘上传 16GB；</li>
+  <li>开发期反复迭代。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">12.4</span>路径 B：merge 成完整 HF 模型</h2>
+
+<pre><code>model.save_pretrained_merged(
+    "merged_16bit",
+    tokenizer,
+    save_method = "merged_16bit",     # 完整 fp16
+)</code></pre>
+
+<p>会得到标准 HF 目录：</p>
+
+<pre><code>merged_16bit/
+├── config.json
+├── generation_config.json
+├── model.safetensors.index.json
+├── model-00001-of-00004.safetensors
+├── ...
+├── tokenizer.json
+├── tokenizer_config.json
+└── special_tokens_map.json</code></pre>
+
+<h3>合并参数说明</h3>
+
+<table>
+  <thead><tr><th><code>save_method</code></th><th>含义</th><th>产物大小（8B）</th></tr></thead>
+  <tbody>
+    <tr><td><code>"merged_16bit"</code></td>      <td>合并后 fp16 / bf16</td>            <td>16 GB</td></tr>
+    <tr><td><code>"merged_4bit_forced"</code></td><td>合并后再量化 4bit（精度略损）</td>  <td>5 GB</td></tr>
+    <tr><td><code>"lora"</code></td>              <td>只存 LoRA adapter</td>              <td>200 MB</td></tr>
+  </tbody>
+</table>
+
+<h3>用合并后模型推理</h3>
+
+<pre><code>from transformers import AutoModelForCausalLM, AutoTokenizer
+import torch
+
+tok = AutoTokenizer.from_pretrained("merged_16bit")
+model = AutoModelForCausalLM.from_pretrained(
+    "merged_16bit",
+    torch_dtype=torch.bfloat16,
+    device_map="auto",
+)
+# 不需要 Unsloth，原生 HF 就能跑</code></pre>
+
+<h3>vLLM serve</h3>
+
+<pre><code>vllm serve ./merged_16bit \
+  --tensor-parallel-size 1 \
+  --max-model-len 8192 \
+  --port 8000</code></pre>
+
+<h2 class="section"><span class="secnum">12.5</span>路径 C：GGUF 量化部署</h2>
+
+<p>GGUF 是 llama.cpp 的统一量化格式，<strong>Ollama / LM Studio / mobile 端</strong>都用它。
+Unsloth 一行导出：</p>
+
+<pre><code>model.save_pretrained_gguf(
+    "gguf_q4",
+    tokenizer,
+    quantization_method = "q4_k_m",
+)</code></pre>
+
+<p>底层流程（Unsloth 自动完成）：</p>
+
+<ol>
+  <li>把 4bit base + LoRA 合并成 fp16；</li>
+  <li>自动下载 / 编译 llama.cpp；</li>
+  <li>调 <code>convert_hf_to_gguf.py</code> 转 fp16 GGUF；</li>
+  <li>用 <code>llama-quantize</code> 量化到目标精度。</li>
+</ol>
+
+<h3>支持的量化方法</h3>
+
+<table>
+  <thead><tr><th>method</th><th>位数</th><th>精度 vs fp16</th><th>大小（8B）</th></tr></thead>
+  <tbody>
+    <tr><td><code>q8_0</code></td>      <td>8 bit</td>      <td>0.1%</td>      <td>8 GB</td></tr>
+    <tr><td><code>q6_k</code></td>      <td>6 bit</td>      <td>0.3%</td>      <td>6.5 GB</td></tr>
+    <tr><td><code>q5_k_m</code></td>    <td>5 bit</td>      <td>0.5%</td>      <td>5.5 GB</td></tr>
+    <tr><td><code>q4_k_m</code></td>    <td>4 bit</td>      <td>1%</td>        <td>5 GB</td></tr>
+    <tr><td><code>q4_0</code></td>      <td>4 bit (legacy)</td><td>2%</td>     <td>4.5 GB</td></tr>
+    <tr><td><code>q3_k_m</code></td>    <td>3 bit</td>      <td>3-5%</td>      <td>4 GB</td></tr>
+    <tr><td><code>q2_k</code></td>      <td>2 bit</td>      <td>10%+</td>      <td>3 GB</td></tr>
+  </tbody>
+</table>
+
+<p>推荐：</p>
+
+<ul>
+  <li><strong>q4_k_m</strong>：平衡精度 / 速度 / 大小，<strong>默认首选</strong>；</li>
+  <li><strong>q5_k_m</strong>：在意精度的话；</li>
+  <li><strong>q8_0</strong>：精度极致；</li>
+  <li><strong>q3_k_m / q2_k</strong>：手机 / 边缘设备。</li>
+</ul>
+
+<h3>一次出多份</h3>
+
+<pre><code>model.save_pretrained_gguf(
+    "gguf_multi",
+    tokenizer,
+    quantization_method = ["q4_k_m", "q5_k_m", "q8_0"],
+)
+# 会生成 3 个文件，分别对应三种精度</code></pre>
+
+<h2 class="section"><span class="secnum">12.6</span>Ollama 部署</h2>
+
+<p>第 10 章演示过。完整版 Modelfile（含 system prompt）：</p>
+
+<pre><code># Modelfile
+FROM ./gguf_q4/unsloth.Q4_K_M.gguf
+
+TEMPLATE """{{ if .System }}&lt;|start_header_id|&gt;system&lt;|end_header_id|&gt;
+
+{{ .System }}&lt;|eot_id|&gt;{{ end }}{{ if .Prompt }}&lt;|start_header_id|&gt;user&lt;|end_header_id|&gt;
+
+{{ .Prompt }}&lt;|eot_id|&gt;{{ end }}&lt;|start_header_id|&gt;assistant&lt;|end_header_id|&gt;
+
+{{ .Response }}&lt;|eot_id|&gt;"""
+
+SYSTEM """你是一个友好的中文 AI 助手。"""
+
+PARAMETER stop "&lt;|eot_id|&gt;"
+PARAMETER stop "&lt;|end_of_text|&gt;"
+PARAMETER stop "&lt;|start_header_id|&gt;"
+PARAMETER stop "&lt;|end_header_id|&gt;"
+PARAMETER temperature 0.7
+PARAMETER top_p 0.9
+PARAMETER num_ctx 4096</code></pre>
+
+<pre><code>ollama create my-llama3 -f Modelfile
+ollama run my-llama3
+ollama list
+ollama push my-llama3        # 推到 Ollama Hub</code></pre>
+
+<h2 class="section"><span class="secnum">12.7</span>llama.cpp 直接部署</h2>
+
+<p>不用 Ollama 也行，llama.cpp 自己有 server：</p>
+
+<pre><code>cd llama.cpp
+./build/bin/llama-server \
+  -m /path/to/gguf_q4/unsloth.Q4_K_M.gguf \
+  --port 8080 \
+  -c 4096 \
+  --chat-template llama3</code></pre>
+
+<p>会起一个 OpenAI 兼容的 HTTP server，curl 测试：</p>
+
+<pre><code>curl http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "default",
+    "messages": [{"role": "user", "content": "你好"}]
+  }'</code></pre>
+
+<h2 class="section"><span class="secnum">12.8</span>vLLM 部署（推荐用 merged_16bit）</h2>
+
+<pre><code>vllm serve ./merged_16bit \
+  --tensor-parallel-size 1 \
+  --gpu-memory-utilization 0.9 \
+  --max-model-len 8192 \
+  --port 8000</code></pre>
+
+<p>vLLM 比 llama.cpp <strong>吞吐高 5-10×</strong>（continuous batching + PagedAttention），但只支持 GPU 推理。
+单用户场景 llama.cpp 也够用；高并发 API 服务用 vLLM。</p>
+
+<h2 class="section"><span class="secnum">12.9</span>GPTQ / AWQ 量化（替代 GGUF）</h2>
+
+<p>vLLM 不支持 GGUF（截至 0.10），但支持 GPTQ / AWQ。从 Unsloth merged 模型转：</p>
+
+<pre><code># 用 AutoGPTQ
+from auto_gptq import AutoGPTQForCausalLM, BaseQuantizeConfig
+
+quantize_config = BaseQuantizeConfig(bits=4, group_size=128, desc_act=False)
+model = AutoGPTQForCausalLM.from_pretrained("./merged_16bit", quantize_config)
+model.quantize(calibration_data)
+model.save_quantized("./gptq_4bit")</code></pre>
+
+<p>或者用 AWQ：</p>
+
+<pre><code>from awq import AutoAWQForCausalLM
+
+model = AutoAWQForCausalLM.from_pretrained("./merged_16bit")
+model.quantize(tokenizer, quant_config={"q_group_size": 128, "w_bit": 4})
+model.save_quantized("./awq_4bit")
+
+# vLLM serve
+vllm serve ./awq_4bit --quantization awq --max-model-len 8192</code></pre>
+
+<h2 class="section"><span class="secnum">12.10</span>推送到 HuggingFace Hub</h2>
+
+<pre><code># 推 LoRA
+model.push_to_hub("yourname/llama3-zh-lora", token="hf_xxx")
+tokenizer.push_to_hub("yourname/llama3-zh-lora", token="hf_xxx")
+
+# 推合并后完整模型
+model.push_to_hub_merged(
+    "yourname/llama3-zh-chat",
+    tokenizer,
+    save_method="merged_16bit",
+    token="hf_xxx",
+)
+
+# 推 GGUF
+model.push_to_hub_gguf(
+    "yourname/llama3-zh-chat-gguf",
+    tokenizer,
+    quantization_method=["q4_k_m", "q8_0"],
+    token="hf_xxx",
+)</code></pre>
+
+<h2 class="section"><span class="secnum">12.11</span>导出体积 / 速度对照</h2>
+
+<p>Llama-3-8B 训完导出对比（4090 / 同一 chat 任务）：</p>
+
+<table>
+  <thead><tr><th>格式</th><th>体积</th><th>推理速度</th><th>典型用途</th></tr></thead>
+  <tbody>
+    <tr><td>LoRA only</td>              <td>200 MB</td>     <td>需要 base 在线</td>      <td>多 task 切换</td></tr>
+    <tr><td>merged_16bit</td>           <td>16 GB</td>      <td>50 tok/s（vLLM）</td>    <td>vLLM / TGI</td></tr>
+    <tr><td>merged_4bit_forced</td>     <td>5 GB</td>       <td>30 tok/s</td>           <td>显存紧</td></tr>
+    <tr><td>GGUF q8_0</td>              <td>8 GB</td>       <td>40 tok/s（llama.cpp）</td><td>本地 chat</td></tr>
+    <tr><td>GGUF q4_k_m</td>            <td>5 GB</td>       <td>50 tok/s</td>           <td>本地 chat（推荐）</td></tr>
+    <tr><td>GPTQ 4bit</td>              <td>5 GB</td>       <td>80 tok/s（vLLM）</td>    <td>vLLM 高并发</td></tr>
+    <tr><td>AWQ 4bit</td>               <td>5 GB</td>       <td>90 tok/s（vLLM）</td>    <td>vLLM 最快</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">12.12</span>导出清单</h2>
+
+<p>正式发布模型前的最小检查：</p>
+
+<ol>
+  <li>✅ <code>config.json</code> 有正确的 chat_template；</li>
+  <li>✅ <code>tokenizer.json</code> 完整复制；</li>
+  <li>✅ 不带 adapter 直接推理也对（merged 测试）；</li>
+  <li>✅ Modelfile 里的 stop tokens 写全（<code>&lt;|eot_id|&gt;</code> 等）；</li>
+  <li>✅ 跑一次评测对比 base 模型；</li>
+  <li>✅ <code>README.md</code> 说明训练数据、license、prompt 范例；</li>
+  <li>✅ 上 HF Hub 时打 tag（base / language / size）。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">12.13</span>这章带走的</h2>
+
+<ul>
+  <li>训完不能直接用，必须 merge 或导出 GGUF；</li>
+  <li>三条出口：纯 LoRA / merged HF / GGUF 量化；</li>
+  <li>GGUF q4_k_m 是部署到 Ollama / llama.cpp 的默认选择；</li>
+  <li>vLLM 高吞吐场景用 merged_16bit 或 AWQ；</li>
+  <li>Unsloth 一行 <code>save_pretrained_gguf</code> 包办下载 + 编译 + 转换 + 量化；</li>
+  <li>导出后<strong>必须验证</strong>不带 adapter 推理也对。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch11.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">常见错误</div>
+  </a>
+  <a class="next" href="ch13.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">源码导读：Triton kernel</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

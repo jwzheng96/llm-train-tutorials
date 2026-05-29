@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 6 章 · 训练算法 · ms-swift</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">ms-swift</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 swift sft</a></li>
+    <li><a data-num="04" href="ch04.html">ModelType / Template / Dataset</a></li>
+    <li><a data-num="05" href="ch05.html">命令行参数地图</a></li>
+    <li class="current"><a data-num="06" href="ch06.html">训练算法</a></li>
+    <li><a data-num="07" href="ch07.html">PEFT 全谱</a></li>
+    <li><a data-num="08" href="ch08.html">多模态</a></li>
+    <li><a data-num="09" href="ch09.html">Megatron 与多机</a></li>
+    <li><a data-num="10" href="ch10.html">推理与量化</a></li>
+    <li><a data-num="11" href="ch11.html">常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">阿里云 DSW / PAI 部署</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">ms-swift</a><span class="sep">›</span>第 6 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 06</div>
+  <h1>训练算法：SFT / DPO / KTO / GRPO</h1>
+  <div class="meta"><span>📌 commit <code>b58b1bd</code></span><span>swift sft / dpo / rlhf 三个入口</span></div>
+</div>
+
+<p class="lead">ms-swift 把 TRL 的所有算法包装成 CLI 命令。本章过一遍 SFT / DPO / KTO / GRPO / PPO 的命令和数据格式。</p>
+
+<h2 class="section"><span class="secnum">6.1</span>算法 CLI 一图表</h2>
+
+<table>
+  <thead><tr><th>算法</th><th>命令</th><th>对应底层</th></tr></thead>
+  <tbody>
+    <tr><td>SFT</td><td><code>swift sft</code></td><td>HF Trainer + ms-swift Trainer</td></tr>
+    <tr><td>DPO</td><td><code>swift rlhf --rlhf_type dpo</code></td><td>TRL DPOTrainer</td></tr>
+    <tr><td>KTO</td><td><code>swift rlhf --rlhf_type kto</code></td><td>TRL KTOTrainer</td></tr>
+    <tr><td>ORPO</td><td><code>swift rlhf --rlhf_type orpo</code></td><td>TRL ORPOTrainer</td></tr>
+    <tr><td>CPO</td><td><code>swift rlhf --rlhf_type cpo</code></td><td>TRL CPOTrainer</td></tr>
+    <tr><td>SimPO</td><td><code>swift rlhf --rlhf_type simpo</code></td><td>TRL DPOTrainer + simpo loss</td></tr>
+    <tr><td>RM</td><td><code>swift rlhf --rlhf_type rm</code></td><td>TRL RewardTrainer</td></tr>
+    <tr><td>PPO</td><td><code>swift rlhf --rlhf_type ppo</code></td><td>TRL PPOTrainer</td></tr>
+    <tr><td>GRPO</td><td><code>swift rlhf --rlhf_type grpo</code></td><td>TRL GRPOTrainer</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">6.2</span>DPO</h2>
+
+<pre><code>swift rlhf \
+    --rlhf_type dpo \
+    --model Qwen/Qwen2.5-7B-Instruct \
+    --dataset AI-ModelScope/orpo-dpo-mix-40k \
+    --train_type lora \
+    --num_train_epochs 1 \
+    --per_device_train_batch_size 1 --gradient_accumulation_steps 16 \
+    --learning_rate 5e-6 \
+    --beta 0.1 \
+    --max_length 2048 \
+    --torch_dtype bfloat16 \
+    --deepspeed default-zero2</code></pre>
+
+<p>数据集要求：列 <code>chosen</code> 和 <code>rejected</code>（messages 风格）。</p>
+
+<h2 class="section"><span class="secnum">6.3</span>KTO</h2>
+
+<pre><code>swift rlhf \
+    --rlhf_type kto \
+    --model Qwen/Qwen2.5-7B-Instruct \
+    --dataset trl-lib/kto-mix-15k \
+    --train_type lora \
+    --desirable_weight 1.0 \
+    --undesirable_weight 1.0 \
+    --beta 0.1</code></pre>
+
+<p>KTO 数据只需要 <code>label: bool</code>（thumbs up/down），不要 pair。</p>
+
+<h2 class="section"><span class="secnum">6.4</span>GRPO（R1 风格）</h2>
+
+<pre><code>swift rlhf \
+    --rlhf_type grpo \
+    --model Qwen/Qwen2.5-7B-Instruct \
+    --dataset AI-ModelScope/MATH-lighteval \
+    --train_type lora \
+    --num_generations 8 \
+    --max_completion_length 1024 \
+    --reward_funcs accuracy format \      # ★ 内置 reward fn
+    --use_vllm true \
+    --vllm_gpu_memory_utilization 0.3 \
+    --beta 0.04 \
+    --learning_rate 1e-6 \
+    --deepspeed default-zero2</code></pre>
+
+<p>ms-swift 内置常用 reward function（数学正确性 / 格式 / 长度），不用自己写代码。</p>
+
+<h2 class="section"><span class="secnum">6.5</span>RM 训练</h2>
+
+<pre><code>swift rlhf \
+    --rlhf_type rm \
+    --model Qwen/Qwen2.5-7B-Instruct \
+    --dataset AI-ModelScope/llama-3-magpie-pro-300k-filtered \
+    --train_type full \
+    --num_train_epochs 1 \
+    --learning_rate 5e-6 \
+    --max_length 4096</code></pre>
+
+<h2 class="section"><span class="secnum">6.6</span>PPO（4 模型）</h2>
+
+<pre><code>swift rlhf \
+    --rlhf_type ppo \
+    --model ./sft_output \
+    --reward_model ./rm_output \
+    --dataset AI-ModelScope/some_prompt_only_dataset \
+    --train_type lora \
+    --num_ppo_epochs 4 \
+    --response_length 512 \
+    --kl_coef 0.05 \
+    --use_vllm true</code></pre>
+
+<h2 class="section"><span class="secnum">6.7</span>选择决策表</h2>
+
+<table>
+  <thead><tr><th>场景</th><th>选</th></tr></thead>
+  <tbody>
+    <tr><td>有 SFT 数据 → 调指令跟随</td><td>SFT</td></tr>
+    <tr><td>有偏好对 → 改善质量</td><td>DPO</td></tr>
+    <tr><td>只有 thumbs up/down → 学正例</td><td>KTO</td></tr>
+    <tr><td>跳过 SFT、直接对齐</td><td>ORPO / CPO</td></tr>
+    <tr><td>追极致 + 有 RM</td><td>PPO</td></tr>
+    <tr><td>追推理能力（数学 / 代码）</td><td>GRPO</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">6.8</span>常见踩坑</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>DPO loss 不降</td><td>lr 太大；DPO 该用 5e-6</td></tr>
+    <tr><td>GRPO advantage NaN</td><td>group 内 reward 全一致；提高 sampling temperature</td></tr>
+    <tr><td>KTO 训练严重偏向 desirable</td><td>调小 desirable_weight 或调大 undesirable_weight</td></tr>
+    <tr><td>RM accuracy 一直 ~0.5</td><td>数据 chosen/rejected 搞反，或 SFT base 太弱</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">6.9</span>RLHF 9 算法对应的 Trainer 与 TRL 关系</h2>
+
+<p>v4 把 RLHF trainer 拆到 <code>swift/rlhf_trainers/</code>，9 种算法各一文件。所有都"继承 TRL + swift mixin"，但深度不一样：</p>
+
+<table>
+  <thead><tr><th style="width:160px">rlhf_type</th><th>swift 类</th><th>TRL 父类</th><th>swift 改了什么</th></tr></thead>
+  <tbody>
+    <tr><td><code>dpo</code></td>     <td><code>DPOTrainer</code>（dpo_trainer.py）</td>     <td><code>trl.DPOTrainer</code></td>     <td>PEFT 兼容、loss capping、label smoothing</td></tr>
+    <tr><td><code>kto</code></td>      <td><code>KTOTrainer</code></td>                      <td><code>trl.KTOTrainer</code></td>     <td>SwiftMixin + seq parallel</td></tr>
+    <tr><td><code>orpo / cpo</code></td><td>同上独立 trainer</td>                              <td><code>trl.ORPOTrainer / CPOTrainer</code></td><td>同上轻量 mixin</td></tr>
+    <tr><td><code>rm</code></td>       <td><code>RewardTrainer</code></td>                    <td><code>trl.RewardTrainer</code></td>  <td>margin loss / center_rewards</td></tr>
+    <tr><td><code>ppo</code></td>      <td><code>PPOTrainer</code></td>                       <td><code>trl.PPOTrainer</code></td>     <td>仅薄包装</td></tr>
+    <tr><td><code>grpo</code></td>      <td><code>GRPOTrainer</code></td>                     <td><code>trl.GRPOTrainer</code></td>    <td><strong>重度定制 ~1400 行</strong>：vLLM rollout / 多 reward / seq parallel</td></tr>
+    <tr><td><code>gkd</code></td>      <td><code>GKDTrainer</code></td>                       <td>独立（不走 TRL）</td>                  <td>支持本地 / 远程 teacher（vLLM 或 swift deploy）</td></tr>
+  </tbody>
+</table>
+
+<p>所有 trainer 共享 <code>RLHFTrainerMixin</code>（<code>rlhf_mixin.py:19–183</code>）：</p>
+
+<ul>
+  <li><code>concatenated_forward</code> patching（chosen/rejected 一次性 forward）；</li>
+  <li>dropout 关闭（推理稳定）；</li>
+  <li><code>get_per_token_logps</code> with sequence parallel 支持；</li>
+  <li><code>prepare_deepspeed</code>（ref model 走 ZeRO inference）。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">6.10</span>GRPO 算法变种 6 个</h2>
+
+<p>ms-swift v4 的"GRPO"实际是一个统一 trainer + 6 个算法变种（通过 <code>--algorithm</code> 或 <code>--loss_type</code> 切换）。READMEY 标注的支持矩阵：</p>
+
+<table>
+  <thead><tr><th style="width:160px">算法</th><th>论文 / 论点</th><th>关键 flag</th></tr></thead>
+  <tbody>
+    <tr><td><code>GRPO</code>（默认）</td>     <td>DeepSeek 原版</td>                                                       <td>—</td></tr>
+    <tr><td><code>DAPO</code></td>             <td>动态采样 + 非对称 clip + token-level loss + 滤除全对/全错 group</td>      <td><code>--dynamic_sample true</code>，<code>--clip_higher 0.27</code></td></tr>
+    <tr><td><code>GSPO</code></td>             <td>序列级 importance sampling × token-level ratio（TRL ch06.8 详）</td>     <td><code>--loss_type gspo</code></td></tr>
+    <tr><td><code>SAPO</code></td>             <td>sigmoid soft-clip（arXiv:2511.20347）</td>                                <td><code>--loss_type sapo</code></td></tr>
+    <tr><td><code>CISPO</code></td>             <td>Clipped IS PPO，rollout IS 直接进 ratio</td>                                <td><code>--loss_type cispo</code></td></tr>
+    <tr><td><code>CHORD</code></td>             <td>2025-09 swift 自家训练算法，结合多种策略</td>                                <td><code>--algorithm chord</code></td></tr>
+    <tr><td><code>RLOO</code> / <code>REINFORCE++</code></td><td>无 critic 路径（与 verl / OpenRLHF 互通）</td>                  <td><code>--rlhf_type rloo / reinforce</code></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">6.11</span>多 reward 源 + 权重（swift 独门）</h2>
+
+<p>swift 的 GRPO 比 TRL 原版多了"reward 加权聚合"。看 <code>rlhf_args.py:138–142</code> 的字段：</p>
+
+<pre><code>swift rlhf --rlhf_type grpo \
+    --reward_funcs accuracy format external_rm \
+    --reward_weights 1.0 0.2 0.5 \
+    --external_plugins /my/reward_plugin.py</code></pre>
+
+<p>背后 <code>swift/rewards/</code> 提供：</p>
+
+<ul>
+  <li><code>ORM</code>（同步）/ <code>AsyncORM</code>（异步，用于 HTTP / API）/ <code>PRM</code>（过程奖励，step 级）三个基类（<code>orm.py</code> / <code>prm.py</code>）；</li>
+  <li>内置 <code>MathAccuracy</code>（math_verify）、format reward 等；</li>
+  <li>插件路径：<code>--external_plugins my.py</code> 加载用户的 ORM 子类。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">6.12</span>这章你需要带走的</h2>
+<ul>
+  <li>ms-swift 的 RLHF 入口是 <code>swift rlhf --rlhf_type ...</code>；</li>
+  <li>9 种算法都包装好了，底层多调 TRL；</li>
+  <li>GRPO 自带几个内置 reward function（accuracy / format / length）；</li>
+  <li>PPO 要先训 RM 再训。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch05.html"><div class="direction">← 上一章</div><div class="title">命令行参数地图</div></a>
+  <a class="next" href="ch07.html"><div class="direction">下一章 →</div><div class="title">PEFT 全谱</div></a>
+</div>
+</main></div></body></html>

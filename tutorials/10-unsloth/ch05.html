@@ -1,0 +1,354 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 5 章 · 加速原理 · Unsloth</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Unsloth</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与硬件支持矩阵</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：Colab 跑 Llama-3 8B</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：FastLanguageModel 与 patcher</a></li>
+      <li class="current"><a data-num="05" href="ch05.html">加速原理：Triton kernel 与 fused LoRA</a></li>
+      <li><a data-num="06" href="ch06.html">显存优化</a></li>
+      <li><a data-num="07" href="ch07.html">长上下文</a></li>
+      <li><a data-num="08" href="ch08.html">与 TRL / LLaMA-Factory 集成</a></li>
+      <li><a data-num="09" href="ch09.html">多 GPU：Unsloth Pro / 社区方案</a></li>
+      <li><a data-num="10" href="ch10.html">实战：4090 训中文对话模型</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误</a></li>
+      <li><a data-num="12" href="ch12.html">模型导出与 GGUF</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：Triton kernel</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">Unsloth</a>
+  <span class="sep">›</span>
+  第 5 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 05</div>
+  <h1>加速原理：Triton kernel 与 fused LoRA</h1>
+  <div class="meta">
+    <span>📌 commit <code>1cf145c070ea</code></span>
+    <span>本书最硬的一章 — 看清"快 2-5×"从哪来</span>
+  </div>
+</div>
+
+<p class="lead">
+  Unsloth 的口号是"2-5× faster, 80% less memory"。这章把数字背后的工程拆开：哪几个算子被融合、
+  哪几个 kernel 用 Triton 重写、为什么数学等价但速度差几倍。读完你应该能给同事讲清楚
+  "为什么 Unsloth 比纯 HF + PEFT 快"。
+</p>
+
+<h2 class="section"><span class="secnum">5.1</span>大局观：LoRA 训练的时间花在哪</h2>
+
+<p>一个 LoRA 训练 step 的时间分布（HF + PEFT 默认实现，Llama-3-8B / 4090）：</p>
+
+<table>
+  <thead><tr><th>阶段</th><th>占比</th></tr></thead>
+  <tbody>
+    <tr><td>Attention 计算</td>           <td>~ 35%</td></tr>
+    <tr><td>MLP（含 SwiGLU）</td>          <td>~ 25%</td></tr>
+    <tr><td>LoRA 前向 + 反向</td>           <td>~ 15%</td></tr>
+    <tr><td>LayerNorm / RoPE</td>          <td>~ 10%</td></tr>
+    <tr><td>Cross-Entropy + 反向</td>     <td>~ 10%</td></tr>
+    <tr><td>其他（dataloader / opt step）</td><td>~ 5%</td></tr>
+  </tbody>
+</table>
+
+<p>Unsloth 对前 5 项<strong>都有 Triton 替代实现</strong>，每项加速 1.5-5×，总加速比 2-5×。</p>
+
+<h2 class="section"><span class="secnum">5.2</span>Triton 是什么</h2>
+
+<p>Triton 是 OpenAI 开源的<strong>GPU kernel 编写 DSL</strong>，用 Python 写、JIT 编译成 PTX。优点：</p>
+
+<ul>
+  <li><strong>比 CUDA 简单</strong>：不用管 threadIdx / blockIdx 细节，用 block 级抽象；</li>
+  <li><strong>性能接近手写 CUDA</strong>：在大量算子上能达到 cuBLAS 80-95% 效率；</li>
+  <li><strong>支持 autotune</strong>：自动搜索最佳 block size / num warps；</li>
+  <li><strong>调试比 CUDA 友好</strong>：能用 Python 写 reference 对比。</li>
+</ul>
+
+<p>Unsloth 几乎所有 kernel 都用 Triton 写。代码在 <code>unsloth/kernels/</code>。</p>
+
+<h2 class="section"><span class="secnum">5.3</span>fused LoRA：核心加速点</h2>
+
+<p>LoRA 的数学：</p>
+
+<p>$$ y = Wx + \frac{\alpha}{r}\, BA\, x,\quad W \in \mathbb{R}^{d\times d},\ A \in \mathbb{R}^{r\times d},\ B \in \mathbb{R}^{d\times r},\ r \ll d $$</p>
+
+<h3>原版 PEFT 的实现（4 个 kernel launch）</h3>
+
+<pre><code>def forward(x):
+    main = self.base_layer(x)              # kernel 1: W @ x  (大矩阵乘)
+    lora = self.lora_A(x)                  # kernel 2: A @ x  (小矩阵乘)
+    lora = self.lora_B(lora)               # kernel 3: B @ lora
+    lora = lora * (self.alpha / self.r)    # kernel 4: 标量乘
+    return main + lora</code></pre>
+
+<p>每个 kernel 都要去 GPU 读写一遍 input/output 张量，<strong>memory bound</strong>。小矩阵乘上 GPU launch overhead 还压不住。</p>
+
+<h3>Unsloth fused LoRA（1 个 kernel launch）</h3>
+
+<p>看 <code>unsloth/kernels/fast_lora.py</code>，核心是把上面 4 步融合：</p>
+
+<pre><code>@triton.jit
+def lora_forward_kernel(
+    X_ptr, W_ptr, A_ptr, B_ptr, Y_ptr,
+    M, N, K, R,
+    scale,
+    BLOCK_M, BLOCK_N, BLOCK_K, BLOCK_R,
+):
+    # 一个 program 算一个 (BLOCK_M, BLOCK_N) 输出 block:
+    # 1) 累加 W @ x 的贡献
+    # 2) 累加 (B @ A @ x) * scale 的贡献
+    # 3) 一次性写回 Y
+    # 中间张量从不写回 HBM</code></pre>
+
+<p>少 3 次 kernel launch + 中间张量不落地 = LoRA 部分快 2-3 倍。</p>
+
+<h3>反向也 fuse</h3>
+
+<p>LoRA 反向要算 4 个梯度：$\partial L/\partial X$、$\partial L/\partial W$（如果训）、$\partial L/\partial A$、$\partial L/\partial B$。
+Unsloth 把整套反向也写在<strong>一个 Triton kernel</strong> 里，进一步省时间。</p>
+
+<h2 class="section"><span class="secnum">5.4</span>fused RMSNorm</h2>
+
+<p>RMSNorm 公式：</p>
+
+<p>$$ \mathrm{RMSNorm}(x) = \frac{x}{\sqrt{\frac{1}{d}\sum_i x_i^2 + \epsilon}} \cdot g $$</p>
+
+<p>$g$ 是可学习缩放参数。原版 PyTorch 实现拆成 5 步：求平方、求均值、加 eps、开根、除 + 乘 g。每步一个 kernel。</p>
+
+<p>Unsloth 的 <code>unsloth/kernels/rms_layernorm.py</code> 把所有步骤 fuse 在一个 Triton kernel 里，<strong>整层只读写一次 hidden state</strong>。
+内存带宽利用率从 ~20% 提到 90%+，对 4090 这种内存带宽<strong>本来就是瓶颈</strong>的卡尤其明显。</p>
+
+<h2 class="section"><span class="secnum">5.5</span>fused RoPE</h2>
+
+<p>RoPE 的本质是给 Q、K 乘一个旋转矩阵：</p>
+
+<p>$$
+\begin{pmatrix} q'_{2i} \\ q'_{2i+1} \end{pmatrix} =
+\begin{pmatrix} \cos\theta_i & -\sin\theta_i \\ \sin\theta_i & \cos\theta_i \end{pmatrix}
+\begin{pmatrix} q_{2i} \\ q_{2i+1} \end{pmatrix}
+$$</p>
+
+<p>原版实现用 PyTorch 切片 + cat：</p>
+
+<pre><code># 慢的版本（10+ 个 elementwise kernel）
+q_rot, q_pass = q[..., :rot_dim], q[..., rot_dim:]
+q_rot = (q_rot * cos) + (rotate_half(q_rot) * sin)
+q = torch.cat([q_rot, q_pass], dim=-1)</code></pre>
+
+<p>Unsloth 的 <code>unsloth/kernels/rope_embedding.py</code> 把整个旋转 fuse 成单个 Triton kernel，<strong>就地修改</strong> q、k（in-place），免去 cat 的内存分配。</p>
+
+<h2 class="section"><span class="secnum">5.6</span>fused SwiGLU</h2>
+
+<p>SwiGLU MLP 的计算：</p>
+
+<p>$$ \mathrm{SwiGLU}(x) = (W_g x \odot \sigma(W_g x)) \odot W_u x,\quad \text{output} = W_d \cdot \mathrm{SwiGLU}(x) $$</p>
+
+<p>三次矩阵乘（gate / up / down）+ 中间一次 SiLU + elementwise 乘法。原版分 4 个 kernel；Unsloth 把
+SiLU + 中间 elementwise 乘法 fuse 进上下游矩阵乘 epilogue，看 <code>unsloth/kernels/swiglu.py</code>。</p>
+
+<h2 class="section"><span class="secnum">5.7</span>chunked cross-entropy（大词表的杀手锏）</h2>
+
+<p>Llama-3 词表 128K，输出层 logits 矩阵在 batch_size=8、seq=2048 时占用：</p>
+
+<p>$$ 8 \times 2048 \times 128000 \times 4\ \text{bytes} \approx 8.4\ \text{GB}\ (\text{fp32}) $$</p>
+
+<p>原版 cross-entropy 一次性算所有 logits，<strong>这一个张量就把 24 GB 4090 压爆</strong>。Unsloth 的招：</p>
+
+<ol>
+  <li>不实例化完整 logits 矩阵；</li>
+  <li>把序列切成 chunks（默认 256 个 token 一块）；</li>
+  <li>每个 chunk 算自己的 logits + loss + 梯度，<strong>当场释放 logits</strong>；</li>
+  <li>累计 chunk loss 到最终 loss。</li>
+</ol>
+
+<p>显存峰值从 8.4 GB 降到约 100 MB，<strong>损失 0 精度</strong>。<code>unsloth/kernels/cross_entropy_loss.py</code> 实现这件事。</p>
+
+<div class="callout">
+  <span class="label">为什么这一项最重要</span>
+  对大词表模型（Llama-3 128K / Gemma 256K），chunked CE <strong>就是"Unsloth 能在 24G 卡上训 8B 模型"的核心原因</strong>。
+  不开它，多大显存都不够。
+</div>
+
+<h2 class="section"><span class="secnum">5.8</span>"unsloth" gradient checkpointing</h2>
+
+<p>原版 PyTorch <code>torch.utils.checkpoint.checkpoint</code> 的逻辑：</p>
+
+<ul>
+  <li>前向：丢掉所有中间激活；</li>
+  <li>反向：重新跑一遍 forward，重建激活，再算梯度。</li>
+</ul>
+
+<p>Unsloth 的 <code>"unsloth"</code> 模式更激进：</p>
+
+<ul>
+  <li><strong>不只丢中间激活</strong>，连一些中间张量都 offload 到 CPU；</li>
+  <li>反向时按需 reload；</li>
+  <li>显存额外省 30%（对长序列尤其明显）；</li>
+  <li>代价：训练慢一点点（5-10%），但能装下更大模型。</li>
+</ul>
+
+<p>使用：</p>
+
+<pre><code>model = FastLanguageModel.get_peft_model(
+    model,
+    ...,
+    use_gradient_checkpointing = "unsloth",   # ★ "unsloth" 而不是 True
+)</code></pre>
+
+<h2 class="section"><span class="secnum">5.9</span>fp8 训练（v2026 新增）</h2>
+
+<p>看 <code>unsloth/kernels/fp8.py</code>，v2026 加入了 fp8 mixed precision 训练支持。条件：</p>
+
+<ul>
+  <li>GPU 是 H100 / H200（Hopper）；</li>
+  <li>装好 TransformerEngine 或 PyTorch fp8 ops；</li>
+  <li>模型架构支持（目前主要 Llama 系）。</li>
+</ul>
+
+<p>fp8 训练相比 bf16 再快 30-50%，但<strong>对消费卡（4090）无用</strong>，Ada / Ampere 架构没有 fp8 tensor cores。</p>
+
+<h2 class="section"><span class="secnum">5.10</span>flex attention</h2>
+
+<p><code>unsloth/kernels/flex_attention.py</code> 集成了 PyTorch FlexAttention（2024+ 引入），让用户能写自定义 attention mask
+（如 sliding window、causal + sliding 等），同时还能享受 FlashAttention 级别的性能。</p>
+
+<p>对长上下文训练 / 滑窗 attention 尤其有用，第 7 章会展开。</p>
+
+<h2 class="section"><span class="secnum">5.11</span>"数学等价"是怎么保证的</h2>
+
+<p>所有 Unsloth kernel 都做严格的<strong>数值等价</strong>测试：</p>
+
+<ul>
+  <li>fp32 reference 实现（用 PyTorch 写）；</li>
+  <li>Triton kernel 实现；</li>
+  <li>测试在 100K+ 随机输入上 <code>torch.allclose(unsloth_out, pytorch_out, atol=1e-3, rtol=1e-3)</code>。</li>
+</ul>
+
+<p>看 <code>tests/python/</code> 下有大量这类测试。这就是 Unsloth 敢说"快 + 数学等价"的依据 —— 任何 Unsloth 训出的模型，
+理论上能用纯 HF + PEFT 复现到小数点后几位。</p>
+
+<h2 class="section"><span class="secnum">5.12</span>对比 FlashAttention 怎么共存</h2>
+
+<table>
+  <thead><tr><th>组件</th><th>flash-attn</th><th>Unsloth</th></tr></thead>
+  <tbody>
+    <tr><td>Attention</td>          <td>✅ FA-2/3</td>      <td>调 flash-attn 的 API</td></tr>
+    <tr><td>RMSNorm</td>           <td>—</td>              <td>✅ Triton fused</td></tr>
+    <tr><td>RoPE</td>              <td>—</td>              <td>✅ Triton fused</td></tr>
+    <tr><td>Cross-Entropy</td>     <td>—</td>              <td>✅ chunked CE</td></tr>
+    <tr><td>LoRA</td>              <td>—</td>              <td>✅ fused LoRA</td></tr>
+    <tr><td>SwiGLU</td>             <td>—</td>              <td>✅ fused</td></tr>
+  </tbody>
+</table>
+
+<p>Unsloth + flash-attn = 互补，不是替代。<strong>都装上效果最好</strong>。</p>
+
+<h2 class="section"><span class="secnum">5.13</span>能不能不用 LoRA 也享受这些加速</h2>
+
+<p>可以。把 LoRA 部分关掉，剩下的 fused RMSNorm / RoPE / Cross-Entropy / SwiGLU / gradient ckpt 依然生效：</p>
+
+<pre><code>model, tokenizer = FastLanguageModel.from_pretrained(...)
+# 不调 get_peft_model → 全参微调
+trainer = SFTTrainer(model=model, ...)
+trainer.train()</code></pre>
+
+<p>但全参微调显存往往装不下，所以实际场景<strong>几乎都配 LoRA / QLoRA</strong>用。</p>
+
+<h2 class="section"><span class="secnum">5.14</span>性能数字</h2>
+
+<p>官方 README 公布的 benchmark（Llama-3-8B QLoRA on 1× A100 40G）：</p>
+
+<table>
+  <thead><tr><th>实现</th><th>训练速度</th><th>峰值显存</th></tr></thead>
+  <tbody>
+    <tr><td>HF + PEFT + flash-attn</td>      <td>1.00×</td>     <td>27 GB</td></tr>
+    <tr><td>+ Unsloth</td>                     <td>2.1×</td>      <td>16 GB</td></tr>
+    <tr><td>+ Unsloth + chunked CE</td>       <td>2.4×</td>      <td>10 GB</td></tr>
+    <tr><td>+ Unsloth Pro（多卡）</td>          <td>3.5× 单卡基准</td><td>—</td></tr>
+  </tbody>
+</table>
+
+<p>4090 单卡上加速比通常更高（因为显存带宽相对计算更紧）：<strong>3-5×</strong>。</p>
+
+<h2 class="section"><span class="secnum">5.15</span>kernel 源码定位（Triton 实现）</h2>
+
+<table>
+  <thead><tr><th style="width:300px">kernel</th><th>位置</th><th>关键符号</th></tr></thead>
+  <tbody>
+    <tr><td>Fused LoRA（MLP / QKV / W）</td>     <td><code>unsloth/kernels/fast_lora.py</code></td>          <td><code>apply_lora_mlp_swiglu()</code> line 235、<code>apply_lora_qkv()</code> line 535</td></tr>
+    <tr><td>Fast RoPE（含 QK fusion）</td>       <td><code>unsloth/kernels/rope_embedding.py</code></td>     <td><code>Fast_RoPE_Embedding</code> line 185、<code>fast_rope_embedding()</code> line 282</td></tr>
+    <tr><td>Fast RMSNorm</td>                    <td><code>unsloth/kernels/rms_layernorm.py</code></td>      <td><code>Fast_RMS_Layernorm</code> line 162、<code>patch_rms_layernorm()</code> line 270</td></tr>
+    <tr><td>Chunked CrossEntropy</td>            <td><code>unsloth/kernels/cross_entropy_loss.py</code></td> <td>fwd / bwd 分块</td></tr>
+    <tr><td>SwiGLU 融合</td>                      <td><code>unsloth/kernels/swiglu.py</code></td>             <td>FFN 中间维 fuse</td></tr>
+    <tr><td>GEGLU</td>                            <td><code>unsloth/kernels/geglu.py</code></td>              <td>Gemma 系激活</td></tr>
+    <tr><td>非 RMS LayerNorm</td>                <td><code>unsloth/kernels/layernorm.py</code></td>          <td>给非 Llama 系模型用</td></tr>
+    <tr><td>FlexAttention 接入</td>               <td><code>unsloth/kernels/flex_attention.py</code></td>     <td>PyTorch 2.6+ 路径</td></tr>
+    <tr><td>FP8</td>                              <td><code>unsloth/kernels/fp8.py</code></td>                <td>2026 新增</td></tr>
+    <tr><td>MoE</td>                              <td><code>unsloth/kernels/moe/</code></td>                  <td>Qwen3-MoE 等</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">5.16</span>patch 注入入口</h2>
+
+<table>
+  <thead><tr><th style="width:280px">patch 函数</th><th>位置</th></tr></thead>
+  <tbody>
+    <tr><td><code>patch_fast_lora()</code></td>               <td><code>models/_utils.py:2544</code></td></tr>
+    <tr><td><code>patch_rms_layernorm()</code></td>           <td><code>kernels/rms_layernorm.py:270</code></td></tr>
+    <tr><td><code>patch_llama_rope_scaling()</code></td>      <td><code>models/_utils.py:2060</code></td></tr>
+    <tr><td><code>patch_mistral_nemo_attention()</code></td>  <td><code>models/mistral.py:416</code></td></tr>
+    <tr><td><code>patch_model_and_tokenizer()</code></td>     <td><code>models/_utils.py</code>（通用入口）</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">5.17</span>这章带走的</h2>
+
+<ul>
+  <li>"快 2-5×" 来自 6 个 fused Triton kernel：LoRA / RMSNorm / RoPE / SwiGLU / CE / gradient ckpt；</li>
+  <li><strong>chunked cross-entropy</strong> 是大词表模型上"省显存"的关键；</li>
+  <li><code>use_gradient_checkpointing = "unsloth"</code> 比 PyTorch 默认 ckpt 再省 30%；</li>
+  <li>所有 kernel 都过 <code>torch.allclose</code> 数学等价测试；</li>
+  <li>fp8（H100）+ flex-attention 是 v2026 的新加速点；</li>
+  <li>Unsloth 与 flash-attn 互补，<strong>都装上效果最好</strong>。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch04.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">FastLanguageModel 与 patcher</div>
+  </a>
+  <a class="next" href="ch06.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">显存优化</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

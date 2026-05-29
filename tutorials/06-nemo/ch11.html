@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 11 章 · 调试与调优 · NeMo</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">NeMo</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装：Docker 是首选</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手</a></li>
+    <li><a data-num="04" href="ch04.html">NeMo Megatron 与 Megatron-Core</a></li>
+    <li><a data-num="05" href="ch05.html">Hydra 配置系统</a></li>
+    <li><a data-num="06" href="ch06.html">数据准备</a></li>
+    <li><a data-num="07" href="ch07.html">PEFT in NeMo</a></li>
+    <li><a data-num="08" href="ch08.html">NeMo Aligner</a></li>
+    <li><a data-num="09" href="ch09.html">多模态</a></li>
+    <li><a data-num="10" href="ch10.html">TensorRT-LLM 集成</a></li>
+    <li class="current"><a data-num="11" href="ch11.html">调试与调优</a></li>
+    <li><a data-num="12" href="ch12.html">Checkpoint 转换</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">NeMo</a><span class="sep">›</span>第 11 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 11</div>
+  <h1>调试与调优</h1>
+  <div class="meta"><span>📌 commit <code>2ea3e0f</code></span><span>NeMo 大模型训练常见错误</span></div>
+</div>
+
+<p class="lead">NeMo 训练栈深、配置项多，常见错误也多。本章按"启动 / OOM / NaN / 性能 / 多机"五类列高频问题。</p>
+
+<h2 class="section"><span class="secnum">11.1</span>启动类</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>"No module named megatron"</td><td><code>pip install megatron-core</code> 或用 NGC 镜像</td></tr>
+    <tr><td>Apex 没装</td><td>用 NGC 镜像，别本地编译</td></tr>
+    <tr><td>tp_size × pp_size 不能整除 num_gpus</td><td>调整 TP/PP 或 GPU 数</td></tr>
+    <tr><td>tokenizer 找不到</td><td>看 model.tokenizer.model_path 是否存在</td></tr>
+    <tr><td>checkpoint 找不到</td><td><code>restore_from_path</code> 路径错；或不该用 restore，该用 <code>resume</code></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.2</span>OOM</h2>
+
+<table>
+  <thead><tr><th>位置</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>第 0 step OOM</td><td>降 micro_batch_size；加 TP；开 activation_checkpointing</td></tr>
+    <tr><td>第 N step OOM</td><td>显存碎片化；开 <code>PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True</code></td></tr>
+    <tr><td>val OOM</td><td>val batch size 通常 = train，可单独设 val_micro_batch_size</td></tr>
+    <tr><td>save 时 OOM</td><td>distributed save 不应 OOM；用 <code>save_optim_on_train_end=False</code> 跳过 optim</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.3</span>NaN / loss spike</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>0-1 step NaN</td><td>用 bf16 而非 fp16；或降 init_method_std</td></tr>
+    <tr><td>中途 NaN</td><td>lr 太大；grad_clip 没设；查异常 batch</td></tr>
+    <tr><td>FP8 训练 NaN</td><td>降 fp8_margin（默认 0）；或退到 bf16 验证</td></tr>
+    <tr><td>loss spike 后恢复</td><td>正常；持续 spike 才有问题</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.4</span>性能问题</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>GPU 利用率低</td><td>开 <code>nvidia-smi dmon -s ucp</code> 看是 idle 还是等通信</td></tr>
+    <tr><td>第一步特别慢</td><td>JIT compile + indexed dataset 第一次扫描；warmup 跳过</td></tr>
+    <tr><td>tp_size=8 比 tp_size=4 还慢</td><td>跨 NVLink 拓扑；尽量在 NVLink 域内 TP</td></tr>
+    <tr><td>PP 气泡大</td><td>num_microbatches ≥ 4 × pp_size；开 interleaved</td></tr>
+    <tr><td>MFU 低于 40%</td><td>缺 flash-attn / fused norm / FP8；逐个验证</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.5</span>多机问题</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>多机比单机慢得多</td><td>没用 IB；NCCL 走 socket fallback 慢 10×</td></tr>
+    <tr><td>NCCL init 卡死</td><td>查 <code>NCCL_SOCKET_IFNAME</code>；防火墙开端口</td></tr>
+    <tr><td>Slurm 启动失败</td><td><code>srun</code> vs <code>sbatch</code> 区别；NCCL 环境变量要 export</td></tr>
+    <tr><td>多机加载 ckpt 慢</td><td>分布式 save/load；用 <code>distributed_checkpoint_loading=True</code></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.6</span>调试技巧</h2>
+
+<pre><code># 1) 开 verbose
+export NEMO_LOG_LEVEL=DEBUG
+export NCCL_DEBUG=INFO
+export TORCH_DISTRIBUTED_DEBUG=DETAIL
+
+# 2) 先用小模型 + 单机跑通
+trainer.devices=2 model.num_layers=4 model.hidden_size=512
+
+# 3) 用 nemo run --dryrun 检查 recipe
+nemo_run.run(recipe, executor=run.LocalExecutor(), dryrun=True)
+
+# 4) tensorboard 实时看 loss / grad-norm
+tensorboard --logdir ./pretrain_out/tb_logs</code></pre>
+
+<h2 class="section"><span class="secnum">11.7</span>性能调优清单</h2>
+
+<ol>
+  <li>开 <code>model.use_flash_attention=True</code>；</li>
+  <li>开 <code>model.fp8=True</code>（H100/H200）；</li>
+  <li>开 <code>model.activation_checkpointing=selective</code>（不是 full）；</li>
+  <li>选 TP 时优先 NVLink 域；</li>
+  <li>PP 时 micro_batch 数 ≥ 4 × pp_size；</li>
+  <li>开 sequence_parallel + tp_comm_overlap；</li>
+  <li>开 distributed_fused_adam（默认）；</li>
+  <li>data loader prefetch_factor ≥ 4。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">11.8</span>这章你需要带走的</h2>
+<ul>
+  <li>NeMo 大多数装机和启动问题：用 NGC 镜像可解决；</li>
+  <li>NaN 优先用 bf16 而非 fp16；FP8 时降 fp8_margin；</li>
+  <li>性能不达标先开 flash_attn + activation_ckpt selective；</li>
+  <li>多机必用 IB；NCCL 不该走 socket 后退；</li>
+  <li>开 verbose 时三联：<code>NCCL_DEBUG=INFO + TORCH_DISTRIBUTED_DEBUG=DETAIL + NEMO_LOG_LEVEL=DEBUG</code>。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch10.html"><div class="direction">← 上一章</div><div class="title">TensorRT-LLM 集成</div></a>
+  <a class="next" href="ch12.html"><div class="direction">下一章 →</div><div class="title">Checkpoint 转换</div></a>
+</div>
+</main></div></body></html>

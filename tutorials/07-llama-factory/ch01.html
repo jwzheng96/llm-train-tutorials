@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 1 章 · 项目背景与定位 · LLaMA-Factory</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">LLaMA-Factory</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li class="current"><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">环境准备与安装</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：跑通你的第一次 LoRA SFT</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：6 类 args / template / …</a></li>
+      <li><a data-num="05" href="ch05.html">配置系统：YAML 全字段拆解</a></li>
+      <li><a data-num="06" href="ch06.html">SFT：全参 / LoRA / QLoRA / 长上下文</a></li>
+      <li><a data-num="07" href="ch07.html">DPO / ORPO / SimPO：偏好对齐</a></li>
+      <li><a data-num="08" href="ch08.html">PPO 与 GRPO：RLHF 全流程</a></li>
+      <li><a data-num="09" href="ch09.html">多模态：LLaVA / Qwen2-VL / Qwen…</a></li>
+      <li><a data-num="10" href="ch10.html">加速集成：DeepSpeed / FSDP / Uns…</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与调试</a></li>
+      <li><a data-num="12" href="ch12.html">模型导出：merge、量化、推理服务</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：Trainer 继承链与文件地图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">LLaMA-Factory</a>
+  <span class="sep">›</span>
+  第 1 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 01</div>
+  <h1>项目背景与定位</h1>
+  <div class="meta"><span>📌 本章基于 hiyouga/LlamaFactory · commit 01398eb18dd4 （2026-05-26）。仓库在 2026 年初被官方重命名（ LLaMA-Factory → LlamaFactory ），旧 URL 仍可经重定向访问。</span></div>
+</div>
+
+<h2>1.1 一句话定位</h2>
+<p>LLaMA-Factory（旧名 LLaMA-Efficient-Tuning）是北航博士生郑耀威（hiyouga）维护的、<strong>中文社区使用最广的"大模型一体化微调框架"</strong>。它把 100+ 主流模型、SFT/RM/DPO/PPO 等十多种训练方法、LoRA/QLoRA/GaLore 等高效微调算法、Web UI / CLI / YAML 三种入口，统统装在一个仓库里。</p>
+<p>如果你在国内 LLM 社区里看过"训一个属于你自己 7B 模型"的教程，那概率有八九成会指向 LLaMA-Factory。它在 GitHub 上常年 70k+ stars，是开源 LLM 微调领域事实上的中文一号位。</p>
+
+<h2>1.2 为什么它会成为中文圈首选</h2>
+<p>2023 年初 Llama 1 泄露之后，社区涌现了大量"怎么训一个自己的 Llama"教程。当时面临的现实问题：</p>
+<ul>
+  <li>官方 PEFT + transformers + accelerate 组合<strong>配起来要写 200+ 行 Python</strong>；</li>
+  <li>DeepSpeed + Megatron 等专业框架<strong>对单卡微调场景过于重</strong>；</li>
+  <li>早期社区方案对中文模型（ChatGLM / Baichuan / Qwen）支持有限；</li>
+  <li>文档基本英文，初学者上手成本高。</li>
+</ul>
+
+<p>hiyouga 给出的答案是：<strong>"我做一个统一的训练入口，把所有这些技术都封装到一份 YAML / 一个 WebUI 后面。"</strong> 第一版 ChatGLM-Efficient-Tuning 在 2023 年 4 月发布，扩展到 Llama 后改名 LLaMA-Factory，再后来支持模型越来越多，变成现在这个"模型 + 训练方法 + 加速后端"三维都铺满的样子。</p>
+
+<p>它的成功离不开两个关键决策：</p>
+<ol>
+  <li><strong>拥抱中文模型一等公民地位</strong>：Qwen、DeepSeek、Yi、ChatGLM、Baichuan、InternLM 都是第一时间适配；</li>
+  <li><strong>Web UI 让"没写过 PyTorch 的人也能微调"</strong>：拖拉拽即可启动 SFT，对纯应用层用户特别友好。</li>
+</ol>
+
+<h2>1.3 它和这些项目是什么关系</h2>
+
+<table>
+  <thead>
+    <tr><th style="width:170px">项目</th><th style="width:110px">关系</th><th>区别</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>HF transformers</td><td>底座</td>      <td>LLaMA-Factory 重度调用，加了一层"训练管线"</td></tr>
+    <tr><td>HF Trainer</td>     <td>底座</td>      <td>大部分 Trainer 继承自 HF Trainer，加了 LoRA/DPO/PPO 等</td></tr>
+    <tr><td>PEFT</td>           <td>直接依赖</td>   <td>LoRA / QLoRA 都走 PEFT</td></tr>
+    <tr><td>DeepSpeed</td>      <td>可选后端</td>   <td>提供配置，用户选用</td></tr>
+    <tr><td>Unsloth</td>        <td>可选后端</td>   <td>提供集成，加速 LoRA 训练</td></tr>
+    <tr><td>Axolotl</td>        <td>同类竞品</td>   <td>英文社区主流，配置风格类似</td></tr>
+    <tr><td>ms-swift</td>       <td>同类竞品</td>   <td>阿里魔搭出品，模型支持更激进</td></tr>
+  </tbody>
+</table>
+
+<p>可以理解成：<strong>LLaMA-Factory = transformers + PEFT + TRL + 加速后端 + WebUI 的精装版本</strong>，专门为"想要 90% 主流场景 5 分钟跑起来"的用户优化。</p>
+
+<h2>1.4 设计哲学：覆盖广度 + 中文体验</h2>
+<p>读 LLaMA-Factory 源码会感受到几个特征：</p>
+<ul>
+  <li><strong>"模板系统"是核心</strong>：每个对话模型都有自己的 prompt 模板（Llama-2 用 <code>[INST]</code>、Qwen 用 ChatML、ChatGLM 用 <code>&lt;|user|&gt;</code>），LLaMA-Factory 在 <code>src/llamafactory/data/template.py</code> 里维护了一份庞大的模板字典，<strong>让数据自动适配模型格式</strong>。</li>
+  <li><strong><code>finetuning_args</code> / <code>training_args</code> / <code>model_args</code> / <code>data_args</code></strong> 四套参数对象，每套都是 <code>@dataclass</code>，把"模型选择 / 训练算法 / 加速后端 / 数据集"四个维度解耦。</li>
+  <li><strong>Web UI 走 Gradio</strong>，前端代码不算多，但提供了完整的"训练 → 评测 → 对话试用 → 模型导出"闭环。</li>
+</ul>
+
+<p>这种"广而全 + 中文为先"路线让它特别适合<strong>应用层团队和教学场景</strong>；缺点是仓库代码量比较大，新功能上线快但稳定性偶尔会受版本影响。</p>
+
+<h2>1.5 它适合用来做什么、不适合做什么</h2>
+
+<table>
+  <thead><tr><th style="width:90px">判断</th><th>典型场景</th></tr></thead>
+  <tbody>
+    <tr><td><strong>✅ 适合</strong></td><td>中文 / 行业模型微调（电商问答、法律助手、医疗对话）</td></tr>
+    <tr><td></td><td>单机 1-8 卡环境下做 SFT / DPO / LoRA / QLoRA</td></tr>
+    <tr><td></td><td>想用 WebUI 训练，不想写训练代码</td></tr>
+    <tr><td></td><td>想在同一个工具内做"训练 → 评测 → 导出 → 部署"全流程</td></tr>
+    <tr><td><strong>❌ 不适合</strong></td><td>千卡集群 + 千亿参数从零预训练 —— Megatron-LM / NeMo 更合适</td></tr>
+    <tr><td></td><td>想完全 PyTorch 原生、不引大量依赖 —— TorchTitan 更合适</td></tr>
+    <tr><td></td><td>业务模型结构非常奇怪不在支持列表里 —— 自己写 transformers + TRL 更灵活</td></tr>
+  </tbody>
+</table>
+
+<h2>1.6 本书将怎么带你走完这趟旅程</h2>
+<p>本书的节奏会非常贴近"实战 + 配置项理解"：</p>
+<ul>
+  <li><strong>第 2-3 章</strong>让你从安装到打开 Web UI 跑通第一个 LoRA SFT，给你信心；</li>
+  <li><strong>第 4 章</strong>讲清楚数据格式，这是入门用户最容易踩坑的地方；</li>
+  <li><strong>第 5 章</strong>逐字段拆解 YAML 配置；</li>
+  <li><strong>第 6-8 章</strong>核心训练方法：SFT、DPO 系列、PPO/GRPO；</li>
+  <li><strong>第 9 章</strong>多模态微调（很多人冲着 Qwen2-VL / LLaVA 而来）；</li>
+  <li><strong>第 10 章</strong>怎么把 DeepSpeed / FSDP / Unsloth 等加速后端接上；</li>
+  <li><strong>第 11-12 章</strong>踩坑合集 + 模型导出量化部署；</li>
+  <li><strong>第 13 章</strong>源码导读，让你下次给项目提 PR 时知道改哪里。</li>
+</ul>
+
+<p>读完之后你应该能从"看着 README 跑命令"升级到"理解每个参数为什么这么填，能对自己的业务做合理裁剪"。</p>
+
+<h2>1.7 LLaMA-Factory 在 2025 的演进时间线</h2>
+
+<p>仓库根目录 <code>README.md</code> 顶部一长串的 "Changelog" 是写得最严肃的"我们做了什么"清单。下表按时间倒序整理本书基线 commit <code>01398eb18dd4</code> 当时已合入的关键节点，每条都给你绑后续章节：</p>
+
+<table>
+  <thead><tr><th style="width:130px">时间</th><th style="width:220px">特性 / 模型</th><th>说明</th><th style="width:140px">本书章节</th></tr></thead>
+  <tbody>
+    <tr><td>2025-10-26</td><td><strong>Megatron-core 训练后端</strong></td><td>通过 mcore_adapter 接入；千亿/万亿模型走 Megatron 路径</td><td>ch10.10 / ch13.10</td></tr>
+    <tr><td>2025-08-22</td><td><strong>OFT / OFTv2 适配方法</strong></td><td>正交微调，PEFT 体系内 LoRA 之外的新选择</td><td>ch06.10 / ch10.6</td></tr>
+    <tr><td>2025-08-20</td><td>Intern-S1-mini 支持</td><td>书生 S1 系列小模型</td><td>ch05.2 模型矩阵</td></tr>
+    <tr><td>2025-08-06</td><td>GPT-OSS 模型族</td><td>OpenAI 开源模型支持</td><td>—</td></tr>
+    <tr><td>2025-07-02</td><td>GLM-4.1V-9B-Thinking</td><td>视觉思考链 VLM</td><td>ch09</td></tr>
+    <tr><td>2025-04-28</td><td><strong>Qwen3 Day-0 支持</strong></td><td>Qwen3 发布当天即可微调</td><td>ch03 / ch05 默认基座</td></tr>
+    <tr><td>2025-04-21</td><td><strong>Muon 优化器</strong></td><td>非 Adam 的新优化器，长训练更省显存</td><td>ch10.7</td></tr>
+    <tr><td>2025-04-16</td><td>InternVL3</td><td>OpenGVLab 视觉语言模型</td><td>ch09.6</td></tr>
+    <tr><td>2025-04-06</td><td>Llama 4 多模态</td><td>Day-1 支持 MoE + VLM</td><td>ch09 / ch10</td></tr>
+    <tr><td>2025-03-31</td><td>Qwen2.5 Omni（音视频）</td><td>原生音频 / 视频输入</td><td>ch09.7</td></tr>
+    <tr><td>2025-03-15</td><td><strong>SGLang 推理后端</strong></td><td>较 vLLM 部分场景快 25–270%</td><td>ch12.8</td></tr>
+    <tr><td>2025-03-12</td><td>Gemma 3</td><td>Day-0 支持</td><td>ch05.2</td></tr>
+    <tr><td>2025-02-24</td><td><strong>EasyR1 / GRPO</strong></td><td>R1 风格 RL 训练框架接入</td><td>ch08.8</td></tr>
+    <tr><td>2025-02-11</td><td>Ollama modelfile 导出</td><td>训完直接出 Ollama 兼容包</td><td>ch12.9</td></tr>
+    <tr><td>2025-02-05</td><td>音频理解（Qwen2-Audio / MiniCPM-o）</td><td>—</td><td>ch09.7</td></tr>
+    <tr><td>2025-01-31</td><td>DeepSeek-R1 / Qwen2.5-VL</td><td>Day-1 R1；Day-0 Qwen2.5-VL</td><td>ch09 / ch12</td></tr>
+    <tr><td>2025-01-15</td><td><strong>APOLLO 优化器</strong></td><td>Hessian-aware 低秩优化</td><td>ch10.7</td></tr>
+    <tr><td>2025-01-10</td><td>Phi-4 支持</td><td>—</td><td>—</td></tr>
+  </tbody>
+</table>
+
+<p>整体趋势：<strong>"模型 Day-0 支持 + 训练后端不断扩 + 量化推理后端不断扩"</strong>。这本书把 2026 春以前进的所有特性梳到对应章节，新手读完 ch04–ch10 这条主线就能跟上节奏。</p>
+
+<div class="chapter-foot">
+  <a class="prev" href="index.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">本书目录</div>
+  </a>
+  <a class="next" href="ch02.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">环境准备与安装</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

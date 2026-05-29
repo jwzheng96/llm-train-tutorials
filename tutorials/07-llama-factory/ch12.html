@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 12 章 · 模型导出与部署 · LLaMA-Factory</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({
+  startOnLoad: true,
+  theme: 'neutral',
+  themeVariables: {
+    fontFamily: '-apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", sans-serif',
+    fontSize: '14px',
+    primaryColor: '#fbfaf6',
+    primaryTextColor: '#2a2723',
+    primaryBorderColor: '#8b1538',
+    lineColor: '#4d4a44',
+    secondaryColor: '#f3f1e8',
+    tertiaryColor: '#e9e6d9',
+    background: '#fbfaf6',
+    mainBkg: '#fbfaf6',
+    secondBkg: '#f3f1e8',
+    tertiaryTextColor: '#2a2723',
+    nodeBorder: '#c2bea9',
+    clusterBkg: '#f6f4eb',
+    clusterBorder: '#d6d3c4',
+    titleColor: '#8b1538',
+    edgeLabelBackground: '#fbfaf6',
+    textColor: '#2a2723'
+  },
+  flowchart: { htmlLabels: true, curve: 'basis' }
+});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">LLaMA-Factory</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">环境准备与安装</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：跑通你的第一次 LoRA SFT</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：6 类 args / template / …</a></li>
+      <li><a data-num="05" href="ch05.html">配置系统：YAML 全字段拆解</a></li>
+      <li><a data-num="06" href="ch06.html">SFT：全参 / LoRA / QLoRA / 长上下文</a></li>
+      <li><a data-num="07" href="ch07.html">DPO / ORPO / SimPO：偏好对齐</a></li>
+      <li><a data-num="08" href="ch08.html">PPO 与 GRPO：RLHF 全流程</a></li>
+      <li><a data-num="09" href="ch09.html">多模态：LLaVA / Qwen2-VL / Qwen…</a></li>
+      <li><a data-num="10" href="ch10.html">加速集成：DeepSpeed / FSDP / Uns…</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与调试</a></li>
+      <li class="current"><a data-num="12" href="ch12.html">模型导出：merge、量化、推理服务</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：Trainer 继承链与文件地图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">LLaMA-Factory</a>
+  <span class="sep">›</span>
+  第 12 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 12</div>
+  <h1>模型导出：merge、量化、推理服务</h1>
+  <div class="meta"><span>📌 本章基于 src/llamafactory/cli/export.py 与 examples/merge_lora/ · commit 01398eb18dd4 。</span></div>
+</div>
+
+<h2>12.1 训完之后的三条路</h2>
+
+<div class="mermaid">
+flowchart LR
+  Out["训练产物<br/>(LoRA adapter / 全参 checkpoint)"]
+  Out --> A["路径 A: 不 merge<br/>带 adapter 直接推理"]
+  Out --> B["路径 B: merge 成单一权重<br/>给生态工具使用"]
+  Out --> C["路径 C: merge + 量化<br/>压缩到 GGUF / GPTQ / AWQ"]
+
+  A --> A1["llamafactory-cli chat<br/>+ adapter_name_or_path"]
+  B --> B1["llamafactory-cli export<br/>→ saves/.../merged"]
+  C --> C1["llamafactory-cli export<br/>+ export_quantization_bit=4"]
+  B1 --> B2["transformers / vLLM / SGLang<br/>直接加载"]
+  C1 --> C2["llama.cpp / Ollama / TensorRT-LLM"]
+</div>
+
+<p>三条路各自的场景：</p>
+
+<table>
+  <thead><tr><th style="width:120px">路径</th><th>适合场景</th><th>缺点</th></tr></thead>
+  <tbody>
+    <tr><td>A. 不 merge</td>      <td>线上挂多个 adapter，按 user 切换</td>    <td>有些推理引擎不支持 adapter</td></tr>
+    <tr><td>B. merge</td>          <td>给一份"普通 HF 模型"出去</td>           <td>占盘 / 显存大</td></tr>
+    <tr><td>C. merge + 量化</td>   <td>边缘设备 / CPU 推理</td>                <td>有微小精度损失</td></tr>
+  </tbody>
+</table>
+
+<h2>12.2 路径 A：带 adapter 推理</h2>
+
+<p>本身不"导出"，但作为对比放在前面。第 3 章演示过：</p>
+
+<pre><code>llamafactory-cli chat \
+  model_name_or_path=Qwen/Qwen3-4B-Instruct-2507 \
+  adapter_name_or_path=saves/qwen3-4b/lora/sft \
+  template=qwen3_nothink \
+  finetuning_type=lora</code></pre>
+
+<p>或 OpenAI 兼容 API：</p>
+
+<pre><code>llamafactory-cli api \
+  model_name_or_path=Qwen/Qwen3-4B-Instruct-2507 \
+  adapter_name_or_path=saves/qwen3-4b/lora/sft \
+  template=qwen3_nothink \
+  finetuning_type=lora \
+  infer_backend=vllm           # huggingface / vllm / sglang / ktransformers</code></pre>
+
+<p>多 adapter 切换（多个用逗号）：</p>
+
+<pre><code>adapter_name_or_path: saves/qwen3-4b/lora/sft,saves/qwen3-4b/lora/legal</code></pre>
+
+<h2>12.3 路径 B：merge LoRA</h2>
+
+<p>仓库自带 <code>examples/merge_lora/qwen3_lora_sft.yaml</code>：</p>
+
+<pre><code>### Note: DO NOT use quantized model or quantization_bit when merging lora adapters
+
+### model
+model_name_or_path: Qwen/Qwen3-4B-Instruct-2507
+adapter_name_or_path: saves/qwen3-4b/lora/sft
+template: qwen3_nothink
+trust_remote_code: true
+
+### export
+export_dir: saves/qwen3_sft_merged
+export_size: 5                  # 每个 safetensors 分片 5 GB
+export_device: cpu              # cpu / auto；显存不够选 cpu
+export_legacy_format: false     # false → .safetensors；true → .bin</code></pre>
+
+<p>启动：</p>
+
+<pre><code>llamafactory-cli export examples/merge_lora/qwen3_lora_sft.yaml</code></pre>
+
+<p>得到的 <code>saves/qwen3_sft_merged/</code> 是一个标准 HF 模型目录：</p>
+
+<pre><code>config.json
+generation_config.json
+model.safetensors.index.json
+model-00001-of-00002.safetensors
+model-00002-of-00002.safetensors
+tokenizer.json
+tokenizer_config.json
+special_tokens_map.json</code></pre>
+
+<p>它可以被 <code>transformers.AutoModelForCausalLM.from_pretrained()</code> / vLLM / SGLang / Ollama 等所有支持 HF 格式的工具直接加载。</p>
+
+<div class="callout warn">
+  <span class="label">不能 merge 的情况</span>
+  <ul>
+    <li><strong>QLoRA</strong>：基座是 4-bit 量化的，merge 回去会有精度损失，框架会拒绝；</li>
+    <li><strong>已加载的是 GPTQ / AWQ 量化模型</strong>：同上；</li>
+    <li>正确做法：训练用 QLoRA 节省显存，但推理时 base 模型用 fp16，adapter 仍可挂载（路径 A）。
+  </ul>
+</div>
+
+<h2>12.4 路径 C：merge + 量化导出</h2>
+
+<p>导出阶段量化的官方例子 <code>examples/merge_lora/qwen3_gptq.yaml</code>：</p>
+
+<pre><code>### model
+model_name_or_path: Qwen/Qwen3-4B-Instruct-2507
+template: qwen3_nothink
+trust_remote_code: true
+
+### export
+export_dir: saves/qwen3_gptq
+export_quantization_bit: 4                              # 4 / 8
+export_quantization_dataset: data/c4_demo.jsonl         # ★ 量化校准数据
+export_size: 5
+export_device: cpu
+export_legacy_format: false</code></pre>
+
+<h3>校准数据怎么选</h3>
+
+<table>
+  <thead><tr><th style="width:240px">目标</th><th>推荐校准数据</th></tr></thead>
+  <tbody>
+    <tr><td>通用对话</td>          <td><code>c4_demo.jsonl</code> 或自家通用 100-500 条</td></tr>
+    <tr><td>行业模型</td>          <td>用你训练数据的 100-500 条样本（必须代表实际分布）</td></tr>
+    <tr><td>多语言</td>            <td>混合中英文校准</td></tr>
+  </tbody>
+</table>
+
+<h3>导出选项对照</h3>
+
+<table>
+  <thead><tr><th><code>export_quantization_bit</code></th><th>方法</th><th>显存（7B）</th><th>典型工具</th></tr></thead>
+  <tbody>
+    <tr><td><code>null</code></td>     <td>不量化（fp16/bf16）</td>            <td>14 GB</td>  <td>HF / vLLM</td></tr>
+    <tr><td>8</td>                     <td>GPTQ 8-bit</td>                      <td>8 GB</td>   <td>HF / vLLM / AutoGPTQ</td></tr>
+    <tr><td>4</td>                     <td>GPTQ 4-bit</td>                      <td>4 GB</td>   <td>HF / vLLM / Ollama</td></tr>
+  </tbody>
+</table>
+
+<h2>12.5 把模型转 GGUF（llama.cpp / Ollama）</h2>
+
+<p>LLaMA-Factory 自身不直接导 GGUF，但 merge 后的 HF 目录可以被 llama.cpp 转：</p>
+
+<pre><code># 装好 llama.cpp 源码后
+cd llama.cpp
+python convert_hf_to_gguf.py \
+  /Users/zjw/Documents/LLM/train/repos/llama-factory/saves/qwen3_sft_merged \
+  --outfile saves/qwen3_sft.gguf \
+  --outtype f16
+
+# 进一步量化
+./quantize saves/qwen3_sft.gguf saves/qwen3_sft.Q4_K_M.gguf Q4_K_M
+
+# Ollama 直接装
+ollama create my-qwen3 -f Modelfile</code></pre>
+
+<p>Modelfile 示例：</p>
+
+<pre><code>FROM saves/qwen3_sft.Q4_K_M.gguf
+TEMPLATE """&lt;|im_start|&gt;system
+{{ .System }}&lt;|im_end|&gt;
+&lt;|im_start|&gt;user
+{{ .Prompt }}&lt;|im_end|&gt;
+&lt;|im_start|&gt;assistant
+"""</code></pre>
+
+<h2>12.6 部署到推理引擎</h2>
+
+<h3>vLLM</h3>
+<pre><code>vllm serve saves/qwen3_sft_merged \
+  --port 8000 \
+  --max-model-len 8192 \
+  --gpu-memory-utilization 0.9</code></pre>
+
+<h3>SGLang</h3>
+<pre><code>python -m sglang.launch_server \
+  --model-path saves/qwen3_sft_merged \
+  --port 30000</code></pre>
+
+<h3>TensorRT-LLM</h3>
+<p>需要先用 TensorRT-LLM 的 build 脚本把模型转成 .engine。这一步通常工程师在 GPU 服务器上手动做，仓库不直接覆盖。</p>
+
+<h3>HuggingFace Inference Server (TGI)</h3>
+<pre><code>docker run --gpus all -p 8080:80 \
+  -v $(pwd)/saves/qwen3_sft_merged:/data \
+  ghcr.io/huggingface/text-generation-inference:latest \
+  --model-id /data</code></pre>
+
+<h2>12.7 SwanLab / W&amp;B / TensorBoard：把训练全流程留痕</h2>
+
+<p>不是导出但常被一起问。三个 <code>report_to</code> 选项：</p>
+
+<table>
+  <thead><tr><th><code>report_to</code></th><th>本地查看</th></tr></thead>
+  <tbody>
+    <tr><td><code>tensorboard</code></td><td><code>tensorboard --logdir saves/.../runs</code></td></tr>
+    <tr><td><code>wandb</code></td>     <td><code>wandb login</code> 后自动同步到 wandb.ai</td></tr>
+    <tr><td><code>swanlab</code></td>   <td>本地 dashboard，国内访问友好</td></tr>
+    <tr><td><code>mlflow</code></td>    <td>对接现有 MLflow Tracking server</td></tr>
+  </tbody>
+</table>
+
+<h2>12.8 导出清单</h2>
+
+<p>正式发布模型前的最小检查：</p>
+
+<ol>
+  <li>✅ <code>tokenizer_config.json</code> 里的 <code>chat_template</code> 字段已生成；</li>
+  <li>✅ 跑一次 <code>llamafactory-cli chat</code> 用 merged 模型，确认<strong>不带 adapter 也能正常回答</strong>；</li>
+  <li>✅ 跑一份评测（<code>llamafactory-cli eval</code>），打分对比 base model；</li>
+  <li>✅ 加 <code>README.md</code>：训练数据来源、训练 YAML、license、注意事项；</li>
+  <li>✅ 上传时压缩 <code>.safetensors</code>，不要 <code>.bin</code>；</li>
+  <li>✅ 多模态模型还要把 <code>preprocessor_config.json</code> / <code>processor_config.json</code> 也带上。</li>
+</ol>
+
+<h2>12.9 <code>export_model()</code> 真实流程</h2>
+
+<p>"export"子命令落到代码：<code>src/llamafactory/train/tuner.py:234 export_model()</code>。整个流程拆 5 步：</p>
+
+<table>
+  <thead><tr><th style="width:50px">步</th><th>动作</th><th>关键 YAML 字段</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td>加载 base + tokenizer + 可能的 LoRA / PiSSA adapter（走 <code>model/loader.py:load_model</code>，但 <code>is_trainable=False</code>）</td><td><code>model_name_or_path / adapter_name_or_path / template</code></td></tr>
+    <tr><td>2</td><td><code>merge_and_unload()</code> 把 LoRA 增量融回基座（PEFT 调用）</td><td>—（自动）</td></tr>
+    <tr><td>3</td><td>若 <code>export_quantization_bit</code> 设了，按 GPTQ / AWQ 校准</td><td><code>export_quantization_bit / export_quantization_dataset / export_quantization_nsamples / export_quantization_maxlen</code></td></tr>
+    <tr><td>4</td><td>调 <code>save_pretrained()</code> 写 safetensors + HF config</td><td><code>export_dir / export_size / export_legacy_format</code></td></tr>
+    <tr><td>5</td><td>可选：生成 Ollama modelfile</td><td><code>export_hub_model_id</code> 或单独 <code>--export_ollama</code></td></tr>
+  </tbody>
+</table>
+
+<p>关键约束：</p>
+
+<ul>
+  <li>QLoRA 训出来的 adapter（base 已是 4-bit BNB）<strong>不能 merge</strong>——merge_and_unload 需要 base 是 fp16/bf16 才能加上 LoRA 增量；要 merge 必须重新加一份 fp16 base；</li>
+  <li>同一次 export <strong>要么 merge 要么 quantize</strong>，不能既 merge 又 quantize（中间必须落一次盘）。先 merge 出 fp16 模型，再二次 export 做量化；</li>
+  <li><code>export_device: cpu</code> 在显存不够的机器上能让 merge 走 CPU（慢但能跑通）。</li>
+</ul>
+
+<h2>12.10 一份完整的 "训→merge→量化→部署" 实战序列</h2>
+
+<pre><code># Step 1: LoRA SFT
+llamafactory-cli train examples/train_lora/qwen3_lora_sft.yaml
+
+# Step 2: merge LoRA → 完整 fp16 模型
+llamafactory-cli export examples/merge_lora/qwen3_lora_sft.yaml
+# 出： saves/qwen3-4b/full/merged/
+
+# Step 3: GPTQ 4-bit 量化（用校准集）
+llamafactory-cli export \
+  model_name_or_path=saves/qwen3-4b/full/merged \
+  template=qwen3_nothink \
+  export_dir=saves/qwen3-4b/full/merged_gptq \
+  export_quantization_bit=4 \
+  export_quantization_dataset=data/c4_demo.jsonl \
+  export_quantization_nsamples=128
+
+# Step 4: 出 Ollama modelfile（不量化）
+llamafactory-cli export \
+  model_name_or_path=saves/qwen3-4b/full/merged \
+  template=qwen3_nothink \
+  export_dir=saves/qwen3-4b/full/merged_ollama \
+  export_legacy_format=true
+
+# Step 5: 起 vLLM 服务
+python -m vllm.entrypoints.openai.api_server \
+  --model saves/qwen3-4b/full/merged_gptq \
+  --quantization gptq \
+  --max-model-len 8192</code></pre>
+
+<p>这 5 步串完，<strong>从训练到 OpenAI 兼容 API 一份完整 pipeline</strong>。</p>
+
+<h2>12.11 Ollama 导出格式细节</h2>
+
+<p>Ollama modelfile 不是单一文件，而是 <code>.modelfile</code> + 一份完整的 GGUF。LLaMA-Factory 的 <code>export</code> 子命令<strong>只能出 .modelfile + safetensors 模型目录</strong>——真正的 GGUF 转换要另外调 llama.cpp 的 <code>convert_hf_to_gguf.py</code>。完整 Ollama 流程：</p>
+
+<ol>
+  <li>LLaMA-Factory export → 出 HF safetensors 模型目录 + <code>Modelfile</code>；</li>
+  <li>用 llama.cpp 的 <code>convert_hf_to_gguf.py</code> 把模型转 GGUF（fp16）；</li>
+  <li>用 llama.cpp 的 <code>quantize</code> 工具量化到 Q4_K_M / Q5_K_M 等；</li>
+  <li>修改 Modelfile 里 <code>FROM</code> 指向 GGUF；</li>
+  <li><code>ollama create my-model -f Modelfile</code>。</li>
+</ol>
+
+<p>Modelfile 里 LLaMA-Factory 自动写好的 <code>TEMPLATE</code> / <code>PARAMETER stop / SYSTEM</code> 几行<strong>来自 YAML 的 <code>template</code> 字段</strong>——template 写错的话 Modelfile 跟着错，Ollama 推理出来全乱码。</p>
+
+<h2>12.12 SGLang vs vLLM 部署选型（2025-03 之后）</h2>
+
+<p>vLLM 不再是唯一选择。同样 <code>llamafactory-cli api</code>，通过 <code>infer_backend</code> 切换：</p>
+
+<table>
+  <thead><tr><th style="width:160px"><code>infer_backend</code></th><th>实际后端</th><th>典型场景</th></tr></thead>
+  <tbody>
+    <tr><td><code>huggingface</code></td>    <td>原生 transformers（默认）</td>        <td>调试 / 小流量</td></tr>
+    <tr><td><code>vllm</code></td>           <td>vLLM AsyncEngine</td>                  <td>常规生产</td></tr>
+    <tr><td><code>sglang</code></td>         <td>SGLang Engine</td>                     <td>多轮工具调用、结构化生成、长 KV 场景；部分模型比 vLLM 快 25-270%</td></tr>
+  </tbody>
+</table>
+
+<p>SGLang 在结构化输出（强制 JSON / 正则）和 prefix cache 复用上明显比 vLLM 优秀，适合 agent / 长对话场景。如果是单轮 chat 流量，vLLM 仍是首选（社区更成熟）。</p>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch11.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">常见错误与调试</div>
+  </a>
+  <a class="next" href="ch13.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">源码导读：Trainer 继承链与文件地图</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

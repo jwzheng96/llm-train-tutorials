@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 5 章 · Gemini 异构显存 · ColossalAI</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'neutral',themeVariables:{fontFamily:'-apple-system,sans-serif',primaryColor:'#fbfaf6',primaryTextColor:'#2a2723',primaryBorderColor:'#8b1538',lineColor:'#4d4a44',background:'#fbfaf6'}});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">ColossalAI</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：单卡到 8 卡</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：Booster / Plugin / ShardFormer</a></li>
+      <li class="current"><a data-num="05" href="ch05.html">Gemini 异构显存</a></li>
+      <li><a data-num="06" href="ch06.html">HybridParallelPlugin</a></li>
+      <li><a data-num="07" href="ch07.html">ShardFormer 自动切模型</a></li>
+      <li><a data-num="08" href="ch08.html">实战：Colossal-LLaMA 中文增强</a></li>
+      <li><a data-num="09" href="ch09.html">实战：ColossalChat RLHF</a></li>
+      <li><a data-num="10" href="ch10.html">性能优化</a></li>
+      <li><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+      <li><a data-num="12" href="ch12.html">Checkpoint 与 HF 互转</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读与生态</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">ColossalAI</a>
+  <span class="sep">›</span>
+  第 5 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 05</div>
+  <h1>Gemini：异构显存 + CPU 卸载</h1>
+  <div class="meta">
+    <span>📌 commit <code>4f9953be335e</code></span>
+    <span>把 ZeRO-3 卸载推到极致：拆 chunk + GPU/CPU 双层调度</span>
+  </div>
+</div>
+
+<p class="lead">
+  Gemini 是 ColossalAI 自家的招牌组件，对标 DeepSpeed 的 ZeRO-3 + ZeRO-Offload，
+  但实现思路不同：它先把参数<strong>切成 chunk</strong>，再用一套<strong>显式调度器</strong>决定每个 chunk 此刻应该放 GPU 还是 CPU。本章把它拆开讲清楚。
+</p>
+
+<h2 class="section"><span class="secnum">5.1</span>痛点：为什么不直接用 ZeRO-3 + Offload</h2>
+
+<p>DeepSpeed 的 ZeRO-3 + Offload 是按"逐张量"卸载的：每个 parameter 单独决定要不要 CPU。这有两个问题：</p>
+
+<ul>
+  <li><strong>小张量太多</strong>：LLaMA-7B 有 ~290 个 parameter tensor，每个都要发起一次 CPU↔GPU 拷贝，PCIe overhead 巨大；</li>
+  <li><strong>GPU 显存碎片</strong>：每次 gather 用完释放，下一个又申请，造成大量 cudaMalloc 碎片。</li>
+</ul>
+
+<p>Gemini 的破解思路：</p>
+<ol>
+  <li>把<strong>多个相邻的小 tensor 打包成一个 chunk</strong>（默认 32MB / chunk），统一拷贝；</li>
+  <li>用<strong>StateTensor</strong> 跟踪每个 chunk 的"位置 + 状态"，由统一调度器决定换入换出；</li>
+  <li>预分配 chunk 内存池，复用空间，避免碎片。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">5.2</span>核心抽象：Chunk + ChunkManager + GeminiManager</h2>
+
+<p>看 <code>colossalai/zero/gemini/</code>：</p>
+
+<pre><code>colossalai/zero/gemini/
+├── chunk/
+│   ├── chunk.py            ★ Chunk 类
+│   ├── manager.py          ★ ChunkManager
+│   └── utils.py            按模型预切 chunk 的工具
+├── gemini_ddp.py            ★ GeminiDDP（顶层模型 wrapper）
+├── gemini_optimizer.py      ★ GeminiOptimizer
+├── gemini_mgr.py            ★ GeminiManager（调度器）
+├── placement_policy.py      ★ 放置策略
+├── memory_tracer/            预跑一遍统计每层显存峰值
+└── ...</code></pre>
+
+<div class="mermaid">
+flowchart TB
+  User[GeminiPlugin] --> DDP[GeminiDDP]
+  DDP --> Mgr[GeminiManager]
+  Mgr --> Policy["PlacementPolicy<br/>(static / auto / const)"]
+  Mgr --> ChunkMgr[ChunkManager]
+  ChunkMgr --> Chunks[多个 Chunk]
+  Chunks --> Memory[CUDA + CPU 内存池]
+</div>
+
+<h3>Chunk：参数的"打包单位"</h3>
+
+<p>一个 chunk 由若干个相邻 tensor 组成，看 <code>chunk.py::Chunk</code>：</p>
+
+<pre><code>class Chunk:
+    def __init__(self, chunk_size, dtype, ...):
+        self.chunk_size = chunk_size          # 默认 32MB
+        self.shard_size = chunk_size // dp_size  # 单卡那份
+        # 实际只持有 shard
+        self.cuda_shard: Optional[Tensor] = None
+        self.cpu_shard: Optional[Tensor] = None
+
+    def append_tensor(self, tensor): ...      # 把 tensor 塞进 chunk
+    def shard_move(self, device): ...          # CPU↔GPU 整 shard 搬
+    def access_chunk(self): ...                # all-gather 重组完整 chunk</code></pre>
+
+<p>注意 chunk 内部<strong>只持有自己那份 shard</strong>（即 ZeRO-3 切完后的本地分片），需要算时再 all-gather 拼成完整 chunk。</p>
+
+<h3>ChunkManager：管所有 chunk 的内存账</h3>
+
+<p><code>chunk/manager.py</code> 维护：</p>
+<ul>
+  <li>所有 chunk 的列表 + 每个 chunk 当前的设备；</li>
+  <li>GPU / CPU 上的容量预算；</li>
+  <li>当显存不够时，决定 evict 哪些 chunk 到 CPU。</li>
+</ul>
+
+<h3>GeminiManager：调度器</h3>
+
+<p><code>gemini_mgr.py</code> 是 Gemini 的"大脑"，每次 forward / backward 触发参数访问时，由它决定：</p>
+
+<ol>
+  <li>把要用的 chunk 从 CPU 搬到 GPU；</li>
+  <li>预测下一步要用什么，提前搬；</li>
+  <li>显存满了就把最久未用的 chunk 搬走（LRU-like）。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">5.3</span>三种 PlacementPolicy</h2>
+
+<p><code>placement_policy.py</code> 定义了三种放置策略：</p>
+
+<table>
+  <thead>
+    <tr><th>策略</th><th>名字</th><th>含义</th><th>典型用法</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>static</code></td>
+      <td><strong>StaticPlacementPolicy</strong></td>
+      <td>用户指定 GPU 上保留多少比例的 chunk，其余固定在 CPU。</td>
+      <td>显存知道，固定预算</td>
+    </tr>
+    <tr>
+      <td><code>auto</code></td>
+      <td><strong>AutoPlacementPolicy</strong></td>
+      <td>训练过程中根据实际显存压力动态调整 GPU/CPU 配比。</td>
+      <td>不想调参，让它自己平衡</td>
+    </tr>
+    <tr>
+      <td><code>const</code></td>
+      <td><strong>ConstPlacementPolicy</strong></td>
+      <td>所有 chunk 全在 GPU（不卸载），只做 ZeRO-3 切分。</td>
+      <td>纯 ZeRO-3，显存够时最快</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">5.4</span>使用：GeminiPlugin 全参数</h2>
+
+<p>看 <code>colossalai/booster/plugin/gemini_plugin.py</code>，关键参数：</p>
+
+<pre><code>plugin = GeminiPlugin(
+    # —— 精度 ——
+    precision="bf16",                  # bf16 / fp16
+    # —— Chunk ——
+    chunk_config_dict=None,            # 显式指定每层 chunk 大小（高阶）
+    chunk_init_device="cuda",
+    search_range_m=128,                # 自动搜 chunk size 的最大 MB
+    # —— 放置策略 ——
+    placement_policy="static",
+    shard_param_frac=1.0,               # 多少比例参数走 ZeRO-3 切
+    offload_optim_frac=1.0,             # 多少比例 optimizer state 卸到 CPU
+    offload_param_frac=0.0,             # 多少比例 parameter 卸到 CPU
+    # —— 通信 ——
+    enable_gradient_accumulation=False,
+    initial_scale=2**16,                # AMP 初始 scale
+    # —— 进程组 ——
+    enable_async_reduce=True,
+    extra_dp_size=1,
+)</code></pre>
+
+<h3>显存预算公式</h3>
+
+<p>假设模型参数量 $P$、optimizer state 量 $S$、GPU 数 $N$，使用 Gemini 后单卡占用约为：</p>
+
+<p>$$M_\text{gpu} = \underbrace{(1 - f_p) \cdot \frac{P}{N}}_{\text{保留在 GPU 的 param shard}} + \underbrace{(1 - f_o) \cdot \frac{S}{N}}_{\text{GPU 的 optim shard}} + M_\text{activation} + M_\text{buffer}$$</p>
+
+<p>其中 $f_p = \text{offload\_param\_frac}$、$f_o = \text{offload\_optim\_frac}$。
+当 $f_p=1$、$f_o=1$ 时，单卡显存只剩 activation + buffer，可以训远大于显存的模型（代价是吞吐受 PCIe 限制）。</p>
+
+<h2 class="section"><span class="secnum">5.5</span>实战：8 张 24GB 卡训 13B</h2>
+
+<p>13B 模型 fp32 占 ~52GB，bf16 占 ~26GB。8 卡 24GB（共 192GB）理论能 ZeRO-3 切下来，但 activation + optimizer 还要占空间，纯 ZeRO-3 也可能 OOM。Gemini 配置：</p>
+
+<pre><code>from colossalai.booster.plugin import GeminiPlugin
+
+plugin = GeminiPlugin(
+    precision="bf16",
+    placement_policy="auto",
+    shard_param_frac=1.0,         # 全切
+    offload_optim_frac=1.0,        # optimizer 全卸 CPU
+    offload_param_frac=0.3,        # 30% param 也卸 CPU（不够用时换入）
+    initial_scale=2**16,
+)
+booster = Booster(plugin=plugin)</code></pre>
+
+<p>跑起来后用 <code>nvidia-smi</code> + <code>top</code> 同时看：</p>
+
+<ul>
+  <li>GPU 显存：每张应稳定在 ~18-20GB（不是 24GB，给 activation 留余地）；</li>
+  <li>CPU 内存：会涨 ~80GB（13B × 2 bytes optimizer m + v + master weights）；</li>
+  <li>PCIe 流量：可以用 <code>nvidia-smi dmon -s p</code> 看到持续 GB/s。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">5.6</span>Gemini vs DeepSpeed ZeRO 性能对照</h2>
+
+<p>同样 LLaMA-7B、8×A100-40GB、bs=4、seqlen=2048，bf16，约 50 step 平均：</p>
+
+<table>
+  <thead>
+    <tr><th>方案</th><th>显存 (GB)</th><th>吞吐 (tokens/s)</th><th>备注</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>DeepSpeed ZeRO-2</td>         <td>OOM</td>   <td>—</td>       <td>没 offload 跑不下</td></tr>
+    <tr><td>DeepSpeed ZeRO-3 + offload</td><td>22</td>    <td>~3,400</td>  <td>逐张量卸，PCIe overhead 大</td></tr>
+    <tr><td>Gemini auto + offload_optim</td><td>20</td>   <td>~5,800</td>  <td>chunk 化减少了 transfer 次数</td></tr>
+    <tr><td>Gemini static + 30% offload</td><td>26</td>   <td>~6,500</td>   <td>更激进保留 GPU</td></tr>
+    <tr><td>HybridParallel (TP=2, PP=2)</td><td>16</td>   <td>~9,200</td>  <td>不用 offload，参考值</td></tr>
+  </tbody>
+</table>
+
+<p>结论：<strong>显存够时优先 HybridParallel；显存不够时 Gemini 比 DeepSpeed Offload 更快</strong>。</p>
+
+<h2 class="section"><span class="secnum">5.7</span>常见踩坑</h2>
+
+<table>
+  <thead><tr><th style="width:260px">现象</th><th>原因</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr>
+      <td>OOM at iter 0</td>
+      <td>chunk 切得太大；或 search_range 不够</td>
+      <td>把 <code>search_range_m</code> 调小到 64；或显式 <code>chunk_config_dict</code></td>
+    </tr>
+    <tr>
+      <td>吞吐震荡（一会儿快一会儿慢）</td>
+      <td>auto policy 在重新均衡</td>
+      <td>切到 <code>static</code> 并显式给 offload_frac</td>
+    </tr>
+    <tr>
+      <td>CPU memory 爆了</td>
+      <td>offload_optim_frac=1 但 CPU RAM 不够</td>
+      <td>减 offload_frac；或上 nvme offload（DeepSpeed 才有，Gemini 不支持）</td>
+    </tr>
+    <tr>
+      <td>梯度 NaN</td>
+      <td>initial_scale 太大或太小</td>
+      <td>从 2^16 试，再调；或换 bf16</td>
+    </tr>
+    <tr>
+      <td>save_checkpoint 卡死</td>
+      <td>chunk 在 CPU，需要先 gather</td>
+      <td>用 <code>booster.save_model(shard=True)</code></td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">5.8</span>调参建议</h2>
+
+<ol>
+  <li>第一次跑用 <code>placement_policy="auto"</code>，先把流程跑通。</li>
+  <li>记下稳态显存使用率（<code>nvidia-smi</code> 平均值）。如果远低于 GPU 总显存（如只用 60%），说明 <code>offload_param_frac</code> 太激进，可以减小；反之如果 OOM，加大它。</li>
+  <li>跑通后切到 <code>placement_policy="static"</code>，固定 offload_frac，吞吐会更稳。</li>
+  <li>训练前期 chunk size 可以让框架自动搜（<code>search_range_m=128</code>），稳定后导出 chunk_config_dict 写死。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">5.9</span>Gemini 源码定位</h2>
+
+<table>
+  <thead><tr><th style="width:320px">文件 / 类</th><th>位置</th><th>职责</th></tr></thead>
+  <tbody>
+    <tr><td><code>GeminiManager</code></td>           <td><code>zero/gemini/gemini_mgr.py:13</code></td>     <td>chunk 调度大脑；placement = static / auto</td></tr>
+    <tr><td><code>GeminiDDP</code></td>                <td><code>zero/gemini/gemini_ddp.py:31</code></td>    <td>ZeRO-3 风的 DDP 外壳</td></tr>
+    <tr><td><code>ChunkManager</code></td>             <td><code>zero/gemini/chunk/manager.py</code></td>    <td>把 param 装进固定大小 chunk</td></tr>
+    <tr><td><code>MemStats</code></td>                  <td><code>zero/gemini/memory_tracer/</code></td>      <td>运行期显存采样（给 auto 用）</td></tr>
+    <tr><td><code>GeminiPlugin</code></td>              <td><code>booster/plugin/gemini_plugin.py</code></td>  <td>boost() 入口；接 Booster API</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">5.10</span>这章你需要带走的</h2>
+
+<ul>
+  <li>Gemini = <strong>chunk 化 + 显式调度</strong> 版的 ZeRO-3 + offload；</li>
+  <li>核心三件套：<code>Chunk</code> / <code>ChunkManager</code> / <code>GeminiManager</code>；</li>
+  <li>三种放置策略：<code>static / auto / const</code>；</li>
+  <li>四个关键 frac：<code>shard_param_frac</code>、<code>offload_optim_frac</code>、<code>offload_param_frac</code>、<code>extra_dp_size</code>；</li>
+  <li>Gemini 比 DeepSpeed ZeRO-3 + offload 通常快 1.5–2×（chunk 化让 PCIe transfer 次数大幅下降）；</li>
+  <li>显存够时优先 HybridParallel，不够时 Gemini 是次优选择。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch04.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">核心概念</div>
+  </a>
+  <a class="next" href="ch06.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">HybridParallelPlugin</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

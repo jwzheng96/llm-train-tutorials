@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 7 章 · 采样后端 · verl</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">verl</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：单机 GRPO 例子</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：Controller / WorkerGro…</a></li>
+      <li><a data-num="05" href="ch05.html">HybridFlow 架构详解</a></li>
+      <li><a data-num="06" href="ch06.html">训练后端：FSDP / Megatron 两条路</a></li>
+      <li class="current"><a data-num="07" href="ch07.html">采样后端：vLLM / SGLang / Tensor…</a></li>
+      <li><a data-num="08" href="ch08.html">配置系统：Hydra YAML</a></li>
+      <li><a data-num="09" href="ch09.html">算法：PPO / GRPO / DAPO 及变体</a></li>
+      <li><a data-num="10" href="ch10.html">自定义算法与 reward</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与性能调优</a></li>
+      <li><a data-num="12" href="ch12.html">案例：长思考链 GRPO（R1 风格）</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：调用栈与文件地图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">verl</a>
+  <span class="sep">›</span>
+  第 7 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 07</div>
+  <h1>采样后端：vLLM / SGLang / TensorRT-LLM</h1>
+  <div class="meta"><span>📌 源码引用基于 verl/workers/rollout/ · commit 9c38b8bb1876 。</span></div>
+</div>
+
+<h2>7.1 RLHF 里"采样"为什么单独一个后端</h2>
+
+<p>RLHF 训练循环每 step 都要做一次<strong>大规模生成</strong>（rollout）：</p>
+
+<ul>
+  <li>对当前 actor 模型，针对 $B$ 条 prompt 生成 $n$ 个 response；</li>
+  <li>每个 response 长度可能上万 token；</li>
+  <li>占整个 step 时间的 30%-70%。</li>
+</ul>
+
+<p>训练框架（FSDP / Megatron）的 <code>forward + generate</code> 比专门的推理引擎慢 5-10×。所以 RLHF 系统几乎都<strong>把 rollout 分给专门的推理引擎</strong>。</p>
+
+<h2>7.2 verl 支持的采样后端</h2>
+
+<table>
+  <thead><tr><th style="width:140px">后端</th><th>Hydra 选项</th><th>主战场</th></tr></thead>
+  <tbody>
+    <tr><td><strong>vLLM</strong></td>           <td><code>rollout.name=vllm</code></td>    <td>默认；最广泛</td></tr>
+    <tr><td><strong>SGLang</strong></td>          <td><code>rollout.name=sglang</code></td>  <td>新一代，长上下文 / 多轮工具调用强</td></tr>
+    <tr><td><strong>TensorRT-LLM</strong></td>    <td><code>rollout.name=trtllm</code></td>  <td>NVIDIA 极致吞吐</td></tr>
+    <tr><td><strong>HF Transformers</strong></td><td><code>rollout.name=hf</code></td>      <td>调试 / 小模型 / 验证数值等价</td></tr>
+    <tr><td><strong>vexact</strong></td>          <td>2026/05 新出</td>                       <td>"零失配"HF rollout，权重布局与训练相同</td></tr>
+  </tbody>
+</table>
+
+<h2>7.3 vLLM 后端关键配置</h2>
+
+<table>
+  <thead><tr><th style="width:300px">字段</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>rollout.tensor_model_parallel_size</code></td>      <td>vLLM 自家 TP 度</td></tr>
+    <tr><td><code>rollout.gpu_memory_utilization</code></td>          <td>vLLM 抢用显存的上限，0.5-0.7 推荐</td></tr>
+    <tr><td><code>rollout.dtype</code></td>                            <td>bf16 / fp16 / fp8</td></tr>
+    <tr><td><code>rollout.max_num_batched_tokens</code></td>           <td>vLLM 一次 batch 的最大 token 数</td></tr>
+    <tr><td><code>rollout.max_num_seqs</code></td>                    <td>同时 in-flight 的 sequence 数</td></tr>
+    <tr><td><code>rollout.n</code></td>                                <td>每个 prompt 采样几条（GRPO 必须 ≥ 4）</td></tr>
+    <tr><td><code>rollout.temperature</code></td>                      <td>采样温度</td></tr>
+    <tr><td><code>rollout.top_p</code></td>                            <td>top-p 截断</td></tr>
+    <tr><td><code>rollout.enforce_eager</code></td>                    <td>禁用 CUDA graph（调 bug 时打开）</td></tr>
+    <tr><td><code>rollout.enable_chunked_prefill</code></td>           <td>chunk prefill 提升长 prompt 效率</td></tr>
+    <tr><td><code>rollout.disable_log_stats</code></td>                 <td>关 vLLM 自己的 stats 输出</td></tr>
+  </tbody>
+</table>
+
+<h2>7.4 SGLang 后端的差异</h2>
+
+<table>
+  <thead><tr><th>能力</th><th>vLLM</th><th>SGLang</th></tr></thead>
+  <tbody>
+    <tr><td>continuous batching</td>     <td>✅</td>           <td>✅</td></tr>
+    <tr><td>PagedAttention</td>          <td>✅</td>           <td>✅</td></tr>
+    <tr><td>多轮工具调用 (function call)</td><td>支持但需自拼</td><td>原生 RadixAttention 共享前缀</td></tr>
+    <tr><td>长上下文（&gt;128K）</td>      <td>支持但较慢</td>    <td>较快</td></tr>
+    <tr><td>权重热更新</td>              <td>需要 cold restart</td><td>支持 weight update API</td></tr>
+    <tr><td>verl 集成成熟度</td>          <td>最稳定</td>        <td>稳定</td></tr>
+  </tbody>
+</table>
+
+<p>切换：</p>
+<pre><code>actor_rollout_ref.rollout.name=sglang
+actor_rollout_ref.rollout.tensor_model_parallel_size=2
+actor_rollout_ref.rollout.gpu_memory_utilization=0.6</code></pre>
+
+<h2>7.5 rollout TP 度怎么选</h2>
+
+<p>核心矛盾：</p>
+
+<ul>
+  <li>TP 越大 → 单次生成显存压力越低；</li>
+  <li>TP 越大 → 通信占比越高；</li>
+  <li>TP 必须能整除 GPU 数（actor 共置时 = 节点 GPU 数）。</li>
+</ul>
+
+<p>常见经验值（H100/A100 80G）：</p>
+
+<table>
+  <thead><tr><th>模型</th><th>推荐 rollout TP</th></tr></thead>
+  <tbody>
+    <tr><td>≤ 4B</td>          <td>1</td></tr>
+    <tr><td>7B-13B</td>        <td>2</td></tr>
+    <tr><td>30B</td>           <td>2 或 4</td></tr>
+    <tr><td>70B</td>           <td>4 或 8</td></tr>
+    <tr><td>235B+ MoE</td>     <td>8</td></tr>
+  </tbody>
+</table>
+
+<h2>7.6 rollout.n：GRPO 组大小</h2>
+
+<p>GRPO 需要对同一 prompt 采样 $n$ 个 response 做组内归一化：</p>
+
+<table>
+  <thead><tr><th><code>rollout.n</code></th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td>1</td>      <td>非 GRPO（PPO / REINFORCE）</td></tr>
+    <tr><td>4</td>      <td>GRPO 最小可行</td></tr>
+    <tr><td>5-8</td>     <td>常见推荐</td></tr>
+    <tr><td>16+</td>    <td>R1 / DAPO 风格"高 sample efficiency"，开销大</td></tr>
+  </tbody>
+</table>
+
+<h2>7.7 权重 resharding：vLLM ↔ FSDP 的桥</h2>
+
+<p>训练 actor 用 FSDP 切，rollout 用 vLLM 自家 TP 切。<strong>切法不同，无法直接对接</strong>，verl 在 <code>verl/workers/sharding_manager/fsdp_vllm.py</code> 等文件里写了双向转换：</p>
+
+<ol>
+  <li>FSDP 把分片参数 all-gather 到 rank 0；</li>
+  <li>按 vLLM 期望的布局把参数 dispatch 给每个 vLLM TP rank；</li>
+  <li>rollout 完成，KV cache 清掉；</li>
+  <li>FSDP 重新建 shard。</li>
+</ol>
+
+<p>这一步是 hybrid engine 的命脉。新模型架构如果 sharding manager 不支持，<strong>rollout 阶段会报形状不匹配</strong>，需要按现有模板加适配。</p>
+
+<h2>7.8 rollout correction：把"模型实际生成"调成"真实数据"</h2>
+
+<p>问题：训练用的 model.forward 算的 logp，和 rollout 引擎实际采样时的 logp，可能因<strong>实现差异</strong>（kernel、数值精度、attention 实现）不完全一致。这种 mismatch 会让 PPO 的 importance ratio 偏离真实值。</p>
+
+<p>verl 提供 rollout correction：</p>
+
+<pre><code>algorithm.rollout_correction.enable=true
+algorithm.rollout_correction.method=is        # importance sampling</code></pre>
+
+<p>详细机制见 <code>verl/trainer/config/algorithm/rollout_correction.yaml</code>。新出的 <strong>vexact</strong> 就是为了彻底消除这个 mismatch 设计的。</p>
+
+<h2>7.9 router replay：MoE rollout 的特殊处理</h2>
+
+<p>MoE 模型的 expert 路由有<strong>随机性</strong>，训练和推理可能选不同 expert。verl 在 2026/04 PyTorch Conference Europe 上展示了 <strong>Router Replay</strong>：让 rollout 时记录每 token 的 expert 选择，训练 forward 重放相同选择，保证数值一致。</p>
+
+<p>配置：</p>
+
+<pre><code>actor_rollout_ref.rollout.router_replay=true</code></pre>
+
+<h2>7.10 调优清单</h2>
+
+<table>
+  <thead><tr><th style="width:200px">现象</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td>rollout 阶段 OOM</td>                    <td>降 <code>gpu_memory_utilization</code>；升 TP</td></tr>
+    <tr><td>rollout 阶段慢</td>                       <td>升 <code>max_num_batched_tokens</code>；用 chunked prefill</td></tr>
+    <tr><td>权重 resharding 慢</td>                    <td>开 streaming sharding；用 vexact</td></tr>
+    <tr><td>训练后 logp 与 rollout logp 差距大</td>     <td>开 <code>rollout_correction</code> 或换 vexact</td></tr>
+    <tr><td>MoE 训练数值不稳</td>                      <td>开 <code>router_replay</code></td></tr>
+    <tr><td>SGLang init 慢</td>                       <td>关 <code>enforce_eager</code>，重用 CUDA graph 缓存</td></tr>
+  </tbody>
+</table>
+
+<h2>7.12 <code>ServerAdapter</code>：rollout 端真正在做什么</h2>
+
+<p>verl 的 rollout 都是<strong>"客户端 + 独立 server 进程"</strong>架构。Server 是 Ray actor（vLLM <code>AsyncLLMEngine</code> / SGLang <code>http_server</code>），客户端是 worker 里的 <code>ServerAdapter</code>。两类后端的对照：</p>
+
+<table>
+  <thead><tr><th style="width:160px">维度</th><th>vLLM</th><th>SGLang</th></tr></thead>
+  <tbody>
+    <tr><td>客户端文件</td>          <td><code>workers/rollout/vllm_rollout/vllm_rollout.py:61 ServerAdapter</code></td><td><code>workers/rollout/sglang_rollout/sglang_rollout.py:95 ServerAdapter</code></td></tr>
+    <tr><td>weight 传输通道</td>      <td>CUDA IPC / 共享内存 / ZMQ</td><td>HTTP（POST /update_weights）</td></tr>
+    <tr><td>调用方式</td>            <td><code>server_handle.collective_rpc()</code> 走 Ray</td><td><code>AsyncHttpServerAdapter</code> 走 HTTP</td></tr>
+    <tr><td>sleep / wake</td>        <td>Ray RPC <code>wake_up(tags=...)</code> / <code>sleep(level=...)</code></td><td>HTTP /resume_memory_occupation / /release_memory_occupation</td></tr>
+    <tr><td>LoRA 增量加载</td>        <td>原生支持，需要 <code>VLLM_ALLOW_RUNTIME_LORA_UPDATING=true</code></td><td>原生支持，单独 endpoint 上传 adapter</td></tr>
+    <tr><td>FP8 量化推理</td>         <td>需手动 quant 模型</td>      <td>客户端内联 wrap（sglang_rollout.py:329–339）</td></tr>
+    <tr><td>Prefill-Decode 分离</td>  <td>不支持</td>                  <td>原生支持（见下节）</td></tr>
+  </tbody>
+</table>
+
+<p>两者都做的事：</p>
+
+<ul>
+  <li>客户端只在 <strong>rank 0 of rollout group</strong>（确切说是 TP 内的 rank 0）真正发请求，其他 rank 在 collective 里参与即可；</li>
+  <li>同时跑多副本（<code>data_parallel_size&gt;1</code>）时，每个副本对应一个 server actor，名字形如 <code>vllm_server_{replica_rank}</code>。</li>
+</ul>
+
+<h2>7.13 <code>BucketedWeightSender</code>：vLLM 的 IPC 优化</h2>
+
+<p>vLLM 这条路最快的原因之一是<strong>不走 HTTP，走 CUDA IPC</strong>。<code>vllm_rollout.py:178–182</code> 调用的 <code>BucketedWeightSender</code> 做的事：</p>
+
+<ol>
+  <li>把训练侧 yield 的 <code>(name, tensor)</code> 累积成 ≈ 100 MB 的 bucket；</li>
+  <li>桶满了，通过 CUDA IPC handle（同节点）或 ZMQ（跨节点）发给 vLLM server；</li>
+  <li>server 端 <code>update_weights_from_ipc</code> 在 GPU 上直接 <code>rebuild_cuda_tensor()</code>——<strong>零拷贝</strong>。</li>
+</ol>
+
+<p>同节点情况下整个 update_weights 的实际数据移动量是<strong>极小的</strong>——只传 IPC handle 而不传张量本身。这是 colocate 模式的性能基础。</p>
+
+<h2>7.14 SGLang Prefill-Decode 分离（PD disaggregation）</h2>
+
+<p>SGLang 在长 CoT 训练场景下有个独门能力：<strong>把 prefill 和 decode 分到不同的 server actor</strong>，各自调整资源。代码在 <code>sglang_rollout.py:160–181</code>：</p>
+
+<table>
+  <thead><tr><th style="width:160px">字段</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>_pd_role</code></td>      <td><code>"prefill"</code> 或 <code>"decode"</code></td></tr>
+    <tr><td><code>_pd_server_index</code></td><td>这一角色下第几个 server actor</td></tr>
+    <tr><td>server actor 名规则</td>          <td><code>sglang_server_{replica}_{node_rank}</code>（colocated）<br><code>sglang_server_decode_{replica}_{idx}</code>（disaggregated）</td></tr>
+  </tbody>
+</table>
+
+<p>用途：long CoT 训练里 prefill / decode 计算特性差异巨大——prefill 算力受限，decode 带宽受限。把它们分到不同 GPU 池可以分别调参、各自达到最大吞吐。配置入口：<code>actor_rollout_ref.rollout.disaggregation: { mode: pd, ... }</code>。</p>
+
+<h2>7.15 vexact：金标 rollout 后端</h2>
+
+<p>2026-05 引入的 <code>verl-project/vexact</code> 是个独立 Python 包，但 verl 提供了内置对接。它的存在理由：<strong>排除"训推 logits 不一致"作为 PPO 不收敛的可能</strong>。</p>
+
+<table>
+  <thead><tr><th style="width:200px">特性</th><th>vexact</th><th>vLLM / SGLang</th></tr></thead>
+  <tbody>
+    <tr><td>训练侧 logits</td>          <td>与 rollout 完全一致</td>      <td>有 small numerical drift</td></tr>
+    <tr><td>底层实现</td>              <td>共享 HF transformer 定义，batch-invariant kernel</td><td>各自的 fused kernel</td></tr>
+    <tr><td>吞吐</td>                   <td>低（HF 级别）</td>             <td>高</td></tr>
+    <tr><td>典型用法</td>               <td>"调试一组 step 看 IS ratio 是不是 ≈ 1"</td><td>生产训练</td></tr>
+  </tbody>
+</table>
+
+<p>启用方式：YAML 加 <code>actor_rollout_ref.rollout.name: vexact</code>。一切 rollout 接口和 vLLM/SGLang 兼容，可以直接对照实验。
+
+<h2>7.16 选型决策树（最终版）</h2>
+
+<div class="mermaid">
+flowchart TB
+  Q1{多模态 / 扩散?}
+  Q1 -- 是 --> Omni[verl-omni + 内嵌 backend]
+  Q1 -- 否 --> Q2{长 CoT / 多轮工具调用 / 需要 PD 分离?}
+  Q2 -- 是 --> SG[SGLang]
+  Q2 -- 否 --> Q3{需要绝对训推一致 / 调试 IS ratio?}
+  Q3 -- 是 --> Vexact[vexact]
+  Q3 -- 否 --> Q4{NVIDIA TRT 集群 / 极致吞吐?}
+  Q4 -- 是 --> TRT[TensorRT-LLM]
+  Q4 -- 否 --> VLLM[vLLM 默认]
+</div>
+
+<h2>7.17 这章你需要带走什么</h2>
+
+<ul>
+  <li>知道 verl 给你 vLLM / SGLang / TRT-LLM / HF / vexact 五条采样后端；</li>
+  <li>新手默认 vLLM 即可，遇到长上下文 / 多轮工具调用考虑 SGLang；</li>
+  <li>会调 <code>tensor_model_parallel_size</code> / <code>gpu_memory_utilization</code> / <code>n</code> 三个最关键字段；</li>
+  <li>理解"训推 mismatch"问题，知道 rollout correction / vexact 是干什么的；</li>
+  <li>看到 <code>ServerAdapter</code> 知道它是 worker 内的客户端，真正跑模型的是同名 Ray actor；</li>
+  <li>SGLang 的 PD disaggregation 是 long CoT 训练的杀手锏。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch06.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">训练后端：FSDP / Megatron 两条路</div>
+  </a>
+  <a class="next" href="ch08.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">配置系统：Hydra YAML</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

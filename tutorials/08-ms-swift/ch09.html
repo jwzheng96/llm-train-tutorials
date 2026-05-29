@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 9 章 · Megatron 与多机 · ms-swift</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">ms-swift</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 swift sft</a></li>
+    <li><a data-num="04" href="ch04.html">ModelType / Template / Dataset</a></li>
+    <li><a data-num="05" href="ch05.html">命令行参数地图</a></li>
+    <li><a data-num="06" href="ch06.html">训练算法</a></li>
+    <li><a data-num="07" href="ch07.html">PEFT 全谱</a></li>
+    <li><a data-num="08" href="ch08.html">多模态</a></li>
+    <li class="current"><a data-num="09" href="ch09.html">Megatron 与多机</a></li>
+    <li><a data-num="10" href="ch10.html">推理与量化</a></li>
+    <li><a data-num="11" href="ch11.html">常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">阿里云 DSW / PAI 部署</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">ms-swift</a><span class="sep">›</span>第 9 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 09</div>
+  <h1>Megatron 集成与多机训练</h1>
+  <div class="meta"><span>📌 commit <code>b58b1bd</code></span><span>训 70B+ 时切到 Megatron 后端</span></div>
+</div>
+
+<p class="lead">默认 ms-swift 走 HF Transformers + DeepSpeed 路径，对 ≤ 13B 模型够用。训 70B+ 模型时需要切到 Megatron 后端启用 TP/PP 并行。</p>
+
+<h2 class="section"><span class="secnum">9.1</span>两条后端路径</h2>
+
+<table>
+  <thead><tr><th></th><th>默认 (HF)</th><th>Megatron 后端</th></tr></thead>
+  <tbody>
+    <tr><td>分布式</td><td>DeepSpeed ZeRO-2/3</td><td>TP + PP + DP + SP</td></tr>
+    <tr><td>模型实现</td><td>transformers</td><td>Megatron-Core ParallelLinear</td></tr>
+    <tr><td>支持规模</td><td>≤ 70B (ZeRO-3)</td><td>≥ 100B 都行</td></tr>
+    <tr><td>易用性</td><td>★★★★★</td><td>★★★</td></tr>
+    <tr><td>性能 (70B+ 多机)</td><td>★★★</td><td>★★★★★</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">9.2</span>启用 Megatron 后端</h2>
+
+<pre><code>swift sft \
+    --model Qwen/Qwen2.5-72B-Instruct \
+    --dataset alpaca-zh \
+    --train_type lora \
+    --megatron \                          # ★ 开启 Megatron 后端
+    --tensor_model_parallel_size 4 \
+    --pipeline_model_parallel_size 2 \
+    --sequence_parallel \
+    --fp8 \                                # H100/H200 可开
+    --num_train_epochs 1 \
+    --learning_rate 1e-4 \
+    --per_device_train_batch_size 1 \
+    --gradient_accumulation_steps 16</code></pre>
+
+<p>注意切到 Megatron 后端后，模型需要先转 Megatron 格式：</p>
+
+<pre><code>swift export \
+    --model Qwen/Qwen2.5-72B-Instruct \
+    --to_mcore true \                     # ★ HF → Megatron-Core
+    --output_dir ./qwen2.5-72b-mcore</code></pre>
+
+<p>训完后再转回 HF：</p>
+
+<pre><code>swift export \
+    --mcore_model ./output \
+    --to_hf true \
+    --output_dir ./qwen2.5-72b-hf</code></pre>
+
+<h2 class="section"><span class="secnum">9.3</span>多机：用 torchrun 或 PAI</h2>
+
+<h3>torchrun 多机</h3>
+
+<pre><code># 每台机器都跑
+NNODES=4
+NODE_RANK=$RANK            # 0, 1, 2, 3
+MASTER_ADDR=10.0.0.5
+MASTER_PORT=12355
+
+NPROC_PER_NODE=8 \
+torchrun \
+    --nproc_per_node=8 \
+    --nnodes=$NNODES \
+    --node_rank=$NODE_RANK \
+    --master_addr=$MASTER_ADDR \
+    --master_port=$MASTER_PORT \
+    $(which swift) sft \
+        --model Qwen/Qwen2.5-72B-Instruct \
+        --megatron \
+        --tensor_model_parallel_size 8 \
+        --pipeline_model_parallel_size 4 \
+        ...</code></pre>
+
+<h3>4 节点 32 卡 70B 推荐配置</h3>
+
+<table>
+  <thead><tr><th>并行</th><th>值</th><th>原因</th></tr></thead>
+  <tbody>
+    <tr><td>TP</td><td>8</td><td>NVLink 域内</td></tr>
+    <tr><td>PP</td><td>4</td><td>跨节点</td></tr>
+    <tr><td>DP</td><td>1</td><td>32 / (8*4) = 1</td></tr>
+    <tr><td>SP</td><td>true</td><td>配合 TP</td></tr>
+    <tr><td>ZeRO</td><td>1</td><td>切 optim</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">9.4</span>性能基线</h2>
+
+<p>Qwen2.5-72B、4 节点 × 8 H100、bf16、SFT LoRA、seqlen=4K：</p>
+
+<table>
+  <thead><tr><th>后端</th><th>tokens/s/GPU</th><th>MFU</th></tr></thead>
+  <tbody>
+    <tr><td>HF + DeepSpeed ZeRO-3</td><td>~480</td><td>~22%</td></tr>
+    <tr><td>Megatron TP=8 PP=4</td><td>~1,650</td><td>~52%</td></tr>
+    <tr><td>Megatron + FP8</td><td>~2,200</td><td>~64%</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">9.5</span>什么时候不该用 Megatron 后端</h2>
+
+<ul>
+  <li>≤ 13B 模型，ZeRO-2/3 完全够；</li>
+  <li>多模态训练（Megatron 后端的 VLM 兼容性不全）；</li>
+  <li>开发期间快速迭代（HF 后端 reload 更快）；</li>
+  <li>非 NVIDIA GPU（Megatron-Core 主要测过 NVIDIA）。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">9.6</span>常见踩坑</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>to_mcore 转换 OOM</td><td>转换在 CPU 上做，要 200+ GB RAM；分块或用大内存机</td></tr>
+    <tr><td>NCCL hang</td><td>多机要 IB；查 <code>NCCL_SOCKET_IFNAME</code></td></tr>
+    <tr><td>tp_size × pp_size 不整除 world_size</td><td>调整两者或卡数</td></tr>
+    <tr><td>Megatron 后端 LoRA 不生效</td><td>检查 target_modules，Megatron 风格名 (linear_qkv)</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">9.7</span>mcore-bridge：v4 的 Megatron 桥</h2>
+
+<p>v4 的 Megatron 路径靠独立包 <strong><code>mcore-bridge</code></strong>（&ge; 1.3.0）。位置 <code>swift/megatron/init.py:124</code>。</p>
+
+<p>核心机制：</p>
+
+<table>
+  <thead><tr><th style="width:280px">机制</th><th>位置</th></tr></thead>
+  <tbody>
+    <tr><td>HF → Megatron 权重转换</td>           <td>用 <code>GPTBridge</code> 把 HF weight 切到 TP 维度，导出 Megatron checkpoint</td></tr>
+    <tr><td>Megatron → HF 反向转换</td>           <td>monkey-patch 的 <code>GPTBridge.save_weights()</code> 重组分片 + 注入 ModelScope metadata</td></tr>
+    <tr><td>Megatron-Core 环境初始化</td>           <td><code>init_megatron_env()</code>（init.py:211）打几个补丁让 NCCL / UVM 与 swift 兼容</td></tr>
+    <tr><td>config 保留</td>                       <td>把 <code>hf_config</code> 存进 Megatron checkpoint；LoRA 时还存 PEFT config</td></tr>
+  </tbody>
+</table>
+
+<p>init.py 真实做的几个 patch：</p>
+
+<ul>
+  <li><code>_patch_unified_memory()</code> — 关 NvLink UVM 防多机 hang；</li>
+  <li><code>_patch_mcore_bridge()</code> — 扩展 weight saving 支持 LoRA + metadata；</li>
+  <li><code>_patch_torch_FileSystemReader()</code> — 16 worker 并行读 checkpoint。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">9.8</span>5D 并行真实字段</h2>
+
+<p>本章前面只列了 TP / PP / SP。v4 全栈 Megatron 实际支持 5D 并行，对应 5 个字段：</p>
+
+<table>
+  <thead><tr><th style="width:240px">维度</th><th>flag</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td>Tensor Parallel</td>          <td><code>--tensor_model_parallel_size N</code></td>          <td>列/行切矩阵</td></tr>
+    <tr><td>Pipeline Parallel</td>         <td><code>--pipeline_model_parallel_size N</code></td>         <td>层切到不同 stage</td></tr>
+    <tr><td>Virtual Pipeline</td>           <td><code>--virtual_pipeline_model_parallel_size N</code></td><td>"Interleaved 1F1B"，降低 bubble</td></tr>
+    <tr><td>Context Parallel</td>           <td><code>--context_parallel_size N</code></td>               <td>长序列沿 seq 维切（同 Ulysses）</td></tr>
+    <tr><td>Expert Parallel</td>            <td><code>--expert_model_parallel_size N</code></td>          <td>MoE expert 切到不同卡</td></tr>
+  </tbody>
+</table>
+
+<p>约束：<code>TP × PP × CP × DP = world_size</code>，EP 是 MoE 模型内独立维度。1T 模型实战常配 <code>TP=8 PP=8 CP=2 EP=8</code>。</p>
+
+<h2 class="section"><span class="secnum">9.9</span>Sequence Parallel：Ulysses + ZigZag Ring</h2>
+
+<p>2025-Q3 引入的序列并行体系在 <code>swift/sequence_parallel/</code>，提供两种实现：</p>
+
+<table>
+  <thead><tr><th style="width:200px">方法</th><th>位置</th><th>原理</th><th>适用</th></tr></thead>
+  <tbody>
+    <tr><td>Ulysses</td>              <td><code>ulysses.py</code>（40 KB）</td>      <td>Q/K/V 沿 head 维 all-to-all 切分</td><td>带宽充足（NVLink），中长序列</td></tr>
+    <tr><td>ZigZag Ring Attention</td><td><code>zigzag_ring_attn.py</code>（26 KB）</td><td>token 沿 ring P2P 流动，不全聚集</td><td>跨机带宽紧、极长序列</td></tr>
+    <tr><td>ZigZag Ring NPU</td>       <td><code>zigzag_ring_attn_npu.py</code></td>  <td>同上 + 华为昇腾优化</td><td>NPU 集群</td></tr>
+  </tbody>
+</table>
+
+<p>开启方式：<code>--sequence_parallel_size N --sequence_parallel_mode ulysses</code>（或 <code>zigzag_ring</code>）。配合 packing + flash-attn，<strong>能训百万 token 上下文</strong>。</p>
+
+<h2 class="section"><span class="secnum">9.10</span>Ray 编排（MegatronRayPipeline）</h2>
+
+<p>2025-10 新增的 <code>swift/ray/megatron/</code> 把 Megatron + GRPO 跑在 Ray 上：</p>
+
+<table>
+  <thead><tr><th style="width:280px">组件</th><th>位置</th></tr></thead>
+  <tbody>
+    <tr><td><code>MegatronRayPipeline</code></td>                <td><code>swift/ray/megatron/pipeline.py</code></td></tr>
+    <tr><td><code>megatron_worker.py</code></td>                  <td>训练 worker（包 Megatron-LM）</td></tr>
+    <tr><td><code>worker_group.py</code></td>                    <td>管理 TP / PP / EP worker 组</td></tr>
+    <tr><td><code>grpo_trainer.py</code></td>                    <td>driver 侧 GRPO，协调 train + rollout</td></tr>
+    <tr><td><code>rollout/ray_vllm_engine.py</code></td>           <td>vLLM 作为 rollout Ray actor</td></tr>
+    <tr><td><code>rollout/weight_transfer.py</code></td>          <td>train ↔ rollout 权重同步（NCCL）</td></tr>
+    <tr><td><code>checkpoint_engine/nccl.py</code></td>            <td>checkpoint NCCL collective 协调</td></tr>
+  </tbody>
+</table>
+
+<p>YAML 驱动：<code>swift rlhf my.ray.yaml</code> 自动起 Ray 集群。这是 ms-swift 与 verl / OpenRLHF 拉平的关键能力。</p>
+
+<h2 class="section"><span class="secnum">9.11</span>这章你需要带走的</h2>
+<ul>
+  <li>≤ 13B 用默认 HF + ZeRO；≥ 70B 切到 Megatron 后端；</li>
+  <li>Megatron 模式要先 <code>swift export --to_mcore</code> 转格式；</li>
+  <li>多机 4×8 70B 经典配置：TP=8 PP=4 SP=true；</li>
+  <li>开 FP8 可再 30% 加速（H100/H200）。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch08.html"><div class="direction">← 上一章</div><div class="title">多模态</div></a>
+  <a class="next" href="ch10.html"><div class="direction">下一章 →</div><div class="title">推理与量化</div></a>
+</div>
+</main></div></body></html>

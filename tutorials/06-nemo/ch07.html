@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 7 章 · PEFT in NeMo · NeMo</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">NeMo</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装：Docker 是首选</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手</a></li>
+    <li><a data-num="04" href="ch04.html">NeMo Megatron 与 Megatron-Core</a></li>
+    <li><a data-num="05" href="ch05.html">Hydra 配置系统</a></li>
+    <li><a data-num="06" href="ch06.html">数据准备</a></li>
+    <li class="current"><a data-num="07" href="ch07.html">PEFT in NeMo</a></li>
+    <li><a data-num="08" href="ch08.html">NeMo Aligner</a></li>
+    <li><a data-num="09" href="ch09.html">多模态</a></li>
+    <li><a data-num="10" href="ch10.html">TensorRT-LLM 集成</a></li>
+    <li><a data-num="11" href="ch11.html">调试与调优</a></li>
+    <li><a data-num="12" href="ch12.html">Checkpoint 转换</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">NeMo</a><span class="sep">›</span>第 7 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 07</div>
+  <h1>PEFT in NeMo：LoRA / Adapter / IA³</h1>
+  <div class="meta"><span>📌 commit <code>2ea3e0f</code></span><span>NeMo 自家的 PEFT 实现</span></div>
+</div>
+
+<p class="lead">NeMo 不直接用 HF PEFT，而是自己实现了一套兼容 Megatron-Core ParallelLinear 的 PEFT 子系统。本章讲它的设计、用法、与 HF PEFT 的差别。</p>
+
+<h2 class="section"><span class="secnum">7.1</span>为什么 NeMo 不用 HF PEFT</h2>
+
+<p>NeMo 模型的 Linear 用的是 Megatron-Core 的 <code>ColumnParallelLinear / RowParallelLinear</code>（带 TP 切分）。HF PEFT 假设 <code>nn.Linear</code>，套上来会出错——LoRA 的 BA 矩阵也需要按 TP 切分。NeMo 自己写了一套 ParallelLinear-aware 的 PEFT。</p>
+
+<h2 class="section"><span class="secnum">7.2</span>支持的 PEFT 方法</h2>
+
+<table>
+  <thead><tr><th>方法</th><th>NeMo 类</th><th>类比 HF PEFT</th></tr></thead>
+  <tbody>
+    <tr><td>LoRA</td><td><code>LoraModule</code></td><td>LoRA</td></tr>
+    <tr><td>DoRA</td><td>同上，开 <code>variant='dora'</code></td><td>DoRA</td></tr>
+    <tr><td>IA³</td><td><code>IA3Module</code></td><td>IA3</td></tr>
+    <tr><td>P-Tuning</td><td><code>PTuningModule</code></td><td>P-Tuning v1</td></tr>
+    <tr><td>Adapter</td><td><code>AdapterModule</code></td><td>—（HF PEFT 无）</td></tr>
+    <tr><td>Canonical LoRA</td><td>—</td><td>同 LoRA</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">7.3</span>用 NeMo LoRA（2.x 风格）</h2>
+
+<pre><code>from nemo.collections.llm.peft import LoRA
+from nemo.collections.llm.recipes import llama3_8b
+
+# 1) 选 base recipe
+recipe = llama3_8b.finetune_recipe(dir="./out", name="llama3-lora")
+
+# 2) 注入 PEFT
+recipe.peft = LoRA(
+    target_modules=["linear_qkv", "linear_proj"],
+    dim=32,
+    alpha=64,
+    dropout=0.05,
+)
+
+# 3) 训
+import nemo_run as run
+run.run(recipe, executor=run.LocalExecutor(ntasks_per_node=8))</code></pre>
+
+<h2 class="section"><span class="secnum">7.4</span>用 NeMo LoRA（1.x YAML 风格）</h2>
+
+<pre><code># 在 finetune YAML 里
+model:
+  peft:
+    peft_scheme: lora       # lora / dora / ia3 / ptuning / adapter
+    lora_tuning:
+      target_modules: [linear_qkv, linear_proj]
+      adapter_dim: 32
+      adapter_dropout: 0.05
+      alpha: 64
+      a_init_method: xavier
+      column_init_method: xavier
+      row_init_method: zero</code></pre>
+
+<h2 class="section"><span class="secnum">7.5</span>target_modules 命名</h2>
+
+<p>NeMo 的层名跟 HF 不同，因为是 Megatron-Core 风格：</p>
+
+<table>
+  <thead><tr><th>HF 名</th><th>NeMo 名</th></tr></thead>
+  <tbody>
+    <tr><td>q_proj / k_proj / v_proj（分开）</td><td><strong>linear_qkv</strong>（fused）</td></tr>
+    <tr><td>o_proj</td><td>linear_proj</td></tr>
+    <tr><td>gate_proj + up_proj</td><td><strong>linear_fc1</strong>（fused）</td></tr>
+    <tr><td>down_proj</td><td>linear_fc2</td></tr>
+  </tbody>
+</table>
+
+<p>NeMo 默认把 QKV 和 gate+up 各自合并成一个 fused linear，因此 LoRA 也只对 fused 后整体加。</p>
+
+<h2 class="section"><span class="secnum">7.6</span>SFT + LoRA 完整脚本</h2>
+
+<pre><code>from nemo.collections.llm.recipes import llama3_8b
+from nemo.collections.llm.peft import LoRA
+import nemo_run as run
+
+recipe = llama3_8b.finetune_recipe(
+    dir="./sft_lora_out",
+    name="llama3-sft",
+    num_nodes=1, num_gpus_per_node=8,
+)
+recipe.peft = LoRA(
+    target_modules=["linear_qkv", "linear_proj", "linear_fc1", "linear_fc2"],
+    dim=16, alpha=32,
+)
+recipe.data = run.Config(
+    "nemo.collections.llm.SquadDataModule",
+    seq_length=2048, global_batch_size=128,
+)
+recipe.trainer.max_steps = 1000
+recipe.optim.config.lr = 1e-4
+
+run.run(recipe, executor=run.LocalExecutor(ntasks_per_node=8))</code></pre>
+
+<h2 class="section"><span class="secnum">7.7</span>训完保存 / 加载</h2>
+
+<pre><code># 保存：NeMo .nemo 格式
+recipe.resume.path = "./sft_lora_out/checkpoints/last.ckpt"
+# 训完目录会有 .nemo 包，包含 adapter weights
+
+# 加载推理
+from nemo.collections.llm.peft import LoraModelMixin
+model = ...  # 加载 base
+model.add_adapter("my_lora", "./sft_lora_out/.../*.nemo")
+model.set_active_adapter("my_lora")</code></pre>
+
+<h2 class="section"><span class="secnum">7.8</span>转换为 HF 格式（推理常需）</h2>
+
+<pre><code>python scripts/checkpoint_converters/convert_llama_nemo_to_hf.py \
+    --input_name_or_path ./sft_lora_out/llama3-8b-lora.nemo \
+    --output_path ./hf_lora_out \
+    --hf_input_path meta-llama/Meta-Llama-3-8B</code></pre>
+
+<p>转完可以用 HF + PEFT 直接加载，详见 ch12。</p>
+
+<h2 class="section"><span class="secnum">7.9</span>性能（NeMo LoRA vs HF PEFT）</h2>
+
+<table>
+  <thead><tr><th>方案</th><th>速度</th><th>显存</th><th>备注</th></tr></thead>
+  <tbody>
+    <tr><td>HF PEFT + transformers</td><td>baseline</td><td>baseline</td><td>简单</td></tr>
+    <tr><td>NeMo LoRA + MCore</td><td>1.5-2×</td><td>稍省</td><td>支持 TP/PP/SP</td></tr>
+    <tr><td>NeMo + DoRA</td><td>~1.3×（vs HF）</td><td>+5%</td><td>变体支持</td></tr>
+  </tbody>
+</table>
+
+<p>NeMo 的 LoRA 在大模型 + 多机场景明显更快（HF PEFT 在 TP &gt; 1 时不工作）。</p>
+
+<h2 class="section"><span class="secnum">7.10</span>这章你需要带走的</h2>
+<ul>
+  <li>NeMo 自家 PEFT 支持 LoRA / DoRA / IA³ / P-Tuning / Adapter；</li>
+  <li>不能直接用 HF PEFT，因为 Linear 是 Megatron-Core 切分版；</li>
+  <li>target_modules：<code>linear_qkv / linear_proj / linear_fc1 / linear_fc2</code>（注意是 fused）；</li>
+  <li>多机大模型场景 NeMo LoRA 比 HF PEFT 快 1.5-2×；</li>
+  <li>训完用 <code>convert_llama_nemo_to_hf.py</code> 转给 HF 生态用。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch06.html"><div class="direction">← 上一章</div><div class="title">数据准备</div></a>
+  <a class="next" href="ch08.html"><div class="direction">下一章 →</div><div class="title">NeMo Aligner</div></a>
+</div>
+</main></div></body></html>

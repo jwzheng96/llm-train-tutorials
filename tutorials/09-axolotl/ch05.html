@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 5 章 · 数据集格式与 type · Axolotl</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Axolotl</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装：Docker / Modal / 本地</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 QLoRA</a></li>
+    <li><a data-num="04" href="ch04.html">配置文件结构</a></li>
+    <li class="current"><a data-num="05" href="ch05.html">数据集格式与 type</a></li>
+    <li><a data-num="06" href="ch06.html">训练算法</a></li>
+    <li><a data-num="07" href="ch07.html">PEFT 与量化</a></li>
+    <li><a data-num="08" href="ch08.html">DeepSpeed / FSDP</a></li>
+    <li><a data-num="09" href="ch09.html">自定义 prompt 模板</a></li>
+    <li><a data-num="10" href="ch10.html">实战 Hermes 风格对话</a></li>
+    <li><a data-num="11" href="ch11.html">常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">导出与 Inference</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">Axolotl</a><span class="sep">›</span>第 5 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 05</div>
+  <h1>数据集格式与 type 字段</h1>
+  <div class="meta"><span>📌 commit <code>ab1a0d8</code></span><span>支持 20+ 数据格式的关键</span></div>
+</div>
+
+<p class="lead">Axolotl 的 <code>datasets[i].type</code> 决定数据怎么解析成 input_ids + labels。本章把常见 type 都过一遍，再讲怎么自定义。</p>
+
+<h2 class="section"><span class="secnum">5.1</span>type 全清单（常用）</h2>
+
+<table>
+  <thead><tr><th>type</th><th>预期数据列</th><th>典型场景</th></tr></thead>
+  <tbody>
+    <tr><td><code>alpaca</code></td><td>instruction / input / output</td><td>Alpaca / GPT4 SFT</td></tr>
+    <tr><td><code>alpaca_chat</code></td><td>同上，但带多轮</td><td>多轮 alpaca</td></tr>
+    <tr><td><code>chat_template</code></td><td>messages</td><td>★ 通用 chat</td></tr>
+    <tr><td><code>sharegpt</code></td><td>conversations: [{from, value}]</td><td>ShareGPT 风格</td></tr>
+    <tr><td><code>completion</code></td><td>text</td><td>continued pretraining</td></tr>
+    <tr><td><code>oasst</code></td><td>OASST 树状</td><td>OpenAssistant</td></tr>
+    <tr><td><code>jeopardy</code></td><td>question / answer</td><td>QA 风格</td></tr>
+    <tr><td><code>summarizetldr</code></td><td>article / summary</td><td>摘要</td></tr>
+    <tr><td><code>tokens_only</code></td><td>已 tokenize 的 input_ids</td><td>性能优化</td></tr>
+    <tr><td><code>dpo / kto / orpo</code></td><td>chosen / rejected</td><td>对齐</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">5.2</span>chat_template 类型（最通用）</h2>
+
+<pre><code>datasets:
+  - path: ./my_chat.jsonl
+    type: chat_template
+    chat_template: llama3              # tokenizer 自带 chat template
+    field_messages: messages           # 数据列名
+    message_field_role: role
+    message_field_content: content
+    roles:                              # 每个 role 是否算 loss
+      user:
+        - human
+      assistant:
+        - gpt
+        - assistant</code></pre>
+
+<p>对应 jsonl：</p>
+
+<pre><code>{"messages": [
+  {"role": "user", "content": "..."},
+  {"role": "assistant", "content": "..."}
+]}</code></pre>
+
+<h2 class="section"><span class="secnum">5.3</span>alpaca 类型</h2>
+
+<pre><code>datasets:
+  - path: tatsu-lab/alpaca
+    type: alpaca
+
+# 数据列
+{"instruction": "...", "input": "...", "output": "..."}</code></pre>
+
+<p>Axolotl 自动拼成 <code>### Instruction:\n... ### Input:\n... ### Response:\n...</code>。
+注意：alpaca 是非 chat 模板，<strong>有 instruction-following 格式但没 chat 角色</strong>。</p>
+
+<h2 class="section"><span class="secnum">5.4</span>sharegpt 类型</h2>
+
+<pre><code>datasets:
+  - path: ./sharegpt.jsonl
+    type: sharegpt
+
+# 数据列
+{"conversations": [
+  {"from": "human", "value": "..."},
+  {"from": "gpt", "value": "..."}
+]}</code></pre>
+
+<h2 class="section"><span class="secnum">5.5</span>DPO / KTO 数据</h2>
+
+<pre><code>rl: dpo
+datasets:
+  - path: HuggingFaceH4/ultrafeedback_binarized
+    split: train_prefs
+    type: chatml.intel                   # 命名约定 = type + variant
+
+# 内部期望
+{"prompt": "...", "chosen": "...", "rejected": "..."}</code></pre>
+
+<p>DPO 数据 type 有十几个 variant：<code>chatml.intel</code>、<code>llama3.intel</code>、<code>ultra.argilla</code> 等，对应不同公开偏好集格式。</p>
+
+<h2 class="section"><span class="secnum">5.6</span>多数据集混合</h2>
+
+<pre><code>datasets:
+  - path: tatsu-lab/alpaca
+    type: alpaca
+  - path: ./domain.jsonl
+    type: chat_template
+    chat_template: llama3
+  - path: HuggingFaceH4/no_robots
+    type: sharegpt</code></pre>
+
+<p>Axolotl 默认 concat 所有数据集，按比例 = 各自 sample 数。要权重：</p>
+
+<pre><code>datasets:
+  - path: domain.jsonl
+    type: chat_template
+    weight: 3.0           # 上采样 3×</code></pre>
+
+<h2 class="section"><span class="secnum">5.7</span>自定义 type</h2>
+
+<p>看 <code>src/axolotl/prompt_strategies/</code>，每个 type 是一个 PromptStrategy 子类。简化：</p>
+
+<pre><code>class MyStrategy(PromptStrategy):
+    def tokenize_prompt(self, example):
+        prompt = f"&lt;|user|&gt;{example['q']}&lt;|assistant|&gt;{example['a']}"
+        ids = self.tokenizer(prompt, return_tensors=None)
+        labels = ids["input_ids"].copy()
+        # mask user 部分
+        ...
+        return {"input_ids": ids["input_ids"], "labels": labels}
+
+def load(tokenizer, cfg):
+    return MyStrategy(tokenizer, cfg)</code></pre>
+
+<p>把文件放在 <code>src/axolotl/prompt_strategies/my_strat.py</code>，YAML 里写 <code>type: my_strat</code> 即可。</p>
+
+<h2 class="section"><span class="secnum">5.8</span>predict 用 dataset_processes</h2>
+
+<p>大数据集 tokenize 慢，开多进程：</p>
+
+<pre><code>dataset_processes: 16</code></pre>
+
+<p>预处理结果缓存到 <code>dataset_prepared_path</code>，第二次跑直接读 cache。</p>
+
+<h2 class="section"><span class="secnum">5.9</span>常见踩坑</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>"unknown type"</td><td>type 拼写错；或自定义 type 没注册</td></tr>
+    <tr><td>训完只回单字 / EOS</td><td>chat_template 跟 base model 不一致</td></tr>
+    <tr><td>tokenize 巨慢</td><td>开 dataset_processes</td></tr>
+    <tr><td>多 dataset 比例失衡</td><td>用 weight 字段调</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">5.10</span>33+ prompt strategy 全表</h2>
+
+<p>v2026 之后 <code>src/axolotl/prompt_strategies/</code> 已经累计 33+ 个策略，按"训练阶段"分类：</p>
+
+<table>
+  <thead><tr><th style="width:140px">类别</th><th>位置</th><th>type 取值</th></tr></thead>
+  <tbody>
+    <tr><td><strong>SFT 主线</strong></td>      <td>顶层 .py（14 个）</td>                                  <td><code>alpaca_chat / alpaca_instruct / alpaca_w_system / chat_template / completion / context_qa / creative_acr / input_output / llama2_chat / metharme / orcamini / pretrain / pygmalion / stepwise_supervised</code></td></tr>
+    <tr><td><strong>DPO 变体</strong></td>       <td><code>dpo/</code>（6 个）</td>                          <td><code>dpo.chat_template / dpo.chatml / dpo.llama3 / dpo.passthrough / dpo.user_defined / dpo.zephyr</code></td></tr>
+    <tr><td><strong>KTO 变体</strong></td>       <td><code>kto/</code>（3 个）</td>                          <td><code>kto.chatml / kto.llama3 / kto.user_defined</code></td></tr>
+    <tr><td><strong>ORPO 变体</strong></td>      <td><code>orpo/</code>（1 个）</td>                         <td><code>orpo.chat_template</code></td></tr>
+    <tr><td><strong>Bradley-Terry RM</strong></td><td><code>bradley_terry/</code>（2 个）</td>               <td><code>bradley_terry.chat_template / bradley_terry.llama3</code></td></tr>
+    <tr><td><strong>EBFT 变体</strong></td>       <td><code>ebft/</code>（5 个）</td>                         <td><code>ebft_chat_multiturn / ebft_opencode / ebft_reasoning / ebft_strided_chat / ebft_strided_structured</code></td></tr>
+    <tr><td><strong>Messages</strong></td>        <td><code>messages/</code>（1 个）</td>                    <td><code>messages.chat</code></td></tr>
+    <tr><td><strong>自定义</strong></td>          <td>顶层 user_defined.py</td>                              <td><code>user_defined</code></td></tr>
+    <tr><td>合成数据</td>                          <td><code>_synthetic.py</code></td>                       <td>内部用，不直接选</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">5.11</span>type 字段的动态解析</h2>
+
+<p>YAML 的 <code>type: dpo.chatml</code> 怎么找到代码？来源 <code>prompt_strategies/__init__.py:12–53</code> 的 <code>load()</code> 函数：</p>
+
+<ol>
+  <li>字符串按 <code>.</code> 切分；</li>
+  <li>第一段是 subdir / 文件名（如 <code>dpo</code>）；</li>
+  <li>后续段拼成模块（<code>dpo.chatml</code> → <code>prompt_strategies.dpo.chatml</code>）；</li>
+  <li>importlib 动态 import 该模块；</li>
+  <li>调它的 <code>load(tokenizer, cfg, ...)</code> 函数返回 strategy 实例；</li>
+  <li>找不到模块时<strong>静默返回 None</strong>（不报错） —— 这是新人常踩的坑：拼错 type 不会立刻 fail，会被当 user_defined。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">5.12</span>三种 dataset schema</h2>
+
+<p><code>schemas/datasets.py:254–297</code> 用<strong>判别式联合</strong>区分三种 dataset config：</p>
+
+<table>
+  <thead><tr><th style="width:200px">dataset 类</th><th>必填字段</th><th>触发条件</th></tr></thead>
+  <tbody>
+    <tr><td><code>SFTDataset</code></td>           <td><code>path / type</code></td>                                            <td>YAML <code>rl</code> 字段不写时</td></tr>
+    <tr><td><code>DPODataset</code></td>           <td><code>path / type / field_chosen / field_rejected</code>（可选 <code>field_prompt</code>）</td><td><code>rl: dpo / ipo</code></td></tr>
+    <tr><td><code>KTODataset</code></td>           <td><code>path / type / field_completion / field_label</code></td>          <td><code>rl: kto</code></td></tr>
+    <tr><td><code>StepwiseSupervisedDataset</code></td><td><code>path / type=stepwise_supervised</code></td>                    <td>过程奖励训练（PRM）</td></tr>
+    <tr><td><code>SyntheticDataset</code></td>      <td><code>generator_path</code></td>                                          <td>在线生成数据</td></tr>
+  </tbody>
+</table>
+
+<p>同一 YAML 里同时混 SFT 和 DPO dataset <strong>不允许</strong>——<code>rl</code> 字段决定整个 datasets 列表的 schema。</p>
+
+<h2 class="section"><span class="secnum">5.13</span>label masking 三选一</h2>
+
+<p>不同 type 决定<strong>哪段 token 算 loss</strong>。看 <code>prompt_tokenizers.py</code> 的 <code>IGNORE_INDEX=-100</code>（line 14）+ 各 strategy 自定义 mask 逻辑：</p>
+
+<table>
+  <thead><tr><th style="width:240px">字段</th><th>含义</th><th>典型用</th></tr></thead>
+  <tbody>
+    <tr><td><code>train_on_inputs: false</code>（默认）</td>     <td>仅 response 部分计 loss；instruction / system 被 -100 mask</td><td>SFT 标准</td></tr>
+    <tr><td><code>train_on_inputs: true</code></td>             <td>所有 token 都计 loss</td>                                       <td>continued pretrain</td></tr>
+    <tr><td><code>roles_to_train: ["assistant"]</code></td>       <td>chat_template 时只训 assistant 段（多轮 chat 默认）</td>        <td>多轮 SFT</td></tr>
+    <tr><td><code>train_on_eos: "turn" / "all" / "none" / "last"</code></td><td>EOS token 在哪里计 loss</td>                          <td>multi-turn fine grained</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">5.14</span>这章你需要带走的</h2>
+<ul>
+  <li>核心 type：<strong>chat_template / alpaca / sharegpt / completion</strong>；</li>
+  <li>对齐数据用 <code>rl: dpo</code> + type 变体；</li>
+  <li>自定义 type 写一个 PromptStrategy 类即可；</li>
+  <li>多数据集用 weight 字段调比例。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch04.html"><div class="direction">← 上一章</div><div class="title">配置文件结构</div></a>
+  <a class="next" href="ch06.html"><div class="direction">下一章 →</div><div class="title">训练算法</div></a>
+</div>
+</main></div></body></html>

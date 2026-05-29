@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 3 章 · 快速上手 · DeepSpeed</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({
+  startOnLoad: true,
+  theme: 'neutral',
+  themeVariables: {
+    fontFamily: '-apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", sans-serif',
+    fontSize: '14px',
+    primaryColor: '#fbfaf6',
+    primaryTextColor: '#2a2723',
+    primaryBorderColor: '#8b1538',
+    lineColor: '#4d4a44',
+    secondaryColor: '#f3f1e8',
+    tertiaryColor: '#e9e6d9',
+    background: '#fbfaf6',
+    mainBkg: '#fbfaf6',
+    secondBkg: '#f3f1e8',
+    tertiaryTextColor: '#2a2723',
+    nodeBorder: '#c2bea9',
+    clusterBkg: '#f6f4eb',
+    clusterBorder: '#d6d3c4',
+    titleColor: '#8b1538',
+    edgeLabelBackground: '#fbfaf6',
+    textColor: '#2a2723'
+  },
+  flowchart: { htmlLabels: true, curve: 'basis' }
+});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">DeepSpeed</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与版本矩阵</a></li>
+      <li class="current"><a data-num="03" href="ch03.html">快速上手：第一次跑通 DeepSpeed</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：DeepSpeedEngine 与初始化流程</a></li>
+      <li><a data-num="05" href="ch05.html">ZeRO 三阶段拆解：到底分了什么、什么时候 all-…</a></li>
+      <li><a data-num="06" href="ch06.html">Offload：CPU / NVMe 卸载的代价与收益</a></li>
+      <li><a data-num="07" href="ch07.html">DeepSpeed config 全字段词典</a></li>
+      <li><a data-num="08" href="ch08.html">与 HuggingFace Trainer 集成的源码…</a></li>
+      <li><a data-num="09" href="ch09.html">Pipeline 引擎 / 3D 并行 / MoE</a></li>
+      <li><a data-num="10" href="ch10.html">DeepSpeed-Inference 与 DeepS…</a></li>
+      <li><a data-num="11" href="ch11.html">性能调优：bucket size / overlap …</a></li>
+      <li><a data-num="12" href="ch12.html">常见错误与解决：cpu_adam、stage 3 ha…</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：从 deepspeed.initialize…</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">DeepSpeed</a>
+  <span class="sep">›</span>
+  第 3 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 03</div>
+  <h1>快速上手：第一次跑通 DeepSpeed</h1>
+  <div class="meta"><span>📌 本章基于 deepspeedai/DeepSpeed · commit 510ebe58e4e4 ，版本 0.19.1 。</span></div>
+</div>
+
+<h2>3.1 两条路径</h2>
+
+<table>
+  <thead><tr><th style="width:200px">路径</th><th>典型场景</th><th>本章重点</th></tr></thead>
+  <tbody>
+    <tr><td><strong>A. 原生 DeepSpeed</strong></td>            <td>自己写训练脚本 + JSON config + <code>deepspeed</code> launcher</td><td>理解 <code>deepspeed.initialize()</code> 的 5 个返回值</td></tr>
+    <tr><td><strong>B. HF Trainer + DeepSpeed</strong></td>    <td>已经用 transformers Trainer，只想加分布式</td>                  <td>YAML 加 <code>deepspeed: ds_config.json</code> 即可</td></tr>
+  </tbody>
+</table>
+
+<p>大多数实际项目走 B 路径（最省力）；但理解 A 路径才能在 B 出错时知道发生了什么。本章先讲 A，再讲 B。</p>
+
+<h2>3.2 路径 A：原生 DeepSpeed 训练脚本</h2>
+
+<h3>3.2.1 一份最小可见的训练脚本</h3>
+
+<pre><code># train.py
+import torch
+import torch.nn as nn
+import deepspeed
+import argparse
+
+class TinyMLP(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(128, 256),
+            nn.ReLU(),
+            nn.Linear(256, 10),
+        )
+    def forward(self, x): return self.net(x)
+
+def get_args():
+    p = argparse.ArgumentParser()
+    p = deepspeed.add_config_arguments(p)        # 让 DS 接管 --deepspeed_config
+    p.add_argument("--local_rank", type=int, default=-1)
+    return p.parse_args()
+
+args = get_args()
+model = TinyMLP()
+
+# ★ 关键调用：注入 DeepSpeed 引擎
+model_engine, optimizer, _, _ = deepspeed.initialize(
+    args=args,
+    model=model,
+    model_parameters=model.parameters(),
+)
+
+for step in range(100):
+    x = torch.randn(32, 128, device=model_engine.device)
+    y = torch.randint(0, 10, (32,), device=model_engine.device)
+
+    logits = model_engine(x)
+    loss = nn.functional.cross_entropy(logits, y)
+
+    model_engine.backward(loss)        # ★ 不要 loss.backward()
+    model_engine.step()                # ★ 不要 optimizer.step()/.zero_grad()
+
+    if step % 10 == 0:
+        print(f"step={step} loss={loss.item():.4f}")</code></pre>
+
+<h3>3.2.2 配套 ds_config.json</h3>
+
+<pre><code>{
+  "train_micro_batch_size_per_gpu": 32,
+  "gradient_accumulation_steps": 1,
+  "optimizer": {
+    "type": "AdamW",
+    "params": { "lr": 1e-3, "weight_decay": 0.01 }
+  },
+  "scheduler": {
+    "type": "WarmupLR",
+    "params": { "warmup_min_lr": 0, "warmup_max_lr": 1e-3, "warmup_num_steps": 50 }
+  },
+  "bf16": { "enabled": true },
+  "zero_optimization": {
+    "stage": 2
+  }
+}</code></pre>
+
+<h3>3.2.3 启动</h3>
+
+<p>启动之前先说一下脚本里那行 <code>deepspeed.add_config_arguments(p)</code> 到底做了什么——它给你的 argparse 自动加了下面这几组 flag（实现见 <code>deepspeed/__init__.py</code> 与 <code>deepspeed/launcher/runner.py</code>）：</p>
+
+<table>
+  <thead><tr><th style="width:240px">flag</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>--deepspeed</code></td>            <td>开关；不写这个 flag 即使有 config 文件也不会启用</td></tr>
+    <tr><td><code>--deepspeed_config &lt;path&gt;</code></td>     <td>config 文件路径；和代码里 <code>deepspeed.initialize(config=...)</code> 二选一</td></tr>
+    <tr><td><code>--deepscale</code> / <code>--deepscale_config</code></td>     <td>历史遗留别名（DeepSpeed 的早期名字叫 DeepScale），新代码不要用</td></tr>
+    <tr><td><code>--deepspeed_mpi</code></td>        <td>用 MPI 作为分布式启动后端（多机时偶尔用）</td></tr>
+  </tbody>
+</table>
+
+<p>所以训练脚本里 <code>argparse</code> 不需要你自己写这些 flag，加完 <code>add_config_arguments()</code> 就有了。<code>--local_rank</code> 是另一个独立的、launcher 注入的 flag，必须自己加（见上一节脚本里的那一行）。</p>
+
+
+<pre><code># 单卡
+deepspeed --num_gpus 1 train.py --deepspeed --deepspeed_config ds_config.json
+
+# 4 卡单机
+deepspeed --num_gpus 4 train.py --deepspeed --deepspeed_config ds_config.json
+
+# 2 节点 × 8 卡多机（用 hostfile）
+deepspeed --hostfile hostfile --num_gpus 8 \
+    train.py --deepspeed --deepspeed_config ds_config.json</code></pre>
+
+<p>其中 <code>hostfile</code> 长这样：</p>
+
+<pre><code>worker-01 slots=8
+worker-02 slots=8</code></pre>
+
+<h2>3.3 把这份脚本读懂</h2>
+
+<p>第一次写 DeepSpeed 代码，<strong>最容易踩的坑</strong>就是不知道哪几行变了。下表把原版 PyTorch 和 DeepSpeed 版对照：</p>
+
+<table>
+  <thead><tr><th style="width:330px">原版 PyTorch</th><th>DeepSpeed 版</th></tr></thead>
+  <tbody>
+    <tr><td><code>optimizer = AdamW(model.parameters(), lr=1e-3)</code></td><td>由 JSON 配置，<code>deepspeed.initialize()</code> 内部构造</td></tr>
+    <tr><td><code>loss.backward()</code></td>                                 <td><code>model_engine.backward(loss)</code></td></tr>
+    <tr><td><code>optimizer.step()</code></td>                                <td><code>model_engine.step()</code></td></tr>
+    <tr><td><code>optimizer.zero_grad()</code></td>                           <td>不需要写，<code>step()</code> 内部包办</td></tr>
+    <tr><td><code>x.to(device)</code></td>                                    <td>用 <code>model_engine.device</code></td></tr>
+    <tr><td><code>torch.cuda.amp.autocast()</code></td>                       <td>JSON 配 <code>bf16/fp16</code>，框架自动包裹</td></tr>
+    <tr><td><code>torch.distributed.init_process_group(...)</code></td>        <td>不写，<code>deepspeed.initialize()</code> 自动 init</td></tr>
+  </tbody>
+</table>
+
+<h2>3.4 <code>deepspeed.initialize()</code> 的 4 个返回值</h2>
+
+<p>从源码 <code>deepspeed/__init__.py</code>（<code>initialize()</code> 的实现大致在第 80–252 行）看，<code>initialize()</code> 返回的是一个固定 4 元组：</p>
+
+<pre><code>model_engine, optimizer, train_dataloader, lr_scheduler = deepspeed.initialize(...)</code></pre>
+
+<p>分别是：</p>
+
+<table>
+  <thead><tr><th style="width:200px">返回值</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>model_engine</code></td>     <td>包了原 <code>model</code> 的 <code>DeepSpeedEngine</code>，新增 <code>.backward / .step / .save_checkpoint</code> 等方法；RLHF 时可能换成 <code>DeepSpeedHybridEngine</code>（见 ch04.14）</td></tr>
+    <tr><td><code>optimizer</code></td>         <td>包了原 optimizer 的封装；ZeRO 时是 <code>DeepSpeedZeroOptimizer</code>（stage 1/2）或 <code>DeepSpeedZeroOptimizer_Stage3</code>（stage 3）</td></tr>
+    <tr><td><code>train_dataloader</code></td>  <td>仅当传了 <code>training_data</code> 才非 None，自动加 DistributedSampler</td></tr>
+    <tr><td><code>lr_scheduler</code></td>      <td>由 JSON 的 <code>scheduler</code> 段构造；若 JSON 没写、用户也没传，则为 None</td></tr>
+  </tbody>
+</table>
+
+<div class="callout">
+  <span class="label">注</span>
+  <code>save_checkpoint()</code> 返回 True/False；而 <code>load_checkpoint(load_dir, tag=None, ...)</code> 返回的是
+  <code>(load_path, client_state)</code> 一个二元组——<strong>resume 时 epoch / step 要从 <code>client_state</code> 字典里取</strong>，
+  不是从 engine 自身。常见的坑就是直接读 <code>engine.global_steps</code>，然后发现接着训跑的 step 和上次不连续。
+</div>
+
+<h2>3.5 整个过程的时序图</h2>
+
+<div class="mermaid">
+flowchart TB
+  CLI["deepspeed launcher<br/>(--num_gpus N)"] --> Spawn["拉起 N 个 python 进程<br/>设好 RANK / WORLD_SIZE / LOCAL_RANK"]
+  Spawn --> Py[每个进程 import deepspeed]
+  Py --> Init["deepspeed.initialize(model, ...)"]
+  Init --> A["init_process_group<br/>+ NCCL 建群"]
+  Init --> B["读 ds_config.json"]
+  Init --> C["按 zero stage 把<br/>model / optimizer / grad 切分"]
+  Init --> D[返回 model_engine, optimizer, ...]
+  D --> Loop["训练循环<br/>backward / step"]
+  Loop --> Save[save_checkpoint]
+</div>
+
+<h2>3.6 路径 B：HF Trainer + DeepSpeed</h2>
+
+<p>用 transformers Trainer 时几乎不用碰 DS 调用，只需：</p>
+
+<pre><code>from transformers import Trainer, TrainingArguments
+
+training_args = TrainingArguments(
+    output_dir="out",
+    per_device_train_batch_size=2,
+    gradient_accumulation_steps=4,
+    num_train_epochs=1,
+    bf16=True,
+    deepspeed="ds_config.json",          # ★ 关键
+)
+
+trainer = Trainer(model=model, args=training_args,
+                  train_dataset=ds_train, tokenizer=tok)
+trainer.train()</code></pre>
+
+<p>启动：</p>
+
+<pre><code>torchrun --nproc_per_node 4 train.py
+# 或
+deepspeed --num_gpus 4 train.py</code></pre>
+
+<p>HF Trainer 内部检测到 <code>training_args.deepspeed</code> 不为空时，<strong>会自动调 <code>deepspeed.initialize()</code> 包住 model / optimizer / scheduler</strong>，<code>train()</code> 内的 <code>loss.backward()</code> 会被替换成 <code>model_engine.backward()</code>。所有"路径 A"做的事都被 Trainer 隐藏了。</p>
+
+<p>这就是为什么第 1 章说 DeepSpeed 在 HF Trainer 用户眼中"看不见但都在用"。LLaMA-Factory（见 <a href="../07-llama-factory/ch10.html">那本书 ch10</a>）也是基于这条链路。</p>
+
+<h2>3.7 把"auto"用起来</h2>
+
+<p>HF Trainer 配 DS 时，ds_config.json 大量字段填 <code>"auto"</code>：</p>
+
+<pre><code>{
+  "train_micro_batch_size_per_gpu": "auto",
+  "gradient_accumulation_steps": "auto",
+  "train_batch_size": "auto",
+  "gradient_clipping": "auto",
+  "bf16": { "enabled": "auto" },
+  "zero_optimization": { "stage": 3 }
+}</code></pre>
+
+<p>含义：让 Trainer 用 YAML / TrainingArguments 里的对应字段填上。这样<strong>同一份 JSON 给不同任务复用</strong>，只在 YAML 里改 batch 即可。这种"配置注入"是 HF Trainer 集成的精髓，第 8 章会拆解。</p>
+
+<h2>3.8 这章给你留下的应该是什么</h2>
+
+<ul>
+  <li>知道 <code>deepspeed.initialize()</code> 是入口，返回 4 个对象；</li>
+  <li>知道 <code>.backward()</code> / <code>.step()</code> 必须用 engine 的方法，不能用 PyTorch 原生；</li>
+  <li>知道 <code>deepspeed</code> launcher 怎么拉起多卡 / 多机；</li>
+  <li>会看 <code>ds_config.json</code> 的最简结构（optimizer + scheduler + bf16 + zero_optimization）；</li>
+  <li>暂时还<strong>不需要懂 ZeRO stage 各自切了什么</strong>——下一章会讲。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch02.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">安装与版本矩阵</div>
+  </a>
+  <a class="next" href="ch04.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">核心概念：DeepSpeedEngine 与初始化流程</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 11 章 · 调试与常见错误 · TorchTitan</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">TorchTitan</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 Llama-3 8B</a></li>
+    <li><a data-num="04" href="ch04.html">DTensor / DeviceMesh / ParallelStyle</a></li>
+    <li><a data-num="05" href="ch05.html">FSDP2 vs FSDP1</a></li>
+    <li><a data-num="06" href="ch06.html">TP/PP 原生实现</a></li>
+    <li><a data-num="07" href="ch07.html">配置：toml + ArgumentParser</a></li>
+    <li><a data-num="08" href="ch08.html">train.py 拆解</a></li>
+    <li><a data-num="09" href="ch09.html">性能优化</a></li>
+    <li><a data-num="10" href="ch10.html">Checkpoint dcp/HF</a></li>
+    <li class="current"><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">自定义架构</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读 + 路线图</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">TorchTitan</a><span class="sep">›</span>第 11 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 11</div>
+  <h1>调试与常见错误</h1>
+  <div class="meta"><span>📌 commit <code>af33f76</code></span><span>跟 PyTorch 主分支跑的代价</span></div>
+</div>
+
+<p class="lead">TorchTitan 跟着 PyTorch 主分支走，常碰到 nightly 引入的 regression。本章列高频问题。</p>
+
+<h2 class="section"><span class="secnum">11.1</span>启动 / 环境</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>"DTensor not found"</td><td>torch &lt; 2.4；升 nightly</td></tr>
+    <tr><td>"AttributeError: no attribute 'pipelining'"</td><td>torch 2.5+ 才有 stable PP</td></tr>
+    <tr><td>"context_parallel not found"</td><td>torch 2.6+ 才有 CP</td></tr>
+    <tr><td>"torchao import 错"</td><td>装 nightly torchao</td></tr>
+    <tr><td>tokenizer.model 找不到</td><td>下载 Llama-3 tokenizer 放 ./tokenizer/</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.2</span>OOM</h2>
+
+<table>
+  <thead><tr><th>位置</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>第 0 step OOM</td><td>开 ac=full；增 tp_degree；减 seq_len / batch_size</td></tr>
+    <tr><td>第 N step OOM</td><td>显存碎片化；<code>PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True</code></td></tr>
+    <tr><td>compile 后 OOM</td><td>compile 增加一些 staging tensor；关 compile 验证</td></tr>
+    <tr><td>float8 OOM</td><td>fp8 buffer 有额外开销；改 rowwise（更省）</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.3</span>NaN / loss spike</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>0 step NaN</td><td>用 bf16 而非 fp16；init_method_std 默认 0.02</td></tr>
+    <tr><td>compile 后 NaN</td><td>关 compile 看是否消失；可能 inductor 算子有 bug</td></tr>
+    <tr><td>float8 训练 NaN</td><td>rowwise 比 tensorwise 稳；降 lr 0.5×</td></tr>
+    <tr><td>async TP 时 NaN</td><td>async TP 通信切块会引入数值差异；关掉验证</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.4</span>NCCL / 多机</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>NCCL hang</td><td>查 NCCL_SOCKET_IFNAME；多机要 IB</td></tr>
+    <tr><td>PP send/recv hang</td><td>schedule 配错，某个 stage 没正确收发；检查 microbatch 数</td></tr>
+    <tr><td>NCCL allreduce hang</td><td>不同 rank 走了不同分支（if rank==0 ...）</td></tr>
+    <tr><td>HSDP 不工作</td><td>dp_replicate × dp_shard ≠ dp 总 GPU 数</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.5</span>性能</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>MFU 低于 40%</td><td>没开 bf16 / compile / float8；先开这三个</td></tr>
+    <tr><td>compile 第一步慢 10×</td><td>正常，编译期</td></tr>
+    <tr><td>seq_len 改了 compile 重新跑</td><td>关 compile.dynamic_shapes 或固定 seq_len</td></tr>
+    <tr><td>多机比单机慢得多</td><td>查 IB；开 HSDP；调小 dp_shard</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.6</span>compile 兼容性</h2>
+
+<p>TorchTitan 是 PyTorch compile 测试场。常见问题：</p>
+
+<ul>
+  <li>动态 shape 触发重编译 → 用 <code>dynamic=False</code>；</li>
+  <li>FSDP2 + compile 兼容（PT 2.4+），FSDP1 不兼容；</li>
+  <li>PP + compile 部分兼容（schedule 内部要单独 compile）；</li>
+  <li>CP + compile 兼容性新（torch 2.6+）。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">11.7</span>调试技巧</h2>
+
+<pre><code># nightly torch 引入 regression 时
+pip install --pre torch==2.7.0.devXXXXXXX --index-url ...
+# 锁版本验证
+
+# 看 verbose
+TORCH_LOGS=+dynamo,recompiles torchrun ...      # compile debug
+NCCL_DEBUG=INFO
+
+# memory snapshot
+[memory_estimation]
+enabled = true
+disable_fake_mode = true</code></pre>
+
+<h2 class="section"><span class="secnum">11.8</span>这章你需要带走的</h2>
+<ul>
+  <li>TorchTitan 跟 PyTorch nightly 走，遇到 regression 锁版本；</li>
+  <li>OOM 优先开 ac=full + 加 TP；</li>
+  <li>NaN 优先用 bf16；compile 引入的问题先关 compile 排查；</li>
+  <li>compile + FSDP2 / CP 兼容性新，不稳时先关掉。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch10.html"><div class="direction">← 上一章</div><div class="title">Checkpoint dcp/HF</div></a>
+  <a class="next" href="ch12.html"><div class="direction">下一章 →</div><div class="title">自定义架构</div></a>
+</div>
+</main></div></body></html>

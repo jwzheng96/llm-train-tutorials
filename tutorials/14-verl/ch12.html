@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 12 章 · 长思考链 GRPO 案例 · verl</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({
+  startOnLoad: true,
+  theme: 'neutral',
+  themeVariables: {
+    fontFamily: '-apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", sans-serif',
+    fontSize: '14px',
+    primaryColor: '#fbfaf6',
+    primaryTextColor: '#2a2723',
+    primaryBorderColor: '#8b1538',
+    lineColor: '#4d4a44',
+    secondaryColor: '#f3f1e8',
+    tertiaryColor: '#e9e6d9',
+    background: '#fbfaf6',
+    mainBkg: '#fbfaf6',
+    secondBkg: '#f3f1e8',
+    tertiaryTextColor: '#2a2723',
+    nodeBorder: '#c2bea9',
+    clusterBkg: '#f6f4eb',
+    clusterBorder: '#d6d3c4',
+    titleColor: '#8b1538',
+    edgeLabelBackground: '#fbfaf6',
+    textColor: '#2a2723'
+  },
+  flowchart: { htmlLabels: true, curve: 'basis' }
+});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">verl</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：单机 GRPO 例子</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：Controller / WorkerGro…</a></li>
+      <li><a data-num="05" href="ch05.html">HybridFlow 架构详解</a></li>
+      <li><a data-num="06" href="ch06.html">训练后端：FSDP / Megatron 两条路</a></li>
+      <li><a data-num="07" href="ch07.html">采样后端：vLLM / SGLang / Tensor…</a></li>
+      <li><a data-num="08" href="ch08.html">配置系统：Hydra YAML</a></li>
+      <li><a data-num="09" href="ch09.html">算法：PPO / GRPO / DAPO 及变体</a></li>
+      <li><a data-num="10" href="ch10.html">自定义算法与 reward</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与性能调优</a></li>
+      <li class="current"><a data-num="12" href="ch12.html">案例：长思考链 GRPO（R1 风格）</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：调用栈与文件地图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">verl</a>
+  <span class="sep">›</span>
+  第 12 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 12</div>
+  <h1>案例：长思考链 GRPO（R1 风格）</h1>
+  <div class="meta"><span>📌 本章 recipe 整合自 examples/grpo_trainer/ 与社区公开的 DeepSeek-R1 / DAPO 复现实践 · commit 9c38b8bb1876 。</span></div>
+</div>
+
+<p>本章把"R1 风格的长思考链推理模型"训练从 0 到 1 走一遍，让你看到前面 11 章的知识在真实任务中如何组合。</p>
+
+<h2>12.1 目标</h2>
+
+<p>训练目标：从 <strong>Qwen3-4B-Base</strong> 出发，得到一个能在 <strong>MATH-500 / AIME</strong> 上有长思考链（response &gt; 4K token）的数学推理模型，关键指标：</p>
+
+<ul>
+  <li>GSM8K 准确率 60% → 85%+；</li>
+  <li>平均 response 长度从 ~500 token 涨到 2000-4000 token；</li>
+  <li>模型在解题过程中能"自我反思"（出现 "Let me reconsider..." 等）。</li>
+</ul>
+
+<h2>12.2 总体步骤</h2>
+
+<div class="mermaid">
+flowchart LR
+  S0([Qwen3-4B-Base]) --> S1[Stage 1: SFT 冷启动<br/>用少量带思考链数据]
+  S1 --> S2[Stage 2: GRPO + 规则 reward<br/>GSM8K → MATH]
+  S2 --> S3[Stage 3: GRPO + DAPO 风格<br/>更难数据集 + 长上下文]
+  S3 --> S4[Stage 4: 评测 + 部署]
+</div>
+
+<p>本章重点放在 <strong>Stage 2 / Stage 3</strong>，因为它们是 verl 最擅长的部分。Stage 1 SFT 可以用 LLaMA-Factory 或 verl 自带的 <code>verl/trainer/sft_trainer.py</code> 完成。</p>
+
+<h2>12.3 数据准备</h2>
+
+<pre><code>cd /Users/zjw/Documents/LLM/train/repos/verl
+
+# 数学题数据集预处理（含 ground truth）
+python examples/data_preprocess/gsm8k.py --local_dir ~/data/gsm8k
+python examples/data_preprocess/math_dataset.py --local_dir ~/data/math
+
+# 检查样本（含 data_source 字段，用于 rule reward 路由）
+python -c "
+import pandas as pd
+df = pd.read_parquet('~/data/math/train.parquet')
+print(df.iloc[0].to_dict())
+"</code></pre>
+
+<p>每条样本结构：</p>
+
+<pre><code>{
+  "prompt": [{"role":"user","content":"Solve: ..."}],
+  "data_source": "lighteval/MATH",
+  "reward_model": {"ground_truth": "5"},
+  "ability": "math",
+  "extra_info": {...}
+}</code></pre>
+
+<h2>12.4 Stage 2：GSM8K GRPO</h2>
+
+<h3>my_grpo_gsm8k.yaml</h3>
+
+<pre><code># my_grpo_gsm8k.yaml
+defaults:
+  - ppo_trainer
+  - _self_
+
+data:
+  train_files: ${oc.env:HOME}/data/gsm8k/train.parquet
+  val_files: ${oc.env:HOME}/data/gsm8k/test.parquet
+  train_batch_size: 512
+  max_prompt_length: 1024
+  max_response_length: 2048
+  filter_overlong_prompts: true
+  truncation: error
+
+actor_rollout_ref:
+  model:
+    path: Qwen/Qwen3-4B
+    use_remove_padding: true
+    enable_gradient_checkpointing: true
+
+  actor:
+    optim:
+      lr: 1.0e-6
+    ppo_mini_batch_size: 256
+    ppo_micro_batch_size_per_gpu: 2
+    ppo_epochs: 1
+    use_kl_loss: true
+    kl_loss_coef: 0.001
+    entropy_coef: 0
+    clip_ratio: 0.2
+
+  rollout:
+    name: vllm
+    tensor_model_parallel_size: 2
+    gpu_memory_utilization: 0.6
+    n: 8                            # ★ GRPO 组大小
+    temperature: 1.0
+    max_num_batched_tokens: 8192
+
+  ref:
+    log_prob_micro_batch_size_per_gpu: 2
+
+algorithm:
+  adv_estimator: grpo               # ★ 关键
+  norm_adv_by_std_in_grpo: true
+  use_kl_in_reward: false
+  kl_penalty: low_var_kl
+  gamma: 1.0
+  lam: 1.0
+
+reward_model:
+  style: rule                       # ★ 规则 reward
+
+trainer:
+  project_name: r1_repro
+  experiment_name: qwen3_4b_gsm8k_grpo
+  total_epochs: 15
+  save_freq: 20
+  test_freq: 5
+  logger: [console, wandb]
+  n_gpus_per_node: 8
+  nnodes: 1
+  default_local_dir: ./checkpoints/qwen3_4b_gsm8k_grpo</code></pre>
+
+<h3>启动</h3>
+
+<pre><code>cd /Users/zjw/Documents/LLM/train/repos/verl
+ray stop --force; ray start --head
+
+python -m verl.trainer.main_ppo \
+  --config-path .. --config-name my_grpo_gsm8k</code></pre>
+
+<h3>预期</h3>
+
+<ul>
+  <li>~ 4-8 小时（8 卡 H100）；</li>
+  <li>reward/mean 从 0.1 升到 0.7-0.85；</li>
+  <li>response_length/mean 从 ~200 增长到 ~500-800；</li>
+  <li>模型偶尔出现 "Let me verify" 类反思。</li>
+</ul>
+
+<h2>12.5 Stage 3：MATH 升级 + 长上下文</h2>
+
+<p>Stage 2 上 GSM8K 收敛后，换更难数据集 MATH + 加长 response length：</p>
+
+<pre><code># my_grpo_math.yaml（从 Stage 2 yaml 改）
+
+actor_rollout_ref:
+  model:
+    path: ./checkpoints/qwen3_4b_gsm8k_grpo/actor_step_xxx    # ★ 从 Stage 2 继续
+
+data:
+  train_files: ${oc.env:HOME}/data/math/train.parquet
+  val_files: ${oc.env:HOME}/data/math/test.parquet
+  max_response_length: 4096                                    # ★ 加长
+
+actor_rollout_ref:
+  rollout:
+    n: 16                                                      # ★ 更大组 → 更好 sample efficiency
+  actor:
+    optim:
+      lr: 5.0e-7                                                # ★ 进阶阶段 lr 减半</code></pre>
+
+<p>启动同上，<code>--config-name my_grpo_math</code>。预期 reward/mean 慢速上升到 ~0.5（MATH 比 GSM8K 难得多）。</p>
+
+<h2>12.6 DAPO 风格升级</h2>
+
+<p>追求更稳的长思考链训练，叠 DAPO 改进：</p>
+
+<pre><code>algorithm.use_dapo_clip_higher: true
+algorithm.clip_ratio_low: 0.2
+algorithm.clip_ratio_high: 0.28        # 非对称 clip
+algorithm.use_token_level_loss: true   # token-level reduction</code></pre>
+
+<p>这三个 flag 一上，response 长度会稳定增长不坍塌。</p>
+
+<h2>12.7 训练中要看的"两条曲线"</h2>
+
+<table>
+  <thead><tr><th>曲线</th><th>含义</th><th>异常预警</th></tr></thead>
+  <tbody>
+    <tr><td>reward/mean</td>             <td>整体能力</td>           <td>飞涨 → reward hacking</td></tr>
+    <tr><td>response_length/mean</td>    <td>思考链长度</td>          <td>暴涨 → length hacking；坍塌 → token loss 没开</td></tr>
+  </tbody>
+</table>
+
+<p>这两条曲线如果<strong>都缓慢上升</strong>，说明训练在正确方向上。</p>
+
+<h2>12.8 评测：用 main_eval.py</h2>
+
+<pre><code>python -m verl.trainer.main_eval \
+  data.path=$HOME/data/math/test.parquet \
+  model.path=./checkpoints/qwen3_4b_math_grpo/actor_step_final \
+  generation.temperature=0.0 \
+  generation.n=1 \
+  generation.max_new_tokens=4096</code></pre>
+
+<p>输出每条题目 + 模型答案 + 是否正确。可以用同一脚本对照 base / SFT / GRPO 各阶段做 ablation。</p>
+
+<h2>12.9 模型导出</h2>
+
+<p>训练后的 checkpoint 是 verl / FSDP / Megatron 自己的格式。用 verl 自带 merger 转 HF 格式：</p>
+
+<pre><code>python -m verl.model_merger \
+  --checkpoint ./checkpoints/qwen3_4b_math_grpo/actor_step_final \
+  --output_dir ./qwen3_4b_r1_repro_hf \
+  --format hf</code></pre>
+
+<p>转换后的 <code>./qwen3_4b_r1_repro_hf/</code> 就是标准 HF 模型，可以：</p>
+
+<ul>
+  <li><code>transformers.AutoModelForCausalLM.from_pretrained()</code> 加载；</li>
+  <li>vLLM 起 OpenAI 兼容 API（见 LLaMA-Factory ch12）；</li>
+  <li>转 GGUF / GPTQ 量化部署。</li>
+</ul>
+
+<h2>12.10 这一路下来你做了什么</h2>
+
+<p>串起来再看一遍：</p>
+
+<ol>
+  <li>从 Qwen3-4B-Base 起步（一个"什么思考都不会"的基础模型）；</li>
+  <li>跑 Stage 2 GSM8K GRPO，模型学到"算到最后给个数"；</li>
+  <li>跑 Stage 3 MATH GRPO + DAPO，模型学到"该反思就反思"；</li>
+  <li>评测 MATH-500，看准确率；</li>
+  <li>合并 checkpoint 到 HF，部署到推理引擎。</li>
+</ol>
+
+<p>整套流程在 verl 里大约 <strong>2 份 YAML + 1 个启动命令 × 2 次</strong>。比起手写 RLHF 代码，<strong>verl 把工程量降到几乎只剩"调超参 + 看曲线"</strong>。</p>
+
+<h2>12.11 你能从这里发散到哪</h2>
+
+<ul>
+  <li>换数据集：DAPO-Math-17K / OlympiadBench / 自家行业数据；</li>
+  <li>换基座：Qwen3-30B-A3B / Qwen3-235B-A22B（要切 Megatron）；</li>
+  <li>换算法：试 RLOO / REINFORCE++ 看对比；</li>
+  <li>换 reward：用 GPT-4 当 judge（api 风格）；</li>
+  <li>多模态：Qwen3-VL → 用 VL 数据做 GRPO。</li>
+</ul>
+
+<p>这些发散的 yaml 模板在 <a href="https://github.com/verl-project/verl-recipe">verl-recipe</a> 子仓里都有现成参考。</p>
+
+<h2>12.12 长 CoT 训练的资源策略加分项</h2>
+
+<p>本章 Stage 3（MATH + DAPO，response 长度从 2K → 8K）正是 fully_async / PD 分离的最优场景。如果你训到一半发现吞吐撑不住、希望加速，可以分两档加：</p>
+
+<h3>第一档：把 rollout 切到 SGLang + PD 分离（ch07.14）</h3>
+
+<pre><code>actor_rollout_ref.rollout.name=sglang \
+actor_rollout_ref.rollout.disaggregation.mode=pd \
+actor_rollout_ref.rollout.disaggregation.prefill_dp=2 \
+actor_rollout_ref.rollout.disaggregation.decode_dp=6</code></pre>
+
+<p>把 8 张采样卡切成 prefill 2 + decode 6（具体比例看 prompt / response 长度比）。长 CoT 训练 prefill 短、decode 长，这种分配往往比平均分配快 20-40%。</p>
+
+<h3>第二档：one_step_off_policy 或 fully_async（ch05.13–14）</h3>
+
+<p>如果 Stage 3 一个 step 跑到 10 分钟以上，rollout 和 train 串行已经是显著瓶颈。切到 one_step_off_policy：</p>
+
+<pre><code># 多加一组 ResourcePool
++resource_pool.rollout.n_gpus_per_node=4 \
++resource_pool.actor.n_gpus_per_node=4 \
+actor_rollout_ref.hybrid_engine=false \
+algorithm.rollout_correction=decoupled_token_is</code></pre>
+
+<p>把 8 卡机分成 actor 4 卡 + rollout 4 卡，分别异步推进，<strong>必须配 rollout_correction 否则 PPO 不收敛</strong>（参见 ch09.16）。</p>
+
+<h3>第三档：router replay（仅 MoE 模型）</h3>
+
+<p>本章 Stage 3 用的是 Qwen3-4B dense，不需要。若换成 Qwen3-30B-A3B / 235B-A22B 等 MoE 模型，<strong>务必开 <code>actor_rollout_ref.actor.router_replay.mode=R2</code></strong>（ch06.10），否则训推 expert 路由不一致会导致 DAPO clip 完全失效。</p>
+
+<h2>12.13 R1 风格"长 CoT 涌现"的可见信号</h2>
+
+<p>训练成功的关键标识不是 reward 一个数字，而是<strong>多个指标的协同变化</strong>。下表是 R1 复现里"长 CoT 涌现"应当看到的曲线形态：</p>
+
+<table>
+  <thead><tr><th style="width:230px">指标</th><th>训练早期</th><th>涌现中</th><th>异常征兆</th></tr></thead>
+  <tbody>
+    <tr><td><code>response_length/mean</code></td>      <td>~512 token</td>     <td>缓慢稳定上升到 2K-4K</td>     <td>暴涨到 max 上限 = length hacking</td></tr>
+    <tr><td><code>reward/mean</code></td>                <td>~0.3</td>            <td>稳定上升到 0.6+</td>         <td>飞涨到 0.95+ = reward hacking</td></tr>
+    <tr><td><code>actor/entropy</code></td>              <td>2-3</td>             <td>缓慢下降到 1-2</td>           <td>跌到 &lt; 0.3 = 策略坍塌</td></tr>
+    <tr><td><code>kl/mean (vs ref)</code></td>            <td>~0</td>              <td>稳定增长到 5-20</td>          <td>突破 100+ = 策略走偏，立刻减 lr</td></tr>
+    <tr><td>样本 <code>"wait", "actually", "let me reconsider"</code> 频率</td><td>~0</td><td>显著出现</td>     <td>不出现 = 没学到反思</td></tr>
+  </tbody>
+</table>
+
+<p>最后一行需要自己 grep 几条样本——这是<strong>"R1 涌现"最强的人工可见信号</strong>，是模型从 short CoT 进化到 long CoT 的转折点。verl 不会自动统计，但你可以加一个 reward callback 或 hook 来计数。
+
+<div class="chapter-foot">
+  <a class="prev" href="ch11.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">常见错误与性能调优</div>
+  </a>
+  <a class="next" href="ch13.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">源码导读：调用栈与文件地图</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

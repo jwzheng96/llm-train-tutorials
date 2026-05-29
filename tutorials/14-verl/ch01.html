@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 1 章 · 项目背景与定位 · verl</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({
+  startOnLoad: true,
+  theme: 'neutral',
+  themeVariables: {
+    fontFamily: '-apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", sans-serif',
+    fontSize: '14px',
+    primaryColor: '#fbfaf6',
+    primaryTextColor: '#2a2723',
+    primaryBorderColor: '#8b1538',
+    lineColor: '#4d4a44',
+    secondaryColor: '#f3f1e8',
+    tertiaryColor: '#e9e6d9',
+    background: '#fbfaf6',
+    mainBkg: '#fbfaf6',
+    secondBkg: '#f3f1e8',
+    tertiaryTextColor: '#2a2723',
+    nodeBorder: '#c2bea9',
+    clusterBkg: '#f6f4eb',
+    clusterBorder: '#d6d3c4',
+    titleColor: '#8b1538',
+    edgeLabelBackground: '#fbfaf6',
+    textColor: '#2a2723'
+  },
+  flowchart: { htmlLabels: true, curve: 'basis' }
+});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">verl</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li class="current"><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：单机 GRPO 例子</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：Controller / WorkerGro…</a></li>
+      <li><a data-num="05" href="ch05.html">HybridFlow 架构详解</a></li>
+      <li><a data-num="06" href="ch06.html">训练后端：FSDP / Megatron 两条路</a></li>
+      <li><a data-num="07" href="ch07.html">采样后端：vLLM / SGLang / Tensor…</a></li>
+      <li><a data-num="08" href="ch08.html">配置系统：Hydra YAML</a></li>
+      <li><a data-num="09" href="ch09.html">算法：PPO / GRPO / DAPO 及变体</a></li>
+      <li><a data-num="10" href="ch10.html">自定义算法与 reward</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与性能调优</a></li>
+      <li><a data-num="12" href="ch12.html">案例：长思考链 GRPO（R1 风格）</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：调用栈与文件地图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">verl</a>
+  <span class="sep">›</span>
+  第 1 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 01</div>
+  <h1>项目背景与定位</h1>
+  <div class="meta"><span>📌 本章基于 verl-project/verl · commit 9c38b8bb1876 （2026-05-26）。</span></div>
+</div>
+
+<h2>1.1 一句话定位</h2>
+<p>verl（<strong>V</strong>olcano <strong>E</strong>ngine <strong>R</strong>einforcement <strong>L</strong>earning）是字节跳动火山引擎团队 2024 年开源、2026 年迁移到独立 <code>verl-project</code> 组织维护的、<strong>面向大模型的高性能、灵活、可扩展的强化学习训练框架</strong>。它的核心理论支撑是字节同时发布的 HybridFlow 论文（NeurIPS 2024）：通过把 "单线程的 controller" 和 "多进程的 worker" 解耦，<strong>把 RLHF 的算法逻辑写成"看起来像单进程脚本，但跑起来是分布式"的样子</strong>。</p>
+<p>verl 已经被字节内部用于 Doubao、Skylark 等模型的 RLHF 训练，也是开源社区里和 OpenRLHF 并列的"大规模 RLHF"事实选项。R1 风格的"长思考链 GRPO"训练有不少团队就是基于 verl 做的。</p>
+
+<h2>1.2 为什么会有 verl</h2>
+<p>字节做 RLHF 遇到的问题和 OpenRLHF 类似，但他们的回答方式有差异：</p>
+<ul>
+  <li><strong>OpenRLHF 的方案</strong>："用 Ray 编排 vLLM + DeepSpeed + reward 模型"——好处是直观，缺点是用户要懂 Ray Actor 模型才能改算法；</li>
+  <li><strong>verl/HybridFlow 的方案</strong>：把 RL 算法的"控制流"从分布式里抽出来。<strong>控制流跑在单进程上（看起来是普通 Python 代码），数据流通过一组高性能 worker 自动并行</strong>。</li>
+</ul>
+
+<p>论文里给的例子大致是：</p>
+<pre><code>output  = actor.generate(prompts)
+rewards = reward_model.compute(output)
+actor.train(output, rewards)</code></pre>
+<p>看起来就是顺序执行，但 verl 在背后自动把这些调用调度到不同的 worker group 上、自动做数据并行、自动管理通信。这种抽象在大规模 RL 训练里非常有价值——算法工程师和系统工程师可以解耦，互不打扰。</p>
+
+<h2>1.3 它的"三个核心抽象"</h2>
+<table>
+  <thead><tr><th style="width:170px">抽象</th><th>作用</th><th>类比</th></tr></thead>
+  <tbody>
+    <tr><td><strong>Controller</strong></td>  <td>跑控制流的单进程，调度 actor / critic / reward / rollout</td><td>主线程</td></tr>
+    <tr><td><strong>WorkerGroup</strong></td> <td>一组同质 worker（比如所有 actor worker）</td>          <td>分布式数据并行组</td></tr>
+    <tr><td><strong>ResourcePool</strong></td><td>一片 GPU 资源池</td>                                   <td>物理硬件抽象</td></tr>
+  </tbody>
+</table>
+
+<div class="mermaid">
+flowchart LR
+  C[Controller<br/>单进程算法主控] -->|RPC| AG[Actor WorkerGroup]
+  C -->|RPC| RG[Rollout WorkerGroup<br/>vLLM / SGLang]
+  C -->|RPC| RM[Reward WorkerGroup]
+  C -->|RPC| CR[Critic WorkerGroup]
+  AG -.- RP1[ResourcePool GPU 0-7]
+  RG -.- RP2[ResourcePool GPU 8-11]
+  RM -.- RP3[ResourcePool GPU 12-13]
+  CR -.- RP1
+</div>
+
+<p>调度逻辑：<strong>ResourcePool 提供 GPU；WorkerGroup 在 ResourcePool 上跑；Controller 调用 WorkerGroup 上的方法，背后是 Ray 远程调用</strong>。可以做"actor 用 8 卡 ZeRO-3、reward 用 2 卡、rollout 用 4 卡 vLLM"的精细调度。</p>
+
+<h2>1.4 它和 OpenRLHF / TRL 的对比</h2>
+
+<table>
+  <thead><tr><th style="width:140px">维度</th><th>verl</th><th>OpenRLHF</th><th>TRL</th></tr></thead>
+  <tbody>
+    <tr><td>背后理论</td>    <td>HybridFlow 论文</td>      <td>工程驱动</td>            <td>HF Trainer 延伸</td></tr>
+    <tr><td>控制流</td>      <td>单进程 + 远程调用</td>     <td>Ray Actor 间消息传递</td><td>Trainer.step() 顺序</td></tr>
+    <tr><td>训练后端</td>    <td>FSDP / Megatron 两条</td>  <td>DeepSpeed</td>           <td>accelerate</td></tr>
+    <tr><td>配置</td>        <td>Hydra YAML</td>           <td>bash 脚本</td>           <td>Python API</td></tr>
+    <tr><td>Megatron 集成</td><td>一等公民</td>             <td>没有</td>                <td>没有</td></tr>
+    <tr><td>入门难度</td>    <td>高</td>                    <td>中-高</td>               <td>低</td></tr>
+  </tbody>
+</table>
+
+<h2>1.5 设计哲学：算法 / 系统解耦 + Megatron 友好</h2>
+<ul>
+  <li><strong>算法工程师看到的是"顺序代码"</strong>：在 <code>verl/trainer/ppo/ray_trainer.py</code> 里能看到 PPO 主循环几乎就像单机版本；</li>
+  <li><strong>系统工程师维护的是 worker 实现</strong>：在 <code>verl/workers/actor/</code> 等目录下，每种角色都是一个 worker 实现；</li>
+  <li><strong>Megatron 后端是 first-class</strong>：verl 是少有的开源 RLHF 框架里 Megatron 是真的能用、性能优化做了不少功夫的；</li>
+  <li><strong>配置是 Hydra</strong>：所有参数走 YAML + override，结构化、易复现。</li>
+</ul>
+
+<p>代价：<strong>抽象层多</strong>，初学者难以一眼看清调用栈；<strong>对 Hydra / Ray 不熟悉时调试复杂度高</strong>；<strong>版本迭代快</strong>，0.1 / 0.2 之间 API 变化不少。</p>
+
+<h2>1.6 它适合用来做什么、不适合做什么</h2>
+
+<table>
+  <thead><tr><th style="width:90px">判断</th><th>典型场景</th></tr></thead>
+  <tbody>
+    <tr><td><strong>✅ 适合</strong></td><td>大规模 PPO/GRPO/DAPO 训练（百亿 - 千亿模型）</td></tr>
+    <tr><td></td><td>已经使用 Megatron-Core 的团队做 RL 训练</td></tr>
+    <tr><td></td><td>长思考链 RL（R1 风格）研究</td></tr>
+    <tr><td></td><td>想做"算法新颖度高 + 系统性能也够"的研究工程结合</td></tr>
+    <tr><td><strong>❌ 不适合</strong></td><td>单机 / 单卡环境，不需要分布式调度</td></tr>
+    <tr><td></td><td>只做 offline 对齐（DPO 等）</td></tr>
+    <tr><td></td><td>不愿意花时间搞清楚 controller / worker 这套抽象的应用层用户</td></tr>
+  </tbody>
+</table>
+
+<h2>1.7 本书将怎么带你走完这趟旅程</h2>
+<ul>
+  <li><strong>第 2-3 章</strong>装环境、跑通单机 GRPO；</li>
+  <li><strong>第 4 章</strong>讲透 Controller / WorkerGroup / ResourcePool 三大抽象；</li>
+  <li><strong>第 5 章</strong>完整剖析 HybridFlow 架构，给一张端到端时序图；</li>
+  <li><strong>第 6-7 章</strong>训练后端（FSDP / Megatron）+ 采样后端（vLLM / SGLang）的接入；</li>
+  <li><strong>第 8 章</strong>Hydra 配置怎么写；</li>
+  <li><strong>第 9 章</strong>算法对比 PPO / GRPO / DAPO 等；</li>
+  <li><strong>第 10 章</strong>怎么自定义算法 / reward；</li>
+  <li><strong>第 11-12 章</strong>性能调优 + 长思考链 GRPO 案例；</li>
+  <li><strong>第 13 章</strong>源码导读。</li>
+</ul>
+
+<h2>1.8 verl 在 2025–2026 引入了什么</h2>
+
+<p>verl 的演进速度比 DeepSpeed / Megatron-LM 都更激进。下表按时间倒序，列出本书基线 commit <code>9c38b8bb1876</code>（2026-05-26）当时已经在 master 的关键节点——每个都有源码可查、本书有对应小节：</p>
+
+<table>
+  <thead><tr><th style="width:130px">时间</th><th style="width:230px">事件 / 特性</th><th>是什么</th><th style="width:140px">本书章节</th></tr></thead>
+  <tbody>
+    <tr><td>2026-05</td><td><strong>VeRL-Omni</strong> 预发布</td>                    <td>扩散 + 全模态（文本/图像/音频）后训练统一栈；独立仓库 <code>verl-project/verl-omni</code></td><td>ch05.9 / ch06.6</td></tr>
+    <tr><td>2026-05</td><td><strong>vexact</strong> 零失配 HF rollout</td>             <td>用 batch-invariant kernel 让训练侧和 rollout 侧输出完全一致，调试黄金标准</td><td>ch07.10</td></tr>
+    <tr><td>2026-04</td><td>Megatron <strong>LoRA + Router Replay</strong></td>       <td>PyTorch Conference Europe 上展示；DeepSeek-671B / Qwen3-235B MoE 训练支持</td><td>ch06.9 / ch11.11</td></tr>
+    <tr><td>2026-03</td><td>NVIDIA GTC26 / verl-project 组织迁移完成</td>             <td>原 <code>volcengine/verl</code> 已转 <code>verl-project</code>，旧 URL 走重定向</td><td>ch01 元信息</td></tr>
+    <tr><td>2026-01</td><td><code>recipe/</code> 拆成独立子模块</td>                  <td>外部 recipe 不再随主仓发布；本仓 <code>git submodule update --init recipe</code> 才拿得到</td><td>ch02.5</td></tr>
+    <tr><td>2025-12</td><td>Mind Lab × Megatron-bridge 万亿模型 LoRA</td>             <td>1T 参数 GRPO LoRA 训练在 64 H800 上 10 小时完成</td><td>ch11.10</td></tr>
+    <tr><td>2025-11</td><td><strong>SAPO</strong> / <strong>GSPO</strong> 新 policy loss</td><td>SAPO 用 sigmoid soft-clip；GSPO 走序列级 IS × token-level ratio</td><td>ch09.11 / ch09.12</td></tr>
+    <tr><td>2025-10</td><td>PyTorch Conference 2025 verl 专题</td>                    <td>Fully Async Policy 与 NCCL 参数同步首次公开 benchmark</td><td>ch05.7</td></tr>
+    <tr><td>2025-08</td><td><strong>Fully Async Policy</strong></td>                  <td>rollout/train 分到独立资源池，NCCL 参数同步；128 卡 Qwen2.5-7B DAPO 提速 2.35–2.67×</td><td>ch05.8 / ch11.10</td></tr>
+    <tr><td>2025-06</td><td>DeepSeek-671B / Qwen3-235B MoE 正式支持</td>              <td>Megatron 路径 + Router Replay R2/R3 模式</td><td>ch06.7</td></tr>
+    <tr><td>2025-05</td><td><strong>PF-PPO</strong>（ICML25）+ <strong>VAPO</strong></td><td>Priority Filtering PPO；VAPO 在 Qwen-32B-base 上 60.4 AIME</td><td>ch09.13</td></tr>
+    <tr><td>2025-03</td><td><strong>DAPO</strong> SOTA 50 AIME（Qwen2.5-32B）</td>     <td>超过 DeepSeek-R1-Zero-Qwen-32B；DAPO clip + filter groups 落地</td><td>ch09.7 / ch12</td></tr>
+  </tbody>
+</table>
+
+<p>结论：verl 的版本基线<strong>每隔 3-6 个月会带来一次能力跃迁</strong>。读这本书时，重点把 ch04–ch09 这条主线吃透，新特性都建立在那套抽象上。</p>
+
+<div class="chapter-foot">
+  <a class="prev" href="index.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">本书目录</div>
+  </a>
+  <a class="next" href="ch02.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">安装与依赖</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

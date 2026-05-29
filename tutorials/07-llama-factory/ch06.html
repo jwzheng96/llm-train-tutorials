@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 6 章 · SFT 实战 · LLaMA-Factory</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">LLaMA-Factory</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">环境准备与安装</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：跑通你的第一次 LoRA SFT</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：6 类 args / template / …</a></li>
+      <li><a data-num="05" href="ch05.html">配置系统：YAML 全字段拆解</a></li>
+      <li class="current"><a data-num="06" href="ch06.html">SFT：全参 / LoRA / QLoRA / 长上下文</a></li>
+      <li><a data-num="07" href="ch07.html">DPO / ORPO / SimPO：偏好对齐</a></li>
+      <li><a data-num="08" href="ch08.html">PPO 与 GRPO：RLHF 全流程</a></li>
+      <li><a data-num="09" href="ch09.html">多模态：LLaVA / Qwen2-VL / Qwen…</a></li>
+      <li><a data-num="10" href="ch10.html">加速集成：DeepSpeed / FSDP / Uns…</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与调试</a></li>
+      <li><a data-num="12" href="ch12.html">模型导出：merge、量化、推理服务</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：Trainer 继承链与文件地图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">LLaMA-Factory</a>
+  <span class="sep">›</span>
+  第 6 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 06</div>
+  <h1>SFT：全参 / LoRA / QLoRA / 长上下文</h1>
+  <div class="meta"><span>📌 本章基于 hiyouga/LlamaFactory · commit 01398eb18dd4 。 YAML 范例均来自 examples/train_full/ 、 examples/train_lora/ 、 examples/train_qlora/ 。</span></div>
+</div>
+
+<h2>6.1 SFT 在 LLaMA-Factory 里的四种模式</h2>
+
+<p>SFT (Supervised Fine-Tuning) 在框架里通过 <code>finetuning_type</code> 与 <code>quantization_bit</code> 两个字段的组合，可以走出四条路：</p>
+
+<table>
+  <thead><tr><th style="width:150px">模式</th><th style="width:300px">YAML 关键</th><th>显存（7B 模型）</th><th>典型用途</th></tr></thead>
+  <tbody>
+    <tr><td><strong>全参 SFT</strong></td>      <td><code>finetuning_type: full</code> + DeepSpeed</td>                            <td>≥ 60 GB（bf16）</td>     <td>有大量优质数据、想最大化效果</td></tr>
+    <tr><td><strong>LoRA SFT</strong></td>      <td><code>finetuning_type: lora, lora_rank: 8</code></td>                          <td>16 GB</td>                <td>主流选项</td></tr>
+    <tr><td><strong>QLoRA SFT</strong></td>     <td>+ <code>quantization_bit: 4, quantization_method: bnb</code></td>             <td>8 GB（7B）, 24 GB（70B）</td><td>单卡 / 大模型</td></tr>
+    <tr><td><strong>Freeze SFT</strong></td>    <td><code>finetuning_type: freeze, freeze_trainable_layers: 2</code></td>          <td>居中</td>                  <td>只想动模型最后几层</td></tr>
+  </tbody>
+</table>
+
+<h2>6.2 全参 SFT</h2>
+
+<p>仓库自带 <code>examples/train_full/qwen3_full_sft.yaml</code>。其中关键不同于 LoRA 的是：</p>
+
+<pre><code>### method
+stage: sft
+do_train: true
+finetuning_type: full
+deepspeed: examples/deepspeed/ds_z3_config.json  # 必须！</code></pre>
+
+<p>全参微调几乎都要 <strong>DeepSpeed ZeRO-3</strong> 把参数 / 梯度 / 优化器全切，单机 8 卡 Qwen3-4B 才能塞得下。它的 <code>per_device_train_batch_size = 1, gradient_accumulation_steps = 2, learning_rate = 1e-5</code> —— 比 LoRA 学习率小 10 倍，因为整个模型都在动，太大就会忘掉 pretrain 习得。</p>
+
+<div class="callout warn">
+  <span class="label">注意</span>
+  全参 SFT 输出的是<strong>完整模型</strong>，<code>save_steps</code> 一个文件就 10+ GB；如果 <code>save_total_limit</code> 不限制，磁盘很快被占满。
+</div>
+
+<h2>6.3 LoRA SFT</h2>
+
+<p>第 3 章已经跑过 <code>examples/train_lora/qwen3_lora_sft.yaml</code>。这里讲<strong>关键超参的选择直觉</strong>：</p>
+
+<h3>lora_rank（秩 $r$）</h3>
+
+<p>LoRA 增量参数量：</p>
+<p>$$\#\Delta W = 2 d r,\qquad \text{其中}\ d=\text{hidden size},\ r=\text{lora\_rank}$$</p>
+
+<table>
+  <thead><tr><th style="width:120px">推荐场景</th><th style="width:90px">rank</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td>简单风格迁移</td>           <td>4 / 8</td>   <td>少量数据即可，过拟合风险小</td></tr>
+    <tr><td>常规行业问答 / 客服</td>    <td>8 / 16</td>  <td>默认起点</td></tr>
+    <tr><td>多任务、注入大量新知识</td>  <td>32 / 64</td> <td>接近全参，注意学习率别太高</td></tr>
+    <tr><td>QLoRA 长上下文</td>          <td>16+</td>     <td>显存允许时秩越高效果越稳</td></tr>
+  </tbody>
+</table>
+
+<h3>lora_alpha 与 lora_dropout</h3>
+
+<p>LoRA 实际作用到原权重的形式是：</p>
+<p>$$y = W x + \tfrac{\alpha}{r}\, B A\, x$$</p>
+
+<ul>
+  <li><code>lora_alpha</code> 是 $\alpha$，默认 <code>2*lora_rank</code>；调大会放大 LoRA 影响；</li>
+  <li><code>lora_dropout</code> 仅在 LoRA 旁支内的 dropout，过拟合明显时升到 0.05～0.1。</li>
+</ul>
+
+<h3>lora_target</h3>
+
+<p><code>"all"</code> = 找模型里所有 <code>nn.Linear</code> 都加 LoRA。当 GPU 紧时可以缩到：</p>
+
+<pre><code>lora_target: q_proj,v_proj           # 只 attention 的 QV，最便宜
+lora_target: q_proj,k_proj,v_proj,o_proj   # 全 attention
+lora_target: all                       # 全 attention + MLP，效果最稳，默认推荐</code></pre>
+
+<h2>6.4 QLoRA SFT</h2>
+
+<p>QLoRA = "4-bit 加载基座" + "fp16/bf16 LoRA"。本质：基座以极低精度只读放在显存里，LoRA 仍用混合精度训练。框架里只要再加两行：</p>
+
+<pre><code>quantization_method: bnb        # bitsandbytes
+quantization_bit: 4
+quantization_type: nf4
+double_quantization: true</code></pre>
+
+<p>显存收益（来自 README 表）：</p>
+
+<table>
+  <thead><tr><th>模型</th><th>LoRA bf16</th><th>QLoRA 4bit</th></tr></thead>
+  <tbody>
+    <tr><td>7B</td>  <td>16 GB</td>  <td>8 GB</td></tr>
+    <tr><td>13B</td> <td>32 GB</td>  <td>12 GB</td></tr>
+    <tr><td>70B</td> <td>2×A100 80G</td><td>24 GB（单卡 4090 可跑）</td></tr>
+  </tbody>
+</table>
+
+<div class="callout">
+  <span class="label">注意</span>
+  QLoRA 略有性能损失（约 1–2% downstream metric），但显存优势巨大；NF4 + double quantization 是默认搭配，<strong>除非你特别懂，否则别改</strong>。
+</div>
+
+<h3>用已经量化好的模型做 LoRA</h3>
+
+<p><code>examples/train_qlora/llama3_lora_sft_gptq.yaml</code> 演示了另一条路：加载预先用 GPTQ / AWQ 量化好的模型权重，再在上面挂 LoRA：</p>
+
+<pre><code>model_name_or_path: TechxGenus/Meta-Llama-3-8B-Instruct-GPTQ
+# 注意：这里没有 quantization_bit，因为模型本身就已经是量化版</code></pre>
+
+<p>这种用法<strong>训完不能 merge</strong>（量化权重不可逆地损失精度，merge 回去会出错）；只能在推理时同样加载 GPTQ 模型 + LoRA 适配器。</p>
+
+<h2>6.5 Freeze SFT（局部微调）</h2>
+
+<pre><code>finetuning_type: freeze
+freeze_trainable_layers: 2          # 只放开 transformer 最后 2 层
+freeze_trainable_modules: all       # 这 2 层里所有 module 都可训
+# freeze_extra_modules: lm_head     # 额外把 lm_head 也放开</code></pre>
+
+<p>常用于：</p>
+<ul>
+  <li>资源中等 + 不想用 LoRA 的研究场景；</li>
+  <li>想精确控制"哪一层动、哪一层不动"做 probing 实验；</li>
+  <li>结合 <code>freeze_extra_modules: embed_tokens</code> 做 embedding 微调。</li>
+</ul>
+
+<h2>6.6 PT：持续预训练 vs SFT</h2>
+
+<p>注意 <code>stage: pt</code> 不属于 SFT，但流程极像。区别在<strong>数据形态</strong>：</p>
+
+<table>
+  <thead><tr><th>维度</th><th>stage=pt</th><th>stage=sft</th></tr></thead>
+  <tbody>
+    <tr><td>数据</td>     <td>长文本（无 prompt/response 划分）</td><td>对话 / 指令</td></tr>
+    <tr><td>Loss 计算</td><td>整段 token 都参与</td>                <td>默认只对 response 计</td></tr>
+    <tr><td>典型数据</td>  <td><code>c4_demo</code>、维基百科</td>   <td><code>alpaca_*</code>、<code>sharegpt</code></td></tr>
+    <tr><td>template</td> <td>不需要</td>                          <td>必须，且要和基座匹配</td></tr>
+  </tbody>
+</table>
+
+<p>仓库自带例子：<code>examples/train_lora/qwen3_lora_pretrain.yaml</code>。</p>
+
+<h2>6.7 长上下文 SFT</h2>
+
+<p>当 <code>cutoff_len</code> 超过 8K 时，几个字段必须配合修改：</p>
+
+<table>
+  <thead><tr><th style="width:240px">字段</th><th>建议值</th></tr></thead>
+  <tbody>
+    <tr><td><code>cutoff_len</code></td>                  <td>8192 / 16384 / 32768 / ...</td></tr>
+    <tr><td><code>flash_attn</code></td>                  <td><code>fa2</code></td></tr>
+    <tr><td><code>gradient_checkpointing</code></td>      <td><code>true</code>（不开就 OOM）</td></tr>
+    <tr><td><code>per_device_train_batch_size</code></td> <td>1（几乎一定是 1）</td></tr>
+    <tr><td><code>packing</code></td>                     <td><code>true</code>（让短样本拼起来吃满 cutoff_len）</td></tr>
+    <tr><td><code>neat_packing</code></td>                <td><code>true</code>（packing 时也带 attention mask 不串）</td></tr>
+    <tr><td><code>rope_scaling</code></td>                <td>YaRN / linear / dynamic（基座支持的）</td></tr>
+  </tbody>
+</table>
+
+<p>典型计算：序列长度从 2048 → 32768，self-attention 显存按 $O(L^2)$ 飙升 256 倍。<strong>没有 FlashAttention-2 + gradient checkpointing 不可能跑得动。</strong></p>
+
+<h2>6.9 <code>init_adapter()</code>：全参 / freeze / LoRA / OFT 的决策入口</h2>
+
+<p>本章描述的"全参 / LoRA / QLoRA / 长上下文"四条路，在源码层都走同一个分发函数：<code>src/llamafactory/model/adapter.py:293 init_adapter()</code>。这个函数按 <code>finetuning_type</code> 派发到三条具体路径：</p>
+
+<table>
+  <thead><tr><th style="width:160px">finetuning_type</th><th>调用 helper</th><th>关键行为</th></tr></thead>
+  <tbody>
+    <tr><td><code>full</code></td>     <td><code>_setup_full_tuning()</code>（line 38–55）</td><td>所有参数 trainable，<code>forbidden_modules</code> 除外（VLM 时默认排除 vision tower）</td></tr>
+    <tr><td><code>freeze</code></td>   <td><code>_setup_freeze_tuning()</code>（line 57–139）</td><td>按 <code>freeze_trainable_layers</code> 取末 N / 前 N / 等间距 N 层</td></tr>
+    <tr><td><code>lora</code> 或 <code>oft</code></td><td><code>_setup_lora_tuning()</code>（line 141–290）</td><td>PEFT 注入，最复杂的一条路</td></tr>
+  </tbody>
+</table>
+
+<h3>三条路共享的 FP32 upcasting 规则</h3>
+
+<p>训练侧 trainable 参数<strong>默认会被 cast 回 FP32</strong>，但下面这些情形会跳过 upcast（adapter.py:313–325）：</p>
+
+<ul>
+  <li><code>pure_bf16: true</code> —— 全程 bf16，不升精度；</li>
+  <li><code>use_badam: true</code> —— BAdam 块坐标优化器要求半精度状态；</li>
+  <li><code>quantization_bit is None and is_deepspeed_zero3_enabled()</code> —— ZeRO-3 自己管 fp32 master，重复 cast 反而占内存。</li>
+</ul>
+
+<h2>6.10 LoRA 路径的 11 个分支</h2>
+
+<p><code>_setup_lora_tuning()</code> 看似复杂，可拆成几条互斥分支。读这一节相当于把 LoRA 的"所有 yaml flag 怎么落到代码"看了一遍：</p>
+
+<table>
+  <thead><tr><th style="width:230px">分支</th><th>YAML flag</th><th>影响</th></tr></thead>
+  <tbody>
+    <tr><td>adapter 合并</td>           <td><code>adapter_name_or_path: a,b,c</code></td><td>line 156–203：除最后一个外的 adapter 都 <code>merge_and_unload</code> 进基座；最后一个变 adapter_to_resume</td></tr>
+    <tr><td>新建 vs resume</td>          <td><code>create_new_adapter</code></td><td>True 时即使有 adapter 也跳过 resume，新挂一份</td></tr>
+    <tr><td>目标模块自动找</td>           <td><code>lora_target: all</code></td><td><code>find_all_linear_modules()</code> 扫所有 nn.Linear（vision tower 按 freeze_vision_tower 排除）</td></tr>
+    <tr><td>LLaMA Pro 跨层扩展</td>       <td><code>use_llama_pro: true</code></td><td><code>find_expanded_modules()</code> 把 target 扩到 trainable layers</td></tr>
+    <tr><td>VLM 排除冲突模块</td>          <td>由 <code>CompositeModel.lora_conflict_keys</code> 自动定义</td><td>line 213：例如 Gemma-3N 排除 timm_model</td></tr>
+    <tr><td>词表扩张</td>                 <td><code>resize_vocab + add_tokens</code></td><td>line 222–231：自动把 embedding/lm_head 加进 additional_target</td></tr>
+    <tr><td>OFT 分支</td>                <td><code>finetuning_type: oft</code></td><td>line 243–250：<code>OFTConfig(r, oft_block_size, module_dropout, modules_to_save)</code></td></tr>
+    <tr><td>LoRA 分支</td>                <td><code>finetuning_type: lora</code></td><td>line 233–242：<code>LoraConfig(r, lora_alpha, lora_dropout, use_rslora, use_dora, modules_to_save)</code></td></tr>
+    <tr><td>PiSSA 初始化</td>              <td><code>pissa_init: true</code></td><td>line 264–270：<code>init_lora_weights = "pissa"</code> 或 <code>"pissa_niter_X"</code>；和量化模型互斥</td></tr>
+    <tr><td>KTransformers 后端</td>       <td>由 KTransformers 配置触发</td><td>line 252–257：走 KT 优化路径（LoRA-only）</td></tr>
+    <tr><td>Unsloth 后端</td>             <td><code>use_unsloth: true</code></td><td>line 258–262：<code>get_unsloth_peft_model</code>；LoRA-only，无 OFT</td></tr>
+  </tbody>
+</table>
+
+<h2>6.11 QLoRA 的三档量化路径</h2>
+
+<p>QLoRA = <code>finetuning_type: lora</code> + <code>quantization_bit: 4 or 8</code>。看 <code>model/model_utils/quantization.py:82–217</code> 能看到量化字段的三档优先级：</p>
+
+<ol>
+  <li><strong>PTQ 模型</strong>（line 90–130）：模型本身已经 GPTQ / AWQ / AQLM / MXFP4 / FP8 量化好，加载即用。MXFP4 / FP8 与 ZeRO-3 / FSDP 互斥（line 97–101）；</li>
+  <li><strong>导出时量化</strong>（line 132–164）：<code>export_quantization_bit: 4 / 8</code> + <code>export_quantization_dataset</code>，训完一次性 PTQ 出 GPTQ 格式；</li>
+  <li><strong>on-the-fly 量化</strong>（line 166–217）：<code>quantization_bit + quantization_method</code>：
+    <ul>
+      <li><code>bnb</code>：BitsAndBytes，最常用；4-bit 时 <code>bnb_4bit_quant_storage=compute_dtype</code> 对 FSDP+QLoRA 至关重要（line 178）；</li>
+      <li><code>hqq</code>：HQQ，支持 1–8 bit；与 ZeRO-3/FSDP 互斥；</li>
+      <li><code>eetq</code>：EETQ，8-bit only，同上互斥。</li>
+    </ul>
+  </li>
+</ol>
+
+<p>三档之间互斥：一个模型只能走一种量化路径。"导出时量化"不要和"on-the-fly 量化"同时写。</p>
+
+<h2>6.12 全参 SFT 的 forbidden_modules</h2>
+
+<p>全参 SFT 用户常误以为"全参 = 字面意义上所有参数都训"。实际 <code>_setup_full_tuning</code>（adapter.py:38–55）还是有 forbidden_modules 排除：</p>
+
+<table>
+  <thead><tr><th style="width:280px">来源</th><th>典型排除</th></tr></thead>
+  <tbody>
+    <tr><td><code>freeze_vision_tower=True</code>（默认 VLM 训文本侧）</td><td>vision_tower 全冻</td></tr>
+    <tr><td><code>freeze_multi_modal_projector=True</code></td>          <td>多模态 projector 冻</td></tr>
+    <tr><td><code>CompositeModel.lora_conflict_keys</code></td>           <td>跟 LoRA 冲突的模块（如 Gemma-3N 的 timm_model）</td></tr>
+  </tbody>
+</table>
+
+<p>所以 VLM 全参 SFT 默认只训文本侧 + projector；想让 vision tower 也一起训，必须显式 <code>freeze_vision_tower: false</code>。</p>
+
+<h2>6.13 freeze 微调的三种范围选法</h2>
+
+<p><code>_setup_freeze_tuning</code>（adapter.py:57–139）按 <code>freeze_trainable_layers</code> 的<strong>正负号</strong>决定意义：</p>
+
+<table>
+  <thead><tr><th style="width:230px">freeze_trainable_layers</th><th>意义</th></tr></thead>
+  <tbody>
+    <tr><td>正数 N</td>     <td>训末尾 N 层（默认；适合做"加一点知识"的微调）</td></tr>
+    <tr><td>负数 -N</td>    <td>训开头 N 层（很罕见；做底层概念注入）</td></tr>
+    <tr><td>配 <code>use_llama_pro: true</code></td><td>等间距取 N 层（layer 数 ÷ N 为步长）</td></tr>
+  </tbody>
+</table>
+
+<p>额外可调整：<code>freeze_extra_modules</code> 加额外要训的模块（layer norm / embedding scale 等）；<code>freeze_trainable_modules</code> 指定每层内训哪些子模块（<code>all / mlp / self_attn</code>）。</p>
+
+<h2>6.14 SFT 调优经验清单</h2>
+
+<table>
+  <thead><tr><th style="width:180px">现象</th><th>多半原因</th><th>动哪几个字段</th></tr></thead>
+  <tbody>
+    <tr><td>Loss 不降 / 卡住</td>        <td>learning rate 太低 / template 不对</td><td><code>learning_rate</code> ×2 试；<strong>查 template 和基座匹配</strong></td></tr>
+    <tr><td>Loss 一开始就降到 ~0</td>    <td>训了 prompt 不是 response</td>          <td>检查 <code>train_on_prompt: false</code>；template 是否能区分 user/assistant</td></tr>
+    <tr><td>Loss 振荡剧烈</td>            <td>batch 太小、LR 太大</td>                 <td>调大 <code>gradient_accumulation_steps</code>、减小 <code>learning_rate</code></td></tr>
+    <tr><td>过拟合（eval loss 上升）</td> <td>训练轮数太多 / rank 太大</td>            <td>降 <code>num_train_epochs</code>、<code>lora_rank</code>，加 <code>lora_dropout</code></td></tr>
+    <tr><td>显存忽大忽小</td>             <td>样本长度不一</td>                         <td>开 <code>packing</code>，开 <code>group_by_length</code></td></tr>
+    <tr><td>训完模型变蠢</td>             <td>数据集 / template 与基座不匹配</td>      <td>核对 <code>template</code> 和数据格式；考虑加 <code>preference</code> 或 <code>identity</code> 数据稳住身份</td></tr>
+  </tbody>
+</table>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch05.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">配置系统：YAML 全字段拆解</div>
+  </a>
+  <a class="next" href="ch07.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">DPO / ORPO / SimPO：偏好对齐</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 12 章 · nanotron → HF · nanotron</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">nanotron</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与最小依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 tiny GPT</a></li>
+    <li><a data-num="04" href="ch04.html">ParallelContext</a></li>
+    <li><a data-num="05" href="ch05.html">TP/PP/DP 实现</a></li>
+    <li><a data-num="06" href="ch06.html">Distributed Optimizer</a></li>
+    <li><a data-num="07" href="ch07.html">配置：dataclass + YAML</a></li>
+    <li><a data-num="08" href="ch08.html">Nanoset 数据流水线</a></li>
+    <li><a data-num="09" href="ch09.html">模型层实现</a></li>
+    <li><a data-num="10" href="ch10.html">训练循环与 checkpoint</a></li>
+    <li><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+    <li class="current"><a data-num="12" href="ch12.html">nanotron checkpoint → HF</a></li>
+    <li><a data-num="13" href="ch13.html">5000 行通读路线</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">nanotron</a><span class="sep">›</span>第 12 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 12</div>
+  <h1>把 nanotron checkpoint 转 HF</h1>
+  <div class="meta"><span>📌 commit <code>2411b02</code></span><span>转完用 transformers / vLLM / TGI 推理</span></div>
+</div>
+
+<p class="lead">nanotron 训完的 ckpt 不能直接给 HF 用。本章过转换流程。</p>
+
+<h2 class="section"><span class="secnum">12.1</span>nanotron ckpt 结构</h2>
+
+<p>每 (pp, tp) 一份 safetensors，weight 名按 nanotron 命名：</p>
+
+<pre><code>./checkpoints/iteration_50000/
+├── config.yaml
+├── pp-0-of-2/
+│   ├── tp-0-of-4/
+│   │   └── model_weights.safetensors
+│   └── ...
+└── metadata.json</code></pre>
+
+<h2 class="section"><span class="secnum">12.2</span>转换流程</h2>
+
+<p>nanotron 仓库 <code>tools/llama3/convert_nanotron_to_hf.py</code> 提供 Llama 系转换：</p>
+
+<pre><code>python tools/llama3/convert_nanotron_to_hf.py \
+    --checkpoint_path ./checkpoints/iteration_50000 \
+    --tokenizer_name meta-llama/Meta-Llama-3-8B \
+    --save_path ./hf_out</code></pre>
+
+<p>核心步骤：</p>
+
+<ol>
+  <li>把 pp / tp 各自 shard 加载，合并成单进程；</li>
+  <li>把 nanotron 风格命名重命名成 HF 命名；</li>
+  <li>把 fused QKV / gate_up 拆回 q_proj/k_proj/v_proj 和 gate_proj/up_proj；</li>
+  <li>保存为 HF safetensors 分片。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">12.2</span>命名映射表（节选）</h2>
+
+<table>
+  <thead><tr><th>nanotron 名</th><th>HF 名</th></tr></thead>
+  <tbody>
+    <tr><td>model.token_embeddings.pp_block.token_embedding.weight</td><td>model.embed_tokens.weight</td></tr>
+    <tr><td>model.decoder.{N}.pp_block.input_layernorm.weight</td><td>model.layers.{N}.input_layernorm.weight</td></tr>
+    <tr><td>model.decoder.{N}.pp_block.attn.qkv_proj.weight</td><td>★ 拆成 q_proj/k_proj/v_proj.weight</td></tr>
+    <tr><td>model.decoder.{N}.pp_block.attn.o_proj.weight</td><td>model.layers.{N}.self_attn.o_proj.weight</td></tr>
+    <tr><td>model.decoder.{N}.pp_block.mlp.gate_up_proj.weight</td><td>★ 拆成 gate_proj/up_proj.weight</td></tr>
+    <tr><td>model.decoder.{N}.pp_block.mlp.down_proj.weight</td><td>model.layers.{N}.mlp.down_proj.weight</td></tr>
+    <tr><td>model.lm_head.pp_block.weight</td><td>lm_head.weight</td></tr>
+  </tbody>
+</table>
+
+<p>转换的关键难点：<strong>QKV 是 fused 的</strong>，要按 num_heads / num_kv_heads / head_dim 切对。</p>
+
+<h2 class="section"><span class="secnum">12.3</span>HF → nanotron</h2>
+
+<p>反方向用 <code>tools/llama3/convert_hf_to_nanotron.py</code>：</p>
+
+<pre><code>python tools/llama3/convert_hf_to_nanotron.py \
+    --hf_model meta-llama/Meta-Llama-3-8B \
+    --save_path ./nanotron_init \
+    --tp 4 --pp 2</code></pre>
+
+<p>注意 <code>--tp / --pp</code> 决定目标 shard 数，要跟之后训练 config 一致。</p>
+
+<h2 class="section"><span class="secnum">12.4</span>转完用 HF 推理</h2>
+
+<pre><code>from transformers import AutoModelForCausalLM, AutoTokenizer
+
+model = AutoModelForCausalLM.from_pretrained("./hf_out", torch_dtype=torch.bfloat16)
+tok = AutoTokenizer.from_pretrained("./hf_out")
+out = model.generate(**tok("Hello", return_tensors="pt"), max_new_tokens=50)
+print(tok.decode(out[0]))</code></pre>
+
+<p>转完可以直接进 vLLM / TGI / lmdeploy 生态。</p>
+
+<h2 class="section"><span class="secnum">12.5</span>常见错误</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>HF 推理后乱码</td><td>QKV 拆错；查 num_key_value_heads 设对</td></tr>
+    <tr><td>shape mismatch</td><td>nanotron config 跟 HF 不一致（hidden_size / vocab_size 等）</td></tr>
+    <tr><td>tokenizer 不一致</td><td>转时显式 <code>--tokenizer_name</code></td></tr>
+    <tr><td>RoPE base 错</td><td>nanotron config 里 rope_theta 跟 HF 一致</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">12.6</span>这章你需要带走的</h2>
+<ul>
+  <li>nanotron → HF 用 <code>tools/llama3/convert_nanotron_to_hf.py</code>；</li>
+  <li>关键 = 命名映射 + QKV 拆分；</li>
+  <li>反方向 HF → nanotron 用 <code>convert_hf_to_nanotron.py</code>；</li>
+  <li>转完进 HF 生态：vLLM / TGI / lmdeploy 都能用。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch11.html"><div class="direction">← 上一章</div><div class="title">调试与常见错误</div></a>
+  <a class="next" href="ch13.html"><div class="direction">下一章 →</div><div class="title">5000 行通读路线</div></a>
+</div>
+</main></div></body></html>

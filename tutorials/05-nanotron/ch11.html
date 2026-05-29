@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 11 章 · 调试与常见错误 · nanotron</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">nanotron</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与最小依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 tiny GPT</a></li>
+    <li><a data-num="04" href="ch04.html">ParallelContext</a></li>
+    <li><a data-num="05" href="ch05.html">TP/PP/DP 实现</a></li>
+    <li><a data-num="06" href="ch06.html">Distributed Optimizer</a></li>
+    <li><a data-num="07" href="ch07.html">配置：dataclass + YAML</a></li>
+    <li><a data-num="08" href="ch08.html">Nanoset 数据流水线</a></li>
+    <li><a data-num="09" href="ch09.html">模型层实现</a></li>
+    <li><a data-num="10" href="ch10.html">训练循环与 checkpoint</a></li>
+    <li class="current"><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">nanotron → HF</a></li>
+    <li><a data-num="13" href="ch13.html">5000 行通读路线</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">nanotron</a><span class="sep">›</span>第 11 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 11</div>
+  <h1>调试与常见错误</h1>
+  <div class="meta"><span>📌 commit <code>2411b02</code></span><span>nanotron 自家代码 = 调试容易</span></div>
+</div>
+
+<p class="lead">nanotron 调试最大优势：核心代码就 5000 行，遇到问题能 print debug 找。本章给高频问题清单。</p>
+
+<h2 class="section"><span class="secnum">11.1</span>启动 / 配置</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>"dp * tp * pp != world_size"</td><td>三者乘积必须 = GPU 数</td></tr>
+    <tr><td>YAML 校验失败</td><td>dataclass 类型严格；看错误指出哪个字段</td></tr>
+    <tr><td>"dataset folder not found"</td><td>Nanoset 路径错；检查 .bin/.idx 文件存在</td></tr>
+    <tr><td>NCCL hang 在 init</td><td>多机网卡设错；export NCCL_SOCKET_IFNAME</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.2</span>OOM</h2>
+
+<table>
+  <thead><tr><th>位置</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>第 0 step</td><td>降 micro_batch_size；降 sequence_length；增 tp；开 zero_stage=1</td></tr>
+    <tr><td>第 N step 突然</td><td>显存碎片；<code>PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True</code></td></tr>
+    <tr><td>PP stage 之间不均</td><td>num_hidden_layers 不整除 pp_size；用 interleaved schedule</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.3</span>NaN / loss 异常</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>0 step NaN</td><td>用 bf16 而非 fp16；init_method.std 调到 0.02</td></tr>
+    <tr><td>中途 NaN</td><td>lr 过大；clip_grad 设了吗</td></tr>
+    <tr><td>loss 一直不降</td><td>tokenizer / template / loss mask 错</td></tr>
+    <tr><td>loss spike 后回归</td><td>正常，持续才需查</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.4</span>TP 调试</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>TP 输出跟单卡不一致</td><td>检查 tp_mode（ALL_REDUCE vs REDUCE_SCATTER 内存布局不同）</td></tr>
+    <tr><td>QKV split 错</td><td>num_attention_heads / num_kv_heads 必须整除 tp_size</td></tr>
+    <tr><td>TP all-reduce 慢</td><td>TP rank 跨 NVLink；让 TP 在节点内</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.5</span>PP 调试</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>PP send/recv hang</td><td>某 rank 跑了不同分支；统一控制流</td></tr>
+    <tr><td>num_microbatches 太少</td><td>气泡占满；增 ≥ 4 × pp_size</td></tr>
+    <tr><td>PP loss reduction 错</td><td>loss 只在最后 stage 有；前面 stage rank 不算</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.6</span>checkpoint</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>resume 时 mesh 变了报错</td><td>tp/pp size 改了；用 tools 重新切 ckpt</td></tr>
+    <tr><td>save 时部分 rank 卡住</td><td>distributed save 要 barrier；检查 rank 0/其他配合</td></tr>
+    <tr><td>load 后 loss 比 save 时高</td><td>data sampler 没正确 resume；查 step 是否对</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.7</span>调试技巧</h2>
+
+<pre><code># 1) 小模型先跑通
+model:
+  model_config:
+    num_hidden_layers: 2
+    hidden_size: 256
+
+# 2) 单卡跑通（dp=1, tp=1, pp=1）
+parallelism:
+  dp: 1
+  tp: 1
+  pp: 1
+
+# 3) verbose
+export NCCL_DEBUG=INFO
+export TORCH_DISTRIBUTED_DEBUG=DETAIL
+
+# 4) print 调试（代码量小，加 print 不怕）
+# 比如在 trainer.py 里加 print(f"[rank {rank}] step {step} loss {loss.item()}")</code></pre>
+
+<h2 class="section"><span class="secnum">11.8</span>读源码思路</h2>
+
+<p>nanotron 源码量小（5000 行），遇到问题<strong>直接看实现比读文档快</strong>。常用入口：</p>
+
+<ul>
+  <li>训练循环：<code>src/nanotron/trainer.py</code>；</li>
+  <li>分布式：<code>src/nanotron/parallel/</code>；</li>
+  <li>模型：<code>src/nanotron/models/llama.py</code>；</li>
+  <li>优化器：<code>src/nanotron/optim/zero.py</code>；</li>
+  <li>配置：<code>src/nanotron/config/config.py</code>；</li>
+  <li>ckpt：<code>src/nanotron/serialize/</code>。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">11.9</span>这章你需要带走的</h2>
+<ul>
+  <li>nanotron 错误大多明确（dataclass 校验严）；</li>
+  <li>OOM 优先降 micro_batch / 增 tp / 开 zero；</li>
+  <li>PP 调试看 num_microbatches 是否够；</li>
+  <li><strong>调试时直接读源码——只有 5000 行</strong>。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch10.html"><div class="direction">← 上一章</div><div class="title">训练循环与 checkpoint</div></a>
+  <a class="next" href="ch12.html"><div class="direction">下一章 →</div><div class="title">nanotron → HF</div></a>
+</div>
+</main></div></body></html>

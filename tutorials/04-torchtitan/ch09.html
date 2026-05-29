@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 9 章 · 性能优化 · TorchTitan</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">TorchTitan</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 Llama-3 8B</a></li>
+    <li><a data-num="04" href="ch04.html">DTensor / DeviceMesh / ParallelStyle</a></li>
+    <li><a data-num="05" href="ch05.html">FSDP2 vs FSDP1</a></li>
+    <li><a data-num="06" href="ch06.html">TP/PP 原生实现</a></li>
+    <li><a data-num="07" href="ch07.html">配置：toml + ArgumentParser</a></li>
+    <li><a data-num="08" href="ch08.html">train.py 拆解</a></li>
+    <li class="current"><a data-num="09" href="ch09.html">性能优化：compile / async TP / float8</a></li>
+    <li><a data-num="10" href="ch10.html">Checkpoint dcp/HF</a></li>
+    <li><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">自定义架构</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读 + 路线图</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">TorchTitan</a><span class="sep">›</span>第 9 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 09</div>
+  <h1>性能优化：compile / async TP / float8</h1>
+  <div class="meta"><span>📌 commit <code>af33f76</code></span><span>PyTorch 新特性的展览馆</span></div>
+</div>
+
+<p class="lead">TorchTitan 是 PyTorch 新特性最快落地的地方。开几个开关就能从 ~45% MFU 拉到 ~65%。本章把主要开关讲清楚。</p>
+
+<h2 class="section"><span class="secnum">9.1</span>开关清单（按重要性）</h2>
+
+<table>
+  <thead><tr><th>开关</th><th>典型收益</th><th>条件</th></tr></thead>
+  <tbody>
+    <tr><td>bf16 / fp16</td><td>+50-100%</td><td>所有 NVIDIA GPU</td></tr>
+    <tr><td>activation_checkpoint=selective</td><td>+5% 显存</td><td>—</td></tr>
+    <tr><td>torch.compile</td><td>+10-20%</td><td>torch 2.4+</td></tr>
+    <tr><td>Float8（fp8 训练）</td><td>+25-40%</td><td>H100/H200 + torchao</td></tr>
+    <tr><td>async TP</td><td>+5-15%</td><td>TP &gt; 1</td></tr>
+    <tr><td>HSDP (replicate × shard)</td><td>+10%（跨机）</td><td>多机</td></tr>
+    <tr><td>Pipeline 1F1B</td><td>显存大幅省</td><td>大模型</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">9.2</span>torch.compile</h2>
+
+<pre><code>[compile]
+enable = true
+model_backend = "inductor"</code></pre>
+
+<p>TorchTitan 对每个 TransformerBlock 单独 compile（而非整个 model），收益更大、warm-up 更快。代码在 <code>torchtitan/distributed/parallelize_llama.py::apply_compile</code>。</p>
+
+<p>注意：</p>
+<ul>
+  <li>第一个 step 慢 5-10 倍（编译期）；</li>
+  <li>seq_len 改变会触发重编译；</li>
+  <li>跟 FSDP2 / TP / CP 都兼容。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">9.3</span>Float8（fp8 训练）</h2>
+
+<p>用 torchao 的 fp8 GEMM 替换 bf16 GEMM。仅 H100/H200/B200 上有 fp8 硬件。</p>
+
+<pre><code>[float8]
+enable_float8_linear = true
+recipe_name = "rowwise"           # rowwise / tensorwise / mxfp8</code></pre>
+
+<table>
+  <thead><tr><th>recipe</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td>tensorwise</td><td>per-tensor 缩放，最稳，最慢</td></tr>
+    <tr><td>rowwise</td><td>per-row 缩放，常用</td></tr>
+    <tr><td>mxfp8</td><td>MX FP8（H100 新格式），最快</td></tr>
+  </tbody>
+</table>
+
+<p>实现：<code>torchao.float8.convert_to_float8_training()</code>。把所有 nn.Linear 换成 Float8Linear，weight / activation 在 forward 之前现 quant 到 fp8 算 GEMM，结果回 bf16。</p>
+
+<h2 class="section"><span class="secnum">9.4</span>async TP</h2>
+
+<p>普通 TP 在 attention/MLP 出口要 all-reduce，等通信完才进下一层。Async TP 把 GEMM 切成微块，<strong>每算完一块就启动该块的 reduce-scatter</strong>，让通信和计算 overlap。</p>
+
+<pre><code>[experimental]
+enable_async_tensor_parallel = true</code></pre>
+
+<p>需要 PyTorch 2.5+ 且 TP &gt; 1。典型增益 5-15%。</p>
+
+<h2 class="section"><span class="secnum">9.5</span>activation checkpoint</h2>
+
+<pre><code>[activation_checkpoint]
+mode = "selective"              # none / selective / full
+selective_ac_option = "op"      # op / N（数字 N 表示每 N 层选一个）</code></pre>
+
+<p>三档：</p>
+
+<ul>
+  <li><strong>none</strong>：不重算，最快但费显存；</li>
+  <li><strong>selective</strong>：只对某些"重算便宜"的算子（attention / silu / matmul）保 ckpt；</li>
+  <li><strong>full</strong>：每层都 ckpt，最省显存但慢 25%。</li>
+</ul>
+
+<p>TorchTitan 推荐 <code>selective</code> + <code>op</code>，是 SAC（Selective Activation Checkpointing）方案。</p>
+
+<h2 class="section"><span class="secnum">9.6</span>HSDP</h2>
+
+<p>多机时让跨机做 DDP-style replicate（每 N 步同步梯度），机内做 FSDP shard。</p>
+
+<pre><code>[training]
+data_parallel_replicate_degree = 2     # 节点间
+data_parallel_shard_degree = 8         # 节点内</code></pre>
+
+<p>典型场景：2 节点 × 8 GPU 训 70B，效果比纯 FSDP 跨机快 ~10%。</p>
+
+<h2 class="section"><span class="secnum">9.7</span>性能总览（70B 配方）</h2>
+
+<p>Llama-3 70B、32×H100、bf16、seqlen=8K：</p>
+
+<table>
+  <thead><tr><th>配方</th><th>MFU</th><th>tok/s/GPU</th></tr></thead>
+  <tbody>
+    <tr><td>FSDP2 + TP=4 baseline</td><td>~48%</td><td>~1,800</td></tr>
+    <tr><td>+ selective ac</td><td>~49%</td><td>~1,850</td></tr>
+    <tr><td>+ torch.compile</td><td>~56%</td><td>~2,100</td></tr>
+    <tr><td>+ async TP</td><td>~60%</td><td>~2,250</td></tr>
+    <tr><td>+ Float8 rowwise</td><td>~68%</td><td>~2,550</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">9.8</span>调优顺序</h2>
+
+<ol>
+  <li>先 bf16 + selective ac，跑通；</li>
+  <li>开 torch.compile，跑稳；</li>
+  <li>显存够 → 加大 batch 或减 ac；不够 → 加 TP；</li>
+  <li>多机：开 HSDP；</li>
+  <li>H100：开 float8 + async TP。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">9.9</span>性能优化的源码位置</h2>
+
+<p>每个优化开关都对应一个文件，迷路时直接 grep：</p>
+
+<table>
+  <thead><tr><th style="width:280px">优化</th><th>源码位置</th><th>核心 API</th></tr></thead>
+  <tbody>
+    <tr><td>Async TP</td>                <td><code>torchtitan/distributed/tensor_parallel.py:102-116</code></td>  <td><code>maybe_enable_async_tp()</code> 设置 <code>torch._inductor.config._micro_pipeline_tp = True</code></td></tr>
+    <tr><td>Context Parallel</td>        <td><code>torchtitan/distributed/context_parallel.py:35-80</code></td>  <td><code>apply_cp_to_forward()</code>，分 FlexAttention / SDPA 两条路</td></tr>
+    <tr><td>FSDP2</td>                    <td><code>torchtitan/distributed/fsdp.py</code></td>                    <td><code>fully_shard()</code> + <code>DataParallelMeshDims</code></td></tr>
+    <tr><td>Pipeline Parallel</td>       <td><code>torchtitan/distributed/pipeline_parallel.py</code></td>        <td>1F1B + looped schedules（torch.distributed.pipelining）</td></tr>
+    <tr><td>Float8 训练</td>             <td><code>torchtitan/components/quantization/float8.py:24-80</code></td><td><code>Float8LinearConverter</code> 替换 Linear；recipes: <code>rowwise</code> / <code>rowwise_with_gw_hp</code></td></tr>
+    <tr><td>parallelize_llama</td>      <td><code>torchtitan/models/llama3/parallelize.py:41-100</code></td>     <td>TP→CP→async_tp→AC→compile→FSDP 顺序施加</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">9.10</span>ParallelDims：所有并行的统一抽象</h2>
+
+<p>看 <code>torchtitan/distributed/parallel_dims.py:26-80</code>：</p>
+
+<pre><code>@dataclass
+class ParallelDims:
+    dp_replicate: int   # DDP replication
+    dp_shard: int       # FSDP shard
+    cp: int             # Context parallel
+    tp: int             # Tensor parallel
+    pp: int             # Pipeline parallel
+    ep: int             # Expert parallel (MoE)
+    world_size: int
+    full_dtensor: bool
+
+    @classmethod
+    def from_config(cls, cfg): ...
+    def get_mesh(self): ...          # → torch.distributed.DeviceMesh
+    @property
+    def tp_enabled(self): ...
+</code></pre>
+
+<p>整个框架的 <strong>"5D + EP" 并行就是这 8 个字段</strong>。<code>world_size = dp_replicate × dp_shard × cp × tp × pp</code>（EP 与 TP/DP 复用 rank）。配置约束：<code>seq_len % (tp × 2cp) == 0</code> 在 <code>parallelize.py</code> 里硬校验。</p>
+
+<h2 class="section"><span class="secnum">9.11</span>Float8 配方选择</h2>
+
+<table>
+  <thead><tr><th style="width:240px">recipe</th><th>精度 vs bf16</th><th>速度收益</th><th>用场景</th></tr></thead>
+  <tbody>
+    <tr><td><code>rowwise</code></td>                    <td>近无损</td>     <td>+15-20%</td>   <td>默认</td></tr>
+    <tr><td><code>rowwise_with_gw_hp</code></td>         <td>无损</td>       <td>+10-15%</td>   <td>梯度敏感任务</td></tr>
+    <tr><td>tensorwise（不在 TorchTitan）</td>          <td>有时损 1pp</td> <td>+20-25%</td>   <td>不推荐</td></tr>
+  </tbody>
+</table>
+
+<p><strong>注意</strong>：Float8 跳过 dim 不能被 16 整除的 Linear（看 <code>float8.py:Float8LinearConverter</code> 的 skip 列表），所以 vocab_size 不是 16 倍数时 lm_head 会回退 bf16。</p>
+
+<h2 class="section"><span class="secnum">9.12</span>这章你需要带走的</h2>
+<ul>
+  <li>TorchTitan 性能优化全是 PyTorch 新特性的展览；</li>
+  <li>5 个核心开关：bf16 / compile / float8 / async_tp / selective_ac；</li>
+  <li>H100/H200 必开 float8，能从 ~50% MFU 推到 ~65%+；</li>
+  <li>多机用 HSDP 而非纯 FSDP。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch08.html"><div class="direction">← 上一章</div><div class="title">train.py 拆解</div></a>
+  <a class="next" href="ch10.html"><div class="direction">下一章 →</div><div class="title">Checkpoint dcp / HF</div></a>
+</div>
+</main></div></body></html>

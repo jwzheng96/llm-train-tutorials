@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 3 章 · 快速上手 · verl</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({
+  startOnLoad: true,
+  theme: 'neutral',
+  themeVariables: {
+    fontFamily: '-apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", sans-serif',
+    fontSize: '14px',
+    primaryColor: '#fbfaf6',
+    primaryTextColor: '#2a2723',
+    primaryBorderColor: '#8b1538',
+    lineColor: '#4d4a44',
+    secondaryColor: '#f3f1e8',
+    tertiaryColor: '#e9e6d9',
+    background: '#fbfaf6',
+    mainBkg: '#fbfaf6',
+    secondBkg: '#f3f1e8',
+    tertiaryTextColor: '#2a2723',
+    nodeBorder: '#c2bea9',
+    clusterBkg: '#f6f4eb',
+    clusterBorder: '#d6d3c4',
+    titleColor: '#8b1538',
+    edgeLabelBackground: '#fbfaf6',
+    textColor: '#2a2723'
+  },
+  flowchart: { htmlLabels: true, curve: 'basis' }
+});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">verl</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li class="current"><a data-num="03" href="ch03.html">快速上手：单机 GRPO 例子</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：Controller / WorkerGro…</a></li>
+      <li><a data-num="05" href="ch05.html">HybridFlow 架构详解</a></li>
+      <li><a data-num="06" href="ch06.html">训练后端：FSDP / Megatron 两条路</a></li>
+      <li><a data-num="07" href="ch07.html">采样后端：vLLM / SGLang / Tensor…</a></li>
+      <li><a data-num="08" href="ch08.html">配置系统：Hydra YAML</a></li>
+      <li><a data-num="09" href="ch09.html">算法：PPO / GRPO / DAPO 及变体</a></li>
+      <li><a data-num="10" href="ch10.html">自定义算法与 reward</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与性能调优</a></li>
+      <li><a data-num="12" href="ch12.html">案例：长思考链 GRPO（R1 风格）</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：调用栈与文件地图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">verl</a>
+  <span class="sep">›</span>
+  第 3 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 03</div>
+  <h1>快速上手：单机 GRPO 例子</h1>
+  <div class="meta"><span>📌 本章命令基于 verl-project/verl · commit 9c38b8bb1876 。 我们跑 examples/grpo_trainer/run_qwen3_4b_fsdp.sh ，最小算力 1 节点 × 8 卡（GPU）。</span></div>
+</div>
+
+<h2>3.1 选哪个 example 跑</h2>
+
+<p><code>examples/grpo_trainer/</code> 下大约 20+ 个启动脚本，命名规则统一：</p>
+
+<pre><code>run_&lt;模型&gt;_&lt;后端&gt;.sh</code></pre>
+
+<table>
+  <thead><tr><th>脚本</th><th>规模</th><th>训练后端</th><th>采样后端</th></tr></thead>
+  <tbody>
+    <tr><td><code>run_qwen3_4b_fsdp.sh</code></td>                  <td>4B</td>  <td>FSDP</td>      <td>vLLM</td></tr>
+    <tr><td><code>run_qwen2_5_32b_fsdp.sh</code></td>                <td>32B</td> <td>FSDP</td>      <td>vLLM</td></tr>
+    <tr><td><code>run_qwen3_30b_a3b_megatron.sh</code></td>          <td>30B MoE</td><td>Megatron</td> <td>vLLM</td></tr>
+    <tr><td><code>run_qwen2_5_vl_7b_fsdp.sh</code></td>               <td>VL 7B</td><td>FSDP</td>     <td>vLLM</td></tr>
+    <tr><td><code>run_deepseek_v3_671b_megatron.sh</code></td>        <td>671B</td><td>Megatron</td>  <td>vLLM</td></tr>
+  </tbody>
+</table>
+
+<p><strong>新手首选 <code>run_qwen3_4b_fsdp.sh</code></strong>：4B 模型在 8 张 A100/H100 上能跑、依赖最少、报错最容易看懂。</p>
+
+<h2>3.2 准备数据：GSM8K</h2>
+
+<p>verl 内置了 GSM8K（小学数学题）的预处理脚本，是 GRPO 训练的"hello world"：</p>
+
+<pre><code># 在 verl 目录里
+cd /Users/zjw/Documents/LLM/train/repos/verl
+
+# 用 verl 自带预处理脚本把 HF datasets 转 parquet（带 prompt 模板）
+python examples/data_preprocess/gsm8k.py --local_dir ~/data/gsm8k
+
+# 看产出
+ls ~/data/gsm8k/
+# train.parquet  test.parquet</code></pre>
+
+<p>每条样本包含：</p>
+<ul>
+  <li><code>prompt</code> —— 拼好对话模板的输入；</li>
+  <li><code>data_source</code> —— 标识 reward 应该用哪种打分器（这里是 <code>"openai/gsm8k"</code>，verl 自带规则 reward）；</li>
+  <li><code>reward_model</code> —— ground truth 答案，用于自动验证。</li>
+</ul>
+
+<h2>3.3 启动训练</h2>
+
+<pre><code>cd /Users/zjw/Documents/LLM/train/repos/verl
+
+# 单机 8 卡 H100/A100；脚本会自动 ray start --head
+bash examples/grpo_trainer/run_qwen3_4b_fsdp.sh</code></pre>
+
+<p>第一次启动会做：</p>
+
+<ol>
+  <li><code>ray start --head</code> 起 Ray head；</li>
+  <li>从 HuggingFace 下载 <code>Qwen/Qwen3-4B</code>（约 8 GB）；</li>
+  <li>在每张 GPU 上 init FSDP；</li>
+  <li>起 vLLM rollout worker（<code>ROLLOUT_TP=2</code> 时占 2 卡）；</li>
+  <li>跑数据预处理、tokenize；</li>
+  <li>正式进入训练循环。</li>
+</ol>
+
+<p>10 分钟左右你会看到 step 0 的输出：</p>
+
+<pre><code>step:1 - reward: 0.12, kl: 0.00, response_length: 256, ...
+step:2 - reward: 0.14, ...</code></pre>
+
+<h2>3.4 启动脚本是怎么组织的</h2>
+
+<p>打开 <code>examples/grpo_trainer/run_qwen3_4b_fsdp.sh</code>，会看到它本质上是<strong>一长串 Hydra override</strong>。脚本分这几段：</p>
+
+<table>
+  <thead><tr><th style="width:160px">段</th><th>变量 / Hydra key</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><strong>用户可调</strong></td><td>MODEL_PATH / TRAIN_FILE / NNODES / ...</td><td>暴露给用户的最常用旋钮</td></tr>
+    <tr><td><strong>DATA</strong></td>     <td><code>algorithm.adv_estimator=grpo</code><br><code>data.train_files=...</code></td><td>算法与数据</td></tr>
+    <tr><td><strong>MODEL</strong></td>    <td><code>actor_rollout_ref.model.path=...</code></td><td>基座模型与开关</td></tr>
+    <tr><td><strong>ACTOR</strong></td>    <td><code>actor_rollout_ref.actor.optim.lr=...</code><br>+ batch / grad accum</td><td>训练 actor 的超参</td></tr>
+    <tr><td><strong>ROLLOUT</strong></td>  <td><code>actor_rollout_ref.rollout.tensor_model_parallel_size=...</code></td><td>vLLM 采样配置</td></tr>
+    <tr><td><strong>REF / CRITIC</strong></td><td>...</td><td>引用模型 / 价值模型</td></tr>
+    <tr><td><strong>REWARD</strong></td>   <td><code>reward_model.style=rule</code></td><td>用规则 reward（GSM8K 自动验证）</td></tr>
+    <tr><td><strong>TRAINER</strong></td>  <td><code>trainer.project_name=...</code><br><code>trainer.total_epochs=...</code></td><td>全局训练超参</td></tr>
+  </tbody>
+</table>
+
+<p>最后一行非常长，类似：</p>
+
+<pre><code>python3 -m verl.trainer.main_ppo \
+    "${DATA[@]}" \
+    "${MODEL[@]}" \
+    "${ACTOR[@]}" \
+    "${ROLLOUT[@]}" \
+    ...</code></pre>
+
+<p>这就是 verl 的<strong>入口范式</strong>：<code>python -m verl.trainer.main_ppo + 一堆 key=value</code>。</p>
+
+<h2>3.5 训练时的进程拓扑</h2>
+
+<p>单机 8 卡 + <code>ROLLOUT_TP=2</code> 的运行时长这样：</p>
+
+<div class="mermaid">
+flowchart LR
+  C["Controller process<br/>(main_ppo.py 跑算法控制流)"]
+  C -->|Ray RPC| A0["Actor Worker 0<br/>GPU 0,1"]
+  C -->|Ray RPC| A1["Actor Worker 1<br/>GPU 2,3"]
+  C -->|Ray RPC| R0["Rollout Worker 0<br/>vLLM, GPU 4,5"]
+  C -->|Ray RPC| R1["Rollout Worker 1<br/>vLLM, GPU 6,7"]
+  C -->|Ray RPC| Ref["Reference forward<br/>colocated 在 actor 上"]
+  C -->|Ray RPC| Rwd["Reward (rule-based)<br/>CPU 上跑"]
+</div>
+
+<p>这种"controller + 多 worker group"的样子，<strong>就是 HybridFlow 架构</strong>，第 4 章会展开。</p>
+
+<h2>3.6 训练过程中关注什么</h2>
+
+<p>启动后，verl 会输出标准日志 + 写到 WandB / TensorBoard（看 <code>trainer.logger</code> 配置）。重点关注：</p>
+
+<table>
+  <thead><tr><th style="width:220px">指标</th><th>含义</th><th>预期</th></tr></thead>
+  <tbody>
+    <tr><td><code>reward/mean</code></td>     <td>当前 batch 平均奖励</td>           <td>逐步上升，GSM8K 从 ~0.1 升到 ~0.6</td></tr>
+    <tr><td><code>kl/mean</code></td>         <td>policy ↔ reference 的 KL</td>      <td>稳定在小值（&lt; 1）</td></tr>
+    <tr><td><code>response_length/mean</code></td><td>生成长度</td>                  <td>稳定或略升（思考链变长）</td></tr>
+    <tr><td><code>entropy</code></td>          <td>策略熵</td>                        <td>不应坍塌到 0</td></tr>
+    <tr><td><code>actor/grad_norm</code></td>  <td>梯度范数</td>                      <td>不应剧烈跳变；爆涨 → 学习率太高</td></tr>
+    <tr><td><code>throughput</code></td>       <td>每秒 token 数</td>                 <td>视硬件而定</td></tr>
+  </tbody>
+</table>
+
+<h2>3.7 看完这章你应该能做什么</h2>
+
+<ul>
+  <li>跑通一个单机 GRPO 训练，loss 曲线可见；</li>
+  <li>能看懂 <code>run_*.sh</code> 的 Hydra override 风格；</li>
+  <li>知道训练时的进程拓扑（controller + 多 worker group）；</li>
+  <li>知道关注哪几个指标判断训练是否正常；</li>
+  <li>还不需要懂 worker group 的实现细节——第 4-5 章会讲。</li>
+</ul>
+
+<h2>3.8 跑完 GSM8K 之后</h2>
+
+<p>4B + GSM8K + 15 epoch 大约 1-3 小时（视硬件）。跑完后可以：</p>
+
+<ol>
+  <li>用 verl 自带的 <code>main_eval.py</code> 跑测试集打分；</li>
+  <li>用 <code>verl/model_merger/</code> 把 ZeRO / FSDP shard 合成 HF 格式；</li>
+  <li>挂到 vLLM 起 OpenAI 兼容服务；</li>
+  <li>换其他数据集（MATH / DAPO-Math-17K / 自家业务）继续玩。</li>
+</ol>
+
+<p>这套流程在第 12 章"案例：长思考链 GRPO"会完整演示一次。</p>
+
+<h2>3.9 入口背后：<code>main_ppo.py</code> 调用栈</h2>
+
+<p>把 <code>run_qwen3_4b_fsdp.sh</code> 最后那行 <code>python -m verl.trainer.main_ppo ...</code> 拆开看，从命令行到训练循环之间发生了什么：</p>
+
+<table>
+  <thead><tr><th style="width:50px">步</th><th>位置</th><th>做什么</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td><code>main_ppo.py:39</code></td>     <td>Hydra <code>@hydra.main(config_path="config", config_name="ppo_trainer")</code> 拦截入口，解析所有 <code>key=value</code> override 后调 <code>main(config)</code></td></tr>
+    <tr><td>2</td><td><code>main_ppo.py:46</code></td>     <td><code>auto_set_device(config)</code> 检测当前是 CUDA / Ascend NPU / ROCm，设 <code>device</code></td></tr>
+    <tr><td>3</td><td><code>main_ppo.py:47</code></td>     <td><code>migrate_legacy_reward_impl(config)</code> 兼容旧版 reward 字段命名</td></tr>
+    <tr><td>4</td><td><code>main_ppo.py:48 → 52</code></td><td><code>run_ppo(config)</code> 真正起 Ray 集群</td></tr>
+    <tr><td>5</td><td><code>main_ppo.py:67</code></td>     <td>读 <code>trainer/runtime_env.yaml</code> 拼出 Ray runtime env</td></tr>
+    <tr><td>6</td><td><code>main_ppo.py:71</code></td>     <td>检测到 <code>algorithm.transfer_queue</code> 段就设 <code>TRANSFER_QUEUE_ENABLE=1</code></td></tr>
+    <tr><td>7</td><td><code>main_ppo.py:80</code></td>     <td><code>ray.init(**ray_init_kwargs)</code>，merge 用户的 ray_init 覆盖项</td></tr>
+    <tr><td>8</td><td><code>main_ppo.py:83</code></td>     <td>把 <code>TaskRunner</code> 包成 <code>ray.remote(num_cpus=1)</code> —— 这是为了把它<strong>赶下 head 节点</strong>，避免和 controller 抢资源</td></tr>
+    <tr><td>9</td><td><code>main_ppo.py:99</code></td>     <td>如果 <code>profile.tool=nsight</code>，再包一层 <code>runtime_env={"nsight": ...}</code></td></tr>
+    <tr><td>10</td><td><code>main_ppo.py:102</code></td>    <td><code>ray.get(runner.run.remote(config))</code> 阻塞等训练完成</td></tr>
+  </tbody>
+</table>
+
+<h2>3.10 <code>TaskRunner</code> 角色：driver-side 装配工</h2>
+
+<p><code>TaskRunner</code>（<code>main_ppo.py:111</code> 起的 Ray Actor）做的事是把 controller 需要的<strong>所有 WorkerGroup 都注册好</strong>，然后调 <code>fit()</code> 开始训练。关键方法：</p>
+
+<table>
+  <thead><tr><th style="width:300px">方法</th><th>位置</th><th>做什么</th></tr></thead>
+  <tbody>
+    <tr><td><code>add_actor_rollout_worker(config)</code></td>          <td>line 126</td><td>注册 <code>ActorRolloutRefWorker</code>（hybrid engine）或拆成单独 Actor / Rollout</td></tr>
+    <tr><td><code>add_critic_worker(config)</code></td>                 <td>line 148</td><td>有 critic（PPO）时注册</td></tr>
+    <tr><td><code>init_resource_pool_mgr(config)</code></td>            <td>line 158</td><td>建 <code>ResourcePoolManager</code>，里面默认有 <code>global_pool</code>，按需加 <code>reward_pool</code>、<code>teacher_pool</code></td></tr>
+    <tr><td><code>add_reward_model_resource_pool(config)</code></td>     <td>line 193</td><td>神经网络型 reward model</td></tr>
+    <tr><td><code>add_teacher_model_resource_pool(config)</code></td>    <td>line 205</td><td>在线蒸馏的 teacher</td></tr>
+    <tr><td><code>run(config)</code></td>                                 <td>line 223</td><td>构造 <code>RayPPOTrainer</code> 并调 <code>fit()</code></td></tr>
+  </tbody>
+</table>
+
+<p>这套设计意味着：<strong>controller 不在 head 节点的 Python 进程里，而是在 <code>TaskRunner</code> 这个 Ray Actor 里运行</strong>。Ray dashboard 上能看到一个长寿命的 actor 名字带 "TaskRunner"，它就是 controller。</p>
+
+<h2>3.11 同步 vs 异步：<code>main_ppo_sync.py</code></h2>
+
+<p><code>verl/trainer/main_ppo_sync.py</code> 是一个并行存在的"同步 PPO"入口（line 14–22 注释里写得很清楚）。它和 <code>main_ppo.py</code> 的差异：</p>
+
+<table>
+  <thead><tr><th>维度</th><th><code>main_ppo.py</code></th><th><code>main_ppo_sync.py</code></th></tr></thead>
+  <tbody>
+    <tr><td>数据传输</td>                 <td>同进程 ray put/get</td>      <td>TransferQueue 零拷贝零 padding</td></tr>
+    <tr><td>Replay buffer</td>            <td>无</td>                        <td>从 TransferQueue 采</td></tr>
+    <tr><td>每 prompt 出几条 trajectory</td><td>固定 <code>rollout.n</code></td><td>可变（agent loop 多输出）</td></tr>
+    <tr><td>GRPO advantage</td>          <td>每条独立算</td>                 <td><code>compute_advantage_for_multi_trajectories</code> 把同组 final 输出广播到其他 output</td></tr>
+    <tr><td>状态</td>                     <td>本书默认讲它</td>               <td>新路径，agent loop / 多轮工具调用主要走它</td></tr>
+  </tbody>
+</table>
+
+<p>初次跑训练用 <code>main_ppo</code> 即可；做 agent loop / 长 R1 风格再切 <code>main_ppo_sync</code>。第 12 章会用到。</p>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch02.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">安装与依赖</div>
+  </a>
+  <a class="next" href="ch04.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">核心概念：Controller / WorkerGroup / ResourcePool</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

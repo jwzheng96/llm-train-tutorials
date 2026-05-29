@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 11 章 · 调试与踩坑 · TRL</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">TRL</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 SFTTrainer</a></li>
+    <li><a data-num="04" href="ch04.html">三模型角色</a></li>
+    <li><a data-num="05" href="ch05.html">SFTTrainer 全字段</a></li>
+    <li><a data-num="06" href="ch06.html">DPO 与变体</a></li>
+    <li><a data-num="07" href="ch07.html">GRPOTrainer</a></li>
+    <li><a data-num="08" href="ch08.html">PPOTrainer</a></li>
+    <li><a data-num="09" href="ch09.html">RewardTrainer</a></li>
+    <li><a data-num="10" href="ch10.html">vLLM 集成</a></li>
+    <li class="current"><a data-num="11" href="ch11.html">调试与踩坑</a></li>
+    <li><a data-num="12" href="ch12.html">完整实战链路</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">TRL</a><span class="sep">›</span>第 11 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 11</div>
+  <h1>常见错误：reference 不冻、KL 爆炸</h1>
+  <div class="meta"><span>📌 commit <code>8221a9f</code></span><span>RLHF 训练里能踩的坑都在这</span></div>
+</div>
+
+<p class="lead">RLHF 训练比 SFT 难调 10 倍。本章汇总在 TRL 上踩过的高频坑，按"现象 → 原因 → 处理"分类。</p>
+
+<h2 class="section"><span class="secnum">11.1</span>SFT 阶段</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>原因</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>loss 一直在 ln(vocab) 附近</td><td>tokenizer EOS / pad 没对</td><td><code>tok.pad_token = tok.eos_token</code></td></tr>
+    <tr><td>chat template 报错</td><td>tokenizer 没 chat_template</td><td>显式 <code>tok.chat_template = "..."</code> 或换支持的模型</td></tr>
+    <tr><td>训完模型不会 EOS</td><td>assistant_only_loss 没开，EOS 在 user 部分被 mask 了</td><td>开 assistant_only_loss=True</td></tr>
+    <tr><td>packing 后 loss 异常低</td><td>不同样本之间 attention 串了</td><td>开 <code>padding_free=True</code> 用 flash-attn 的 cu_seqlens</td></tr>
+    <tr><td>多轮对话效果差</td><td>每个 assistant 都算 loss 时数据分布偏向短回复</td><td>只对最后一轮算或加 length normalize</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.2</span>DPO / KTO / IPO 阶段</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>原因</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>训完模型乱码</td><td>lr 太大；DPO 应 1e-6 / LoRA 5e-6</td><td>降 lr 10×</td></tr>
+    <tr><td>chosen / rejected reward 都涨</td><td>跑偏；正常应只有 chosen 涨</td><td>降 lr；查偏好数据是否搞反</td></tr>
+    <tr><td>训完 hardly 改变</td><td>policy 离 ref 太近；beta 太大</td><td>beta 从 0.1 → 0.05</td></tr>
+    <tr><td>训完只回答短句</td><td>length bias：长 sequence log-prob 求和值大</td><td>SimPO（length norm）或减 max_length</td></tr>
+    <tr><td>偏好准确率比训前还低</td><td>偏好数据噪声 &gt;= 30%</td><td>换数据；或开 label_smoothing=0.1</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.3</span>PPO / GRPO 阶段</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>原因</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>reward 飙升但答案质量崩</td><td>典型 reward hacking</td><td>加大 KL（kl_coef ×2-5）；或加 reward whitening</td></tr>
+    <tr><td>KL 散度一直涨</td><td>KL 惩罚不够</td><td>kl_coef 0.05 → 0.2</td></tr>
+    <tr><td>policy collapse（只输出一种回答）</td><td>entropy 太低</td><td>加 entropy bonus（PPO 自带）；或加大 KL</td></tr>
+    <tr><td>policy 训丢了 chat 格式</td><td>没用 SFT 模型初始化；reference 不是同一个 SFT</td><td>policy 和 ref 必须从同一 SFT ckpt 起</td></tr>
+    <tr><td>rollout 训完吐空字符串</td><td>EOS 立刻被采样</td><td>开 <code>missing_eos_penalty</code>；或调 sampling temperature</td></tr>
+    <tr><td>GRPO 的 advantage 全是 NaN</td><td>group 内 reward 完全一样 (std=0)</td><td>提高 sampling temperature；或换 reward fn</td></tr>
+    <tr><td>RM 训完后 PPO 不收敛</td><td>RM 输出范围太大</td><td>RM 训时开 center_rewards_coefficient</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.4</span>显存类问题</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>SFT OOM</td><td>gradient_checkpointing=True；改 LoRA / QLoRA</td></tr>
+    <tr><td>DPO OOM（双倍）</td><td>用 LoRA + ref_model=None（自动用 disable_adapter）</td></tr>
+    <tr><td>PPO OOM（四倍）</td><td>LoRA + ref_model=None + ZeRO-3</td></tr>
+    <tr><td>GRPO rollout OOM</td><td>降 <code>vllm_gpu_memory_utilization</code>；降 num_generations</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.5</span>多卡 / 分布式</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>accelerate 报"world_size mismatch"</td><td><code>accelerate config</code> 设的 num_processes 跟 <code>--nproc_per_node</code> 不一致</td></tr>
+    <tr><td>DeepSpeed ZeRO-3 + LoRA 报错</td><td>需要 transformers ≥ 4.45 + peft ≥ 0.10</td></tr>
+    <tr><td>多机训 RM 慢</td><td>RM 内部 batch 翻倍；调 gradient_accumulation</td></tr>
+    <tr><td>多机 GRPO vLLM 启动慢</td><td>每张卡都启一个 vLLM；用 server 模式集中起一份</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.6</span>调试技巧</h2>
+
+<h3>开 verbose 日志</h3>
+<pre><code>export TRANSFORMERS_VERBOSITY=info
+export ACCELERATE_DEBUG_MODE=1
+export TORCH_DISTRIBUTED_DEBUG=DETAIL</code></pre>
+
+<h3>看 trainer 状态</h3>
+<pre><code>trainer.train()
+print(trainer.state.log_history[-5:])  # 最近 5 条 metrics</code></pre>
+
+<h3>Sanity check：1-step overfit</h3>
+<p>用 1 个样本反复训 50 step，loss 应该接近 0。如果不能 overfit，说明 trainer / data / model 有 bug。</p>
+
+<h2 class="section"><span class="secnum">11.7</span>实用配方（按场景）</h2>
+
+<table>
+  <thead><tr><th>场景</th><th>建议起点</th></tr></thead>
+  <tbody>
+    <tr><td>SFT 7B 单卡</td><td>LoRA r=16，bf16，packing，2e-4</td></tr>
+    <tr><td>DPO 7B 单卡</td><td>LoRA + ref_model=None，beta=0.1，5e-6</td></tr>
+    <tr><td>GRPO 7B 4 卡</td><td>vLLM colocate，G=8，beta=0.04，1e-6</td></tr>
+    <tr><td>PPO 7B 8 卡</td><td>LoRA，kl=0.1，cliprange=0.2，1e-6</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.8</span>v0 → v1 升级常见坑</h2>
+
+<p>2026-03 发布的 TRL v1 带来一组<strong>静默默认值变更</strong>，老代码移植过来跑不出预期结果时先查这张表（完整列表见 <code>repos/trl/MIGRATION.md</code>）：</p>
+
+<table>
+  <thead><tr><th style="width:260px">症状</th><th>真实原因</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td>GRPO 训练莫名占用一组 GPU 却不出现 vLLM 进程</td>           <td><code>vllm_mode</code> 默认从 <code>"server"</code> 改成 <code>"colocate"</code></td><td>显式写 <code>vllm_mode="server"</code> 多机场景</td></tr>
+    <tr><td>RLOO 同上</td>                                              <td>同上</td>                                                                       <td>同上</td></tr>
+    <tr><td>SFT 训练 log 出现 <code>packing="bfd-requeue" is deprecated</code></td><td>v0 字符串名</td>                                                          <td>改成 <code>packing="bfd_split"</code>（或直接 <code>True</code>）</td></tr>
+    <tr><td>训练 batch 出现莫名长度 0 / Tensor None 报错</td>             <td>v0 自动剔除 dataset 里 None 值，v1 不剔了</td>                                  <td>预处理 <code>dataset.map(trl.trainer.utils.remove_none_values)</code></td></tr>
+    <tr><td>导入 <code>from trl import PPOTrainer</code> 报警 "experimental"</td><td>PPO 被挪到 <code>trl/experimental/ppo/</code></td>                              <td>正常，可 <code>TRL_EXPERIMENTAL_SILENCE=1</code> 关掉警告</td></tr>
+    <tr><td>OnlineDPO / Nash-MD / XPO 也都报警</td>                       <td>这几个 trainer 也在 experimental 区</td>                                          <td>同上</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.9</span><code>trl env</code>：报 issue 必贴</h2>
+
+<p>调试卡住时第一步：跑 <code>trl env</code>（<code>trl/scripts/env.py</code>）。它一次性吐出：</p>
+
+<ul>
+  <li>OS、Python、PyTorch、CUDA 版本；</li>
+  <li>transformers / accelerate / peft / trl / vllm / bitsandbytes / flash-attn 各自版本；</li>
+  <li>GPU 数量与型号；</li>
+  <li>accelerate 配置摘要；</li>
+  <li>HF Hub token 是否设了。</li>
+</ul>
+
+<p>GitHub issue / discord 提问都建议直接贴它的输出 —— 比手写"我的版本是 ..."准确 100%。</p>
+
+<h2 class="section"><span class="secnum">11.10</span>v1 之后日常踩的几个新坑</h2>
+
+<table>
+  <thead><tr><th style="width:280px">现象</th><th>原因</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td>colocate 模式启动几秒后 CUDA OOM</td>                     <td>vLLM 占的 GPU 和训练抢同一张卡</td>                                  <td>错开 <code>CUDA_VISIBLE_DEVICES</code> 或调小 <code>vllm_gpu_memory_utilization</code></td></tr>
+    <tr><td>多 reward function 时 group advantage 全 0</td>             <td>所有 reward 在 group 内方差为 0（题目太简单 / 太难）</td>             <td>过滤 dataset 或加扰动</td></tr>
+    <tr><td>chat template 训练时 token 数对不上 generate 时</td>        <td>没用 <code>*_training.jinja</code> 训练模板</td>                       <td>SFT/GRPO 显式 <code>chat_template_path</code></td></tr>
+    <tr><td>DPO loss=NaN 第一步</td>                                  <td>ref / policy 完全相同（没传 ref，也没装 PEFT）</td>                  <td>必须二选一：传 <code>ref_model</code> 或传 <code>peft_config</code></td></tr>
+    <tr><td>GRPO reward function 抛异常但训练没停</td>                  <td>函数返回 None TRL 会跳过该样本，不报错</td>                            <td>显式 try/except 打日志</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.11</span>这章你需要带走的</h2>
+<ul>
+  <li>RLHF 调试黄金法则：lr 比 SFT 小 10-100 倍；</li>
+  <li>偏好类算法的"反向"通常是数据搞反或 lr 太大；</li>
+  <li>显存问题先上 LoRA + ref_model=None；</li>
+  <li>能 1-step overfit 是验证 trainer 正确性的关键 sanity check；</li>
+  <li>reward hacking 加大 KL / reward whitening。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch10.html"><div class="direction">← 上一章</div><div class="title">vLLM 集成</div></a>
+  <a class="next" href="ch12.html"><div class="direction">下一章 →</div><div class="title">完整实战链路</div></a>
+</div>
+</main></div></body></html>

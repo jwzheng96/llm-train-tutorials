@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 8 章 · LoRA / QLoRA / 全参 · XTuner</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">XTuner</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 XTuner CLI</a></li>
+    <li><a data-num="04" href="ch04.html">MMEngine Runner</a></li>
+    <li><a data-num="05" href="ch05.html">配置文件结构</a></li>
+    <li><a data-num="06" href="ch06.html">数据集与内置格式</a></li>
+    <li><a data-num="07" href="ch07.html">训练算法</a></li>
+    <li class="current"><a data-num="08" href="ch08.html">LoRA / QLoRA / 全参</a></li>
+    <li><a data-num="09" href="ch09.html">DeepSpeed 与 sequence parallel</a></li>
+    <li><a data-num="10" href="ch10.html">多模态 InternVL</a></li>
+    <li><a data-num="11" href="ch11.html">常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">导出与 LMDeploy 部署</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">XTuner</a><span class="sep">›</span>第 8 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 08</div>
+  <h1>LoRA / QLoRA / 全参微调切换</h1>
+  <div class="meta"><span>📌 commit <code>964f70e</code></span><span>三档配置对照</span></div>
+</div>
+
+<p class="lead">XTuner 切微调粒度 = 改 <code>model.lora</code> 和 <code>model.llm.quantization_config</code> 两段。本章把三档配置直接列出来。</p>
+
+<h2 class="section"><span class="secnum">8.1</span>三档对照</h2>
+
+<table>
+  <thead><tr><th>档</th><th>lora 字段</th><th>quantization_config</th><th>典型显存</th></tr></thead>
+  <tbody>
+    <tr><td>全参</td><td>None</td><td>None</td><td>~80 GB (7B)</td></tr>
+    <tr><td>LoRA</td><td>LoraConfig</td><td>None</td><td>~22 GB</td></tr>
+    <tr><td>QLoRA</td><td>LoraConfig</td><td>BitsAndBytesConfig (4bit)</td><td>~14 GB</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">8.2</span>全参 model 段</h2>
+
+<pre><code>model = dict(
+    type=SupervisedFinetune,
+    use_varlen_attn=True,
+    llm=dict(
+        type=AutoModelForCausalLM.from_pretrained,
+        pretrained_model_name_or_path=pretrained_model_name_or_path,
+        trust_remote_code=True,
+        torch_dtype=torch.bfloat16,
+    ),
+    # 注意没 lora 字段
+)</code></pre>
+
+<h2 class="section"><span class="secnum">8.3</span>LoRA model 段</h2>
+
+<pre><code>model = dict(
+    type=SupervisedFinetune,
+    use_varlen_attn=True,
+    llm=dict(
+        type=AutoModelForCausalLM.from_pretrained,
+        pretrained_model_name_or_path=pretrained_model_name_or_path,
+        trust_remote_code=True,
+        torch_dtype=torch.bfloat16,
+    ),
+    lora=dict(
+        type=LoraConfig,
+        r=64, lora_alpha=16,
+        lora_dropout=0.1, bias='none',
+        task_type='CAUSAL_LM',
+        target_modules=['wqkv', 'wo', 'w1', 'w2', 'w3'],   # InternLM2 命名
+    ),
+)</code></pre>
+
+<h2 class="section"><span class="secnum">8.4</span>QLoRA model 段</h2>
+
+<pre><code>model = dict(
+    type=SupervisedFinetune,
+    use_varlen_attn=True,
+    llm=dict(
+        type=AutoModelForCausalLM.from_pretrained,
+        pretrained_model_name_or_path=pretrained_model_name_or_path,
+        trust_remote_code=True,
+        torch_dtype=torch.float16,                  # ★ QLoRA 用 fp16 compute
+        quantization_config=dict(
+            type=BitsAndBytesConfig,
+            load_in_4bit=True,
+            llm_int8_threshold=6.0,
+            llm_int8_has_fp16_weight=False,
+            bnb_4bit_compute_dtype=torch.float16,
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_quant_type='nf4',
+        ),
+    ),
+    lora=dict(
+        type=LoraConfig,
+        r=64, lora_alpha=16,
+        lora_dropout=0.1, bias='none',
+        task_type='CAUSAL_LM',
+    ),
+)</code></pre>
+
+<h2 class="section"><span class="secnum">8.5</span>target_modules 各模型对照</h2>
+
+<table>
+  <thead><tr><th>模型族</th><th>target_modules</th></tr></thead>
+  <tbody>
+    <tr><td>InternLM2</td><td>['wqkv', 'wo', 'w1', 'w2', 'w3']</td></tr>
+    <tr><td>Llama-2 / 3</td><td>['q_proj','k_proj','v_proj','o_proj','gate_proj','up_proj','down_proj']</td></tr>
+    <tr><td>Qwen2</td><td>同 Llama</td></tr>
+    <tr><td>Mistral / Mixtral</td><td>同 Llama</td></tr>
+    <tr><td>Baichuan2</td><td>['W_pack','o_proj','gate_proj','up_proj','down_proj']</td></tr>
+    <tr><td>ChatGLM3</td><td>['query_key_value','dense','dense_h_to_4h','dense_4h_to_h']</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">8.6</span>三档常见 lr</h2>
+
+<table>
+  <thead><tr><th>档</th><th>lr</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td>全参</td><td>1e-5 ~ 5e-5</td><td>小 lr</td></tr>
+    <tr><td>LoRA</td><td>2e-4 ~ 5e-4</td><td>10× 全参</td></tr>
+    <tr><td>QLoRA</td><td>2e-4</td><td>同 LoRA</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">8.7</span>合并 LoRA</h2>
+
+<pre><code># 1) pth → HF adapter
+xtuner convert pth_to_hf ./cfg.py ./work_dirs/.../epoch_3.pth ./hf_adapter
+
+# 2) 合并到 base
+xtuner convert merge \
+    /path/to/base/model \
+    ./hf_adapter \
+    ./merged
+
+# QLoRA 自动 dequantize 后 merge</code></pre>
+
+<h2 class="section"><span class="secnum">8.8</span>这章你需要带走的</h2>
+<ul>
+  <li>三档切换：删/加 <code>lora</code> 和 <code>quantization_config</code>；</li>
+  <li>QLoRA 用 fp16 compute_dtype；</li>
+  <li>target_modules 看模型族；</li>
+  <li>lr：全参 1-5e-5，LoRA/QLoRA 2e-4 起步；</li>
+  <li><code>xtuner convert pth_to_hf + merge</code> 三步出 HF 模型。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch07.html"><div class="direction">← 上一章</div><div class="title">训练算法</div></a>
+  <a class="next" href="ch09.html"><div class="direction">下一章 →</div><div class="title">DeepSpeed 与 sequence parallel</div></a>
+</div>
+</main></div></body></html>

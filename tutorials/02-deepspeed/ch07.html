@@ -1,0 +1,461 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 7 章 · config 字段字典 · DeepSpeed</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">DeepSpeed</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与版本矩阵</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：第一次跑通 DeepSpeed</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：DeepSpeedEngine 与初始化流程</a></li>
+      <li><a data-num="05" href="ch05.html">ZeRO 三阶段拆解：到底分了什么、什么时候 all-…</a></li>
+      <li><a data-num="06" href="ch06.html">Offload：CPU / NVMe 卸载的代价与收益</a></li>
+      <li class="current"><a data-num="07" href="ch07.html">DeepSpeed config 全字段词典</a></li>
+      <li><a data-num="08" href="ch08.html">与 HuggingFace Trainer 集成的源码…</a></li>
+      <li><a data-num="09" href="ch09.html">Pipeline 引擎 / 3D 并行 / MoE</a></li>
+      <li><a data-num="10" href="ch10.html">DeepSpeed-Inference 与 DeepS…</a></li>
+      <li><a data-num="11" href="ch11.html">性能调优：bucket size / overlap …</a></li>
+      <li><a data-num="12" href="ch12.html">常见错误与解决：cpu_adam、stage 3 ha…</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：从 deepspeed.initialize…</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">DeepSpeed</a>
+  <span class="sep">›</span>
+  第 7 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 07</div>
+  <h1>DeepSpeed config 全字段词典</h1>
+  <div class="meta"><span>📌 本章基于 deepspeed/runtime/config.py 与 deepspeed/runtime/zero/config.py · commit 510ebe58e4e4 。 新版加字段时去这两个文件 grep 最准。</span></div>
+</div>
+
+<h2>7.1 这章怎么用</h2>
+
+<p>本章不是要你背全部字段，而是给一份"凭印象查得到"的索引：</p>
+
+<ul>
+  <li>新写一份 config 时，对照本章的 8 个"段落"组织 JSON；</li>
+  <li>看到不认识的字段 → 在本章按段落找；</li>
+  <li>本章找不到 → <code>grep -rn '"&lt;字段&gt;"' deepspeed/runtime/config.py</code>。</li>
+</ul>
+
+<h2>7.2 一份 config.json 的 8 个段落</h2>
+
+<pre><code>{
+  // 段落 1：batch / accumulation
+  "train_batch_size":                  "auto",
+  "train_micro_batch_size_per_gpu":    "auto",
+  "gradient_accumulation_steps":       "auto",
+  "gradient_clipping":                 1.0,
+  "steps_per_print":                   100,
+  "wall_clock_breakdown":              false,
+
+  // 段落 2：精度（fp16 / bf16 二选一）
+  "bf16": { "enabled": "auto" },
+  "fp16": { "enabled": false },
+
+  // 段落 3：optimizer
+  "optimizer": {
+    "type": "AdamW",
+    "params": { "lr": 1e-4, "betas": [0.9, 0.95], "eps": 1e-8, "weight_decay": 0.01 }
+  },
+
+  // 段落 4：scheduler
+  "scheduler": {
+    "type": "WarmupDecayLR",
+    "params": { "total_num_steps": 10000, "warmup_min_lr": 0, "warmup_max_lr": 1e-4, "warmup_num_steps": 200 }
+  },
+
+  // 段落 5：ZeRO（重头戏）
+  "zero_optimization": {
+    "stage": 3,
+    "offload_optimizer": { "device": "cpu", "pin_memory": true },
+    "offload_param":     { "device": "none" },
+    "overlap_comm":      true,
+    "contiguous_gradients": true,
+    "stage3_gather_16bit_weights_on_model_save": true
+  },
+
+  // 段落 6：activation checkpointing
+  "activation_checkpointing": {
+    "partition_activations": false,
+    "cpu_checkpointing":     false,
+    "contiguous_memory_optimization": false,
+    "synchronize_checkpoint_boundary": false,
+    "profile": false
+  },
+
+  // 段落 7：通信 / 数据
+  "communication_data_type":  "fp32",
+  "prescale_gradients":       false,
+  "data_efficiency": { ... },        // 数据效率（curriculum learning）
+
+  // 段落 8：杂项
+  "zero_allow_untested_optimizer": true,
+  "zero_force_ds_cpu_optimizer":   true,
+  "torch_compile":                { "enabled": false }
+}</code></pre>
+
+<h2>7.3 段落 1：batch / accumulation</h2>
+
+<table>
+  <thead><tr><th style="width:280px">字段</th><th>类型</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>train_batch_size</code></td>                <td>int / "auto"</td><td>全局 batch = micro × accum × dp_world</td></tr>
+    <tr><td><code>train_micro_batch_size_per_gpu</code></td>  <td>int / "auto"</td><td>单卡一次 forward 的样本数</td></tr>
+    <tr><td><code>gradient_accumulation_steps</code></td>     <td>int / "auto"</td><td>多少 micro 才反传一次</td></tr>
+    <tr><td><code>gradient_clipping</code></td>                <td>float / "auto"</td><td>梯度裁剪阈值，0 表示不裁</td></tr>
+    <tr><td><code>steps_per_print</code></td>                  <td>int</td>           <td>多少步打印一次 loss</td></tr>
+    <tr><td><code>wall_clock_breakdown</code></td>             <td>bool</td>           <td>打开会打印 fwd / bwd / step 各自耗时（debug 神器）</td></tr>
+  </tbody>
+</table>
+
+<div class="callout">
+  <span class="label">关系</span>
+  三个 batch 字段必须满足
+  <code>train_batch_size = micro × accum × dp_world_size</code>，
+  填错会被 DS 直接 reject。常见用法：写两个，留 <code>train_batch_size: "auto"</code>，让框架推算。
+</div>
+
+<h2>7.4 段落 2：精度</h2>
+
+<table>
+  <thead><tr><th style="width:280px">字段</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>fp16.enabled</code></td>                    <td>开 fp16 混精</td></tr>
+    <tr><td><code>fp16.loss_scale</code></td>                 <td>0 = 动态；其他 = 静态</td></tr>
+    <tr><td><code>fp16.initial_scale_power</code></td>        <td>动态时初始 scale = $2^{\text{power}}$，默认 16</td></tr>
+    <tr><td><code>fp16.loss_scale_window</code></td>          <td>多少步无溢出后翻倍 scale</td></tr>
+    <tr><td><code>fp16.hysteresis</code></td>                 <td>连续 N 步无溢出才升 scale</td></tr>
+    <tr><td><code>fp16.min_loss_scale</code></td>             <td>scale 下限</td></tr>
+    <tr><td><code>bf16.enabled</code></td>                    <td>开 bf16；H100/A100 推荐</td></tr>
+  </tbody>
+</table>
+
+<div class="callout warn">
+  <span class="label">注意</span>
+  <code>fp16</code> 和 <code>bf16</code> 不能同时 enabled；推荐 A100/H100 用 bf16，老卡（V100 / T4）用 fp16。
+</div>
+
+<h2>7.5 段落 3：optimizer</h2>
+
+<p>支持的内置 type（来自 <code>deepspeed/ops/adam/</code> 等）：</p>
+
+<table>
+  <thead><tr><th style="width:180px">type</th><th>来源</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>Adam</code> / <code>AdamW</code></td><td>DS fused 实现（如 op 编了）；否则回退 PyTorch</td><td>默认</td></tr>
+    <tr><td><code>Lamb</code></td>                     <td>DS fused</td>           <td>大 batch 训练</td></tr>
+    <tr><td><code>OneBitAdam</code></td>               <td>DS 实现</td>            <td>低带宽集群</td></tr>
+    <tr><td><code>Lion</code></td>                     <td>DS fused</td>           <td>新型优化器</td></tr>
+    <tr><td><code>Muon</code></td>                     <td>2026/05 新增</td>       <td>分布式 Muon</td></tr>
+  </tbody>
+</table>
+
+<p>不在白名单的优化器（如 PyTorch 自带的 SGD）需要加：</p>
+<pre><code>"zero_allow_untested_optimizer": true</code></pre>
+
+<h2>7.6 段落 4：scheduler</h2>
+
+<table>
+  <thead><tr><th style="width:200px">type</th><th>params</th></tr></thead>
+  <tbody>
+    <tr><td><code>WarmupLR</code></td>      <td><code>warmup_min_lr, warmup_max_lr, warmup_num_steps</code></td></tr>
+    <tr><td><code>WarmupDecayLR</code></td> <td>同上 + <code>total_num_steps</code></td></tr>
+    <tr><td><code>OneCycle</code></td>      <td><code>cycle_first_step_size, cycle_first_stair_count, ...</code></td></tr>
+    <tr><td><code>LRRangeTest</code></td>   <td><code>lr_range_test_min_lr, lr_range_test_step_size, ...</code></td></tr>
+  </tbody>
+</table>
+
+<p>对 HF Trainer 来说，scheduler 通常由 Trainer 自己接管，<strong>不写这段</strong>更稳。</p>
+
+<h2>7.7 段落 5：zero_optimization</h2>
+
+<p>第 5、6 章已经讲过 stage 和 offload 字段，这里补全剩余项：</p>
+
+<table>
+  <thead><tr><th style="width:300px">字段</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>stage</code></td>                                 <td>0 / 1 / 2 / 3</td></tr>
+    <tr><td><code>overlap_comm</code></td>                          <td>通信和计算重叠（强烈建议开）</td></tr>
+    <tr><td><code>contiguous_gradients</code></td>                  <td>梯度内存连续</td></tr>
+    <tr><td><code>reduce_bucket_size</code></td>                    <td>reduce-scatter 桶大小</td></tr>
+    <tr><td><code>allgather_partitions</code></td>                  <td>stage 1/2 时 all-gather 切片</td></tr>
+    <tr><td><code>allgather_bucket_size</code></td>                 <td>同上桶大小</td></tr>
+    <tr><td><code>reduce_scatter</code></td>                        <td>stage 1/2 是否用 reduce-scatter</td></tr>
+    <tr><td><code>cpu_offload</code>（旧）</td>                      <td>等价新版 <code>offload_optimizer.device=cpu</code></td></tr>
+    <tr><td><code>sub_group_size</code></td>                        <td>stage 3 把参数分组，每组单独 all-gather</td></tr>
+    <tr><td><code>stage3_prefetch_bucket_size</code></td>            <td>提前 prefetch 多少参数</td></tr>
+    <tr><td><code>stage3_param_persistence_threshold</code></td>     <td>小于此 size 的参数不切（开销大于收益）</td></tr>
+    <tr><td><code>stage3_max_live_parameters</code></td>             <td>同时活跃的参数数上限</td></tr>
+    <tr><td><code>stage3_max_reuse_distance</code></td>              <td>多少距离内的参数复用</td></tr>
+    <tr><td><code>stage3_gather_16bit_weights_on_model_save</code></td><td>save 时把切分参数 gather 回 fp16</td></tr>
+    <tr><td><code>round_robin_gradients</code></td>                  <td>跨卡 round-robin 累积梯度，减峰值</td></tr>
+    <tr><td><code>elastic_checkpoint</code></td>                     <td>弹性扩缩容</td></tr>
+    <tr><td><code>zero_hpz_partition_size</code></td>                <td>ZeRO++ 的分层分区大小</td></tr>
+    <tr><td><code>zero_quantized_weights</code></td>                 <td>ZeRO++ 量化权重通信</td></tr>
+    <tr><td><code>zero_quantized_gradients</code></td>               <td>ZeRO++ 量化梯度通信</td></tr>
+  </tbody>
+</table>
+
+<h2>7.8 段落 6：activation_checkpointing</h2>
+
+<p>大模型训练几乎必开：</p>
+
+<pre><code>"activation_checkpointing": {
+  "partition_activations":            true,    // ZeRO-3 时切激活
+  "cpu_checkpointing":                false,   // 激活也 offload 到 CPU
+  "contiguous_memory_optimization":   true,
+  "number_checkpoints":               null,
+  "synchronize_checkpoint_boundary":  false,
+  "profile":                          false
+}</code></pre>
+
+<p>HF Trainer 用户通常在 TrainingArguments 设 <code>gradient_checkpointing=True</code> 即可，DS 这段会自动衔接。</p>
+
+<h2>7.9 段落 7：通信 / 数据</h2>
+
+<table>
+  <thead><tr><th style="width:280px">字段</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>communication_data_type</code></td>          <td><code>fp32 / fp16 / bf16</code>，all-reduce 用的精度</td></tr>
+    <tr><td><code>prescale_gradients</code></td>               <td>scaling 前先 prescale，缓解 fp16 溢出</td></tr>
+    <tr><td><code>data_efficiency.data_sampling.curriculum_learning.enabled</code></td><td>curriculum learning 数据采样</td></tr>
+    <tr><td><code>data_efficiency.data_routing.random_ltd.enabled</code></td>          <td>Random-LTD 数据路由</td></tr>
+    <tr><td><code>compression_training</code></td>             <td>权重 / 激活压缩训练</td></tr>
+  </tbody>
+</table>
+
+<h2>7.10 段落 8：杂项 / debug</h2>
+
+<table>
+  <thead><tr><th style="width:280px">字段</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>zero_allow_untested_optimizer</code></td>     <td>允许非内置优化器</td></tr>
+    <tr><td><code>zero_force_ds_cpu_optimizer</code></td>       <td>开 cpu offload 时强制用 DS 的 cpu_adam</td></tr>
+    <tr><td><code>torch_compile.enabled</code></td>             <td>用 PyTorch 2.x <code>compile()</code> 包模型</td></tr>
+    <tr><td><code>flops_profiler</code></td>                     <td>测 FLOPs / 内存</td></tr>
+    <tr><td><code>monitor_config</code></td>                     <td>TensorBoard / WandB / CSV 监控</td></tr>
+    <tr><td><code>autotuning</code></td>                         <td>自动找最佳 batch / accum / zero stage</td></tr>
+  </tbody>
+</table>
+
+<h2>7.11 三份"开箱可用"的模板</h2>
+
+<h3>A. 小模型 SFT（13B 以下 / 8 卡 / 显存够）</h3>
+
+<pre><code>{
+  "train_micro_batch_size_per_gpu":  "auto",
+  "gradient_accumulation_steps":     "auto",
+  "train_batch_size":                "auto",
+  "gradient_clipping":               "auto",
+  "bf16":  { "enabled": "auto" },
+  "zero_optimization": {
+    "stage": 2,
+    "overlap_comm": true,
+    "contiguous_gradients": true,
+    "reduce_bucket_size": "auto",
+    "allgather_bucket_size": "auto"
+  }
+}</code></pre>
+
+<h3>B. 70B 全参 / 8 卡（要 offload）</h3>
+
+<pre><code>{
+  "train_micro_batch_size_per_gpu": "auto",
+  "gradient_accumulation_steps":    "auto",
+  "train_batch_size":               "auto",
+  "gradient_clipping":              "auto",
+  "bf16": { "enabled": "auto" },
+  "zero_optimization": {
+    "stage": 3,
+    "offload_optimizer": { "device": "cpu", "pin_memory": true },
+    "offload_param":     { "device": "cpu", "pin_memory": true },
+    "overlap_comm": true,
+    "contiguous_gradients": true,
+    "sub_group_size": 1e9,
+    "reduce_bucket_size": "auto",
+    "stage3_prefetch_bucket_size": "auto",
+    "stage3_param_persistence_threshold": "auto",
+    "stage3_max_live_parameters": 1e9,
+    "stage3_max_reuse_distance": 1e9,
+    "stage3_gather_16bit_weights_on_model_save": true
+  }
+}</code></pre>
+
+<h3>C. 极限 ZeRO-Infinity（NVMe offload）</h3>
+
+<pre><code>{
+  "train_micro_batch_size_per_gpu": "auto",
+  "gradient_accumulation_steps":    "auto",
+  "bf16": { "enabled": "auto" },
+  "zero_optimization": {
+    "stage": 3,
+    "offload_optimizer": {
+      "device": "nvme",
+      "nvme_path": "/local_nvme/ds_swap",
+      "pin_memory": true
+    },
+    "offload_param": {
+      "device": "nvme",
+      "nvme_path": "/local_nvme/ds_swap",
+      "buffer_count": 5,
+      "buffer_size": 1e8,
+      "max_in_cpu": 1e9
+    },
+    "aio": {
+      "block_size": 1048576,
+      "queue_depth": 8,
+      "thread_count": 1,
+      "single_submit": false,
+      "overlap_events": true
+    },
+    "overlap_comm": true,
+    "stage3_gather_16bit_weights_on_model_save": true
+  }
+}</code></pre>
+
+<h2>7.13 真实默认值表（从源码 grep 出来的，不是猜的）</h2>
+
+<p>到处都在写 <code>"auto"</code> 的副作用是：用户经常不知道"没写、也没填 auto 时默认值是多少"。下表是 <code>deepspeed/runtime/zero/config.py</code> 里 <code>DeepSpeedZeroConfig</code>（line 90 起）的真实默认值：</p>
+
+<table>
+  <thead><tr><th style="width:300px">字段</th><th style="width:120px">默认值</th><th>行号</th><th>备注</th></tr></thead>
+  <tbody>
+    <tr><td><code>stage</code></td>                              <td>0</td>            <td>95</td><td>不写就退化为 DDP</td></tr>
+    <tr><td><code>contiguous_gradients</code></td>               <td>True</td>          <td>102</td><td>CPU offload 时强制 True</td></tr>
+    <tr><td><code>reduce_scatter</code></td>                     <td>True</td>          <td>108</td><td>False 退化为 all-reduce</td></tr>
+    <tr><td><code>reduce_bucket_size</code></td>                 <td>5e8</td>           <td>113</td><td>~500 MB</td></tr>
+    <tr><td><code>allgather_partitions</code></td>               <td>True</td>          <td>—</td>  <td>stage 1/2 用</td></tr>
+    <tr><td><code>allgather_bucket_size</code></td>              <td>5e8</td>           <td>132</td><td>~500 MB</td></tr>
+    <tr><td><code>overlap_comm</code></td>                       <td><strong>None</strong></td><td>138</td><td>动态默认：stage 0/1 False，stage 2/3 True；强烈建议显式写 true</td></tr>
+    <tr><td><code>load_from_fp32_weights</code></td>             <td>True</td>          <td>—</td>  <td>恢复 checkpoint 时用 fp32 master</td></tr>
+    <tr><td><code>elastic_checkpoint</code></td>                  <td>False</td>         <td>—</td>  <td>弹性扩缩容</td></tr>
+    <tr><td><code>sub_group_size</code></td>                     <td>1e9</td>            <td>—</td>  <td>stage 3 参数分组上限</td></tr>
+    <tr><td><code>stage3_prefetch_bucket_size</code></td>         <td>5e8</td>            <td>—</td>  <td>"auto" 时由引擎按 model.config.hidden_size 估算</td></tr>
+    <tr><td><code>stage3_param_persistence_threshold</code></td>  <td>1e5</td>            <td>—</td>  <td>numel 小于此值的参数不切（开销大于收益）</td></tr>
+    <tr><td><code>stage3_max_live_parameters</code></td>          <td>1e9</td>            <td>—</td>  <td>同时驻留 GPU 的参数 numel 上限</td></tr>
+    <tr><td><code>stage3_max_reuse_distance</code></td>           <td>1e9</td>            <td>—</td>  <td>多少 numel 距离内的参数复用</td></tr>
+    <tr><td><code>stage3_gather_16bit_weights_on_model_save</code></td><td>False</td>     <td>—</td>  <td><strong>默认 False</strong>；保存 HF 格式时一定要手动开</td></tr>
+    <tr><td><code>round_robin_gradients</code></td>               <td>False</td>          <td>—</td>  <td>跨卡 round-robin 梯度，减峰值显存</td></tr>
+    <tr><td><code>zero_hpz_partition_size</code></td>              <td>1</td>               <td>—</td>  <td>ZeRO++ HPZ：节点内分区数；&gt;1 才启用</td></tr>
+    <tr><td><code>zero_quantized_weights</code></td>               <td>False</td>          <td>—</td>  <td>ZeRO++ 通信前权重 int8 量化</td></tr>
+    <tr><td><code>zero_quantized_gradients</code></td>             <td>False</td>          <td>—</td>  <td>ZeRO++ 通信前梯度 int4 量化</td></tr>
+  </tbody>
+</table>
+
+<p>同文件还有 <code>ZeroStageEnum</code>（line 81）：</p>
+
+<pre><code># runtime/zero/config.py:81
+class ZeroStageEnum(Enum):
+    disabled         = 0
+    optimizer_states = 1   # 切优化器状态
+    gradients        = 2   # 切优化器 + 梯度
+    weights          = 3   # 切优化器 + 梯度 + 参数
+    max_stage        = 3</code></pre>
+
+<h2>7.14 deprecated 字段映射</h2>
+
+<table>
+  <thead><tr><th style="width:280px">旧字段（仍能用）</th><th>等价新字段</th></tr></thead>
+  <tbody>
+    <tr><td><code>cpu_offload</code></td>                <td><code>offload_optimizer.device = "cpu"</code></td></tr>
+    <tr><td><code>cpu_offload_param</code></td>          <td><code>offload_param.device = "cpu"</code>（config.py:181）</td></tr>
+    <tr><td><code>cpu_offload_use_pin_memory</code></td><td><code>offload_*.pin_memory = true</code></td></tr>
+    <tr><td><code>cpu_offload_optimizer</code></td>       <td><code>offload_optimizer.*</code></td></tr>
+  </tbody>
+</table>
+
+<p>这些字段在源码里通过 pydantic 的 <code>json_schema_extra: { "deprecated": true }</code> 标记。它们当下还能跑，但会出 deprecation warning，新项目别用。</p>
+
+<h2>7.15 2024 之后新增字段对照</h2>
+
+<table>
+  <thead><tr><th style="width:300px">字段</th><th>归属段</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>optimizer.type = "muon"</code></td>            <td>optimizer</td>    <td>启用 Muon 优化器</td></tr>
+    <tr><td>每个 param_group 上的 <code>use_muon: true/false</code></td><td>optimizer.params</td><td>混合 Muon + AuxAdam（如 embedding 不走 Muon）</td></tr>
+    <tr><td><code>zero.zenflow.topk_ratio</code></td>            <td>zero</td>         <td>保留在 GPU 立即更新的梯度比例（默认 0.1）</td></tr>
+    <tr><td><code>zero.zenflow.select_strategy</code></td>       <td>zero</td>         <td><code>"auto" / "step" / "epoch"</code></td></tr>
+    <tr><td><code>zero.zenflow.overlap_step</code></td>          <td>zero</td>         <td>True 用并行工厂；False 用顺序工厂</td></tr>
+    <tr><td><code>zero.zenflow.offload</code></td>               <td>zero</td>         <td>是否把 ZenFlow 自己的 cache 也 offload</td></tr>
+    <tr><td><code>offload_optimizer.super_offload</code></td>     <td>zero</td>         <td>启用 SuperOffload worker 进程</td></tr>
+    <tr><td><code>offload_optimizer.cpuadam_cores_perc</code></td><td>zero</td>         <td>worker 占多少 CPU 核（默认 0.8）</td></tr>
+    <tr><td><code>offload_optimizer.ratio</code></td>             <td>zero</td>         <td>多少比例的参数走 SuperOffload（默认 1.0）</td></tr>
+    <tr><td><code>compile.deepcompile</code></td>                <td>顶层 compile 段</td><td>启用 DeepCompile</td></tr>
+    <tr><td><code>compile.free_activation</code></td>             <td>compile</td>      <td>编译期分析后激进释放激活</td></tr>
+    <tr><td><code>compile.offload_activation</code></td>          <td>compile</td>      <td>激活也 offload</td></tr>
+    <tr><td><code>compile.offload_opt_states</code></td>          <td>compile</td>      <td>优化器状态 offload（与 ZeRO offload 协同）</td></tr>
+    <tr><td><code>compile.passes</code></td>                      <td>compile</td>      <td>启用哪些 pass：<code>["z1","z3","autosp"]</code></td></tr>
+    <tr><td><code>compile.double_buffer</code></td>               <td>compile</td>      <td>双缓冲通信</td></tr>
+    <tr><td><code>autotuning.tuner</code></td>                    <td>autotuning</td>   <td><code>"gridsearch" / "random" / "modelbased"</code></td></tr>
+    <tr><td><code>autotuning.max_evals</code></td>                <td>autotuning</td>   <td>最大配置评估次数</td></tr>
+    <tr><td><code>sequence_parallel_size</code></td>              <td>顶层</td>         <td>Ulysses / ALST 序列并行度</td></tr>
+  </tbody>
+</table>
+
+<h2>7.16 字段拼错不会报错</h2>
+
+<div class="callout warn">
+  <span class="label">坑</span>
+  <code>DeepSpeedConfig</code> 用 pydantic 解析，默认<strong>忽略未知字段</strong>，只输出 warning 不报错。
+  你把 <code>reduce_bucket_size</code> 拼成 <code>reduce_bucker_size</code> 训练能跑，但 bucket 用了内置默认 5e8 —— 怎么调都没效果。
+</div>
+
+<p>校验方法：</p>
+
+<ol>
+  <li>训练启动时关注首屏的 <code>Unrecognized config field: ...</code> warning；</li>
+  <li>需要严格校验时，把字段名贴到 <code>runtime/zero/config.py</code> 或 <code>runtime/config.py</code> 里 grep 一下，不存在就肯定是拼错；</li>
+  <li>用 <code>python -c "from deepspeed.runtime.zero.config import DeepSpeedZeroConfig; print(DeepSpeedZeroConfig.model_fields.keys())"</code> 直接列出所有合法字段名。</li>
+</ol>
+
+<h2>7.17 字段写错的常见提示</h2>
+
+<table>
+  <thead><tr><th style="width:300px">报错</th><th>多半原因</th></tr></thead>
+  <tbody>
+    <tr><td><code>pydantic.ValidationError</code></td>                       <td>类型不对，看 traceback 的 loc 字段</td></tr>
+    <tr><td><code>ds_config has 'fp16' and 'bf16' both enabled</code></td>   <td>两个混精同时开</td></tr>
+    <tr><td><code>train_batch_size != micro * accum * dp_world</code></td>   <td>三个 batch 字段不一致</td></tr>
+    <tr><td><code>cpu offload requires cpu_adam op</code></td>               <td>没编 cpu_adam，见第 2 章</td></tr>
+    <tr><td>大量 warning <code>未使用字段</code></td>                          <td>拼错的字段会被忽略，<strong>不会报错</strong>，关注 warning</td></tr>
+  </tbody>
+</table>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch06.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">Offload：CPU / NVMe 卸载的代价与收益</div>
+  </a>
+  <a class="next" href="ch08.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">与 HuggingFace Trainer 集成的源码路径</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

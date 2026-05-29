@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 13 章 · 源码导读 · NeMo</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">NeMo</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装：Docker 是首选</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手</a></li>
+    <li><a data-num="04" href="ch04.html">NeMo Megatron 与 Megatron-Core</a></li>
+    <li><a data-num="05" href="ch05.html">Hydra 配置系统</a></li>
+    <li><a data-num="06" href="ch06.html">数据准备</a></li>
+    <li><a data-num="07" href="ch07.html">PEFT in NeMo</a></li>
+    <li><a data-num="08" href="ch08.html">NeMo Aligner</a></li>
+    <li><a data-num="09" href="ch09.html">多模态</a></li>
+    <li><a data-num="10" href="ch10.html">TensorRT-LLM 集成</a></li>
+    <li><a data-num="11" href="ch11.html">调试与调优</a></li>
+    <li><a data-num="12" href="ch12.html">Checkpoint 转换</a></li>
+    <li class="current"><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">NeMo</a><span class="sep">›</span>第 13 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 13</div>
+  <h1>源码导读：Megatron-Core / NeMo 边界</h1>
+  <div class="meta"><span>📌 commit <code>2ea3e0f</code></span><span>NeMo 50 万行从何下手</span></div>
+</div>
+
+<p class="lead">NeMo 仓库巨大（约 50 万行），但只有少量"主干"代码是核心。本章给一份阅读路线，并把 NeMo / Megatron-Core / TransformerEngine 的边界标出来。</p>
+
+<h2 class="section"><span class="secnum">13.1</span>仓库结构</h2>
+
+<pre><code>NeMo/                               https://github.com/NVIDIA-NeMo/NeMo
+├── nemo/
+│   ├── collections/
+│   │   ├── llm/                    ★ 2.x LLM 训练核心
+│   │   │   ├── gpt/model.py
+│   │   │   ├── recipes/             几十个 recipe
+│   │   │   ├── peft/
+│   │   │   └── ...
+│   │   ├── nlp/                    1.x 兼容层（仍在维护）
+│   │   │   ├── models/
+│   │   │   ├── modules/
+│   │   │   └── data/
+│   │   ├── vlm/                    Vision-Language
+│   │   ├── speechlm/               Speech LLM
+│   │   ├── asr/ / tts/             ASR / TTS
+│   │   ├── multimodal/             扩散
+│   │   └── common/                  共享层（tokenizer / metrics）
+│   ├── lightning/                  ★ PT-Lightning 适配
+│   │   ├── pytorch/
+│   │   ├── megatron_parallel.py
+│   │   └── strategies/
+│   ├── core/                       老 1.x 核心（Trainer 等）
+│   ├── utils/
+│   └── deploy/                     部署相关
+├── examples/                       ★ 几百个示例
+├── scripts/
+│   ├── checkpoint_converters/       NeMo ↔ HF 转换
+│   └── ...
+├── tutorials/                       Jupyter notebook
+└── tests/</code></pre>
+
+<h2 class="section"><span class="secnum">13.2</span>建议阅读顺序</h2>
+
+<table>
+  <thead><tr><th>#</th><th>文件</th><th>读什么</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td><code>nemo/collections/llm/recipes/llama3_8b.py</code></td><td>典型 recipe 的写法</td></tr>
+    <tr><td>2</td><td><code>nemo/collections/llm/gpt/model/base.py</code></td><td>GPTModel 怎么基于 MCore 构建</td></tr>
+    <tr><td>3</td><td><code>nemo/lightning/megatron_parallel.py</code></td><td>Lightning 怎么挂上 Megatron-Core</td></tr>
+    <tr><td>4</td><td><code>nemo/lightning/strategies/megatron_strategy.py</code></td><td>分布式策略</td></tr>
+    <tr><td>5</td><td><code>nemo/collections/llm/peft/</code></td><td>LoRA / DoRA / IA3 实现</td></tr>
+    <tr><td>6</td><td><code>nemo/collections/llm/api.py</code></td><td>train / finetune / pretrain 高层 API</td></tr>
+    <tr><td>7</td><td><code>scripts/checkpoint_converters/convert_llama_nemo_to_hf.py</code></td><td>QKV 转换怎么写</td></tr>
+    <tr><td>8</td><td><code>nemo/collections/nlp/data/language_modeling/megatron/preprocess_data_for_megatron.py</code></td><td>indexed dataset 生成</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.3</span>NeMo / MCore 边界</h2>
+
+<table>
+  <thead><tr><th>谁负责</th><th>什么</th></tr></thead>
+  <tbody>
+    <tr><td>NeMo</td><td>recipe / Lightning 集成 / aligner / 多模态 / 检查点格式 / 部署</td></tr>
+    <tr><td>Megatron-Core</td><td>ColumnParallelLinear / RowParallelLinear / DistributedDataParallel / PP schedule / DistributedOptimizer / TransformerLayer / GPTModel</td></tr>
+    <tr><td>TransformerEngine</td><td>FP8 GEMM / FlashAttention / RMSNorm / DotProductAttention</td></tr>
+    <tr><td>Apex</td><td>fused optimizer / fused layer norm（部分被 TE 取代）</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.4</span>关键 commit 时间线</h2>
+
+<table>
+  <thead><tr><th>时间</th><th>变更</th></tr></thead>
+  <tbody>
+    <tr><td>2019</td><td>NeMo 项目首次开源（v0.x，主打 ASR/TTS）</td></tr>
+    <tr><td>2022</td><td>v1.0：NeMo Megatron Collection 加入</td></tr>
+    <tr><td>2023-09</td><td>NeMo Aligner 独立子项目</td></tr>
+    <tr><td>2024-03</td><td>NeVA / SpeechLLM 多模态</td></tr>
+    <tr><td>2024-08</td><td>v2.0 alpha：Lightning 2.0 + Python recipe</td></tr>
+    <tr><td>2024-11</td><td>FP8 训练正式 GA</td></tr>
+    <tr><td>2025-01</td><td>v2.2：Megatron-Core 0.11 + NeVA 多张图</td></tr>
+    <tr><td>2025-04</td><td>v2.4（本书）：Qwen3 / DeepSeek 支持</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.5</span>对照其他框架</h2>
+
+<table>
+  <thead><tr><th></th><th>NeMo</th><th>Megatron-LM 原版</th><th>ColossalAI</th><th>TorchTitan</th></tr></thead>
+  <tbody>
+    <tr><td>顶层 API</td><td>Lightning + recipe</td><td>命令行</td><td>Booster + Plugin</td><td>原生 PyTorch</td></tr>
+    <tr><td>多模态</td><td>★★★★★</td><td>—</td><td>★（OpenSora）</td><td>—</td></tr>
+    <tr><td>分布式底座</td><td>Megatron-Core</td><td>原生</td><td>自家</td><td>DTensor</td></tr>
+    <tr><td>RLHF</td><td>NeMo Aligner</td><td>—</td><td>ColossalChat</td><td>—</td></tr>
+    <tr><td>部署集成</td><td>TRT-LLM / Triton / NIM</td><td>—</td><td>—</td><td>—</td></tr>
+    <tr><td>性能</td><td>★★★★★</td><td>★★★★★</td><td>★★★★</td><td>★★★★</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.6</span>社区入口</h2>
+
+<ul>
+  <li>GitHub: <code>https://github.com/NVIDIA-NeMo/NeMo</code>（17k+ ⭐）</li>
+  <li>官方文档: <code>https://docs.nvidia.com/nemo-framework/</code></li>
+  <li>Discord: NVIDIA Developer</li>
+  <li>Aligner 仓库: <code>NVIDIA/NeMo-Aligner</code></li>
+  <li>Curator 仓库: <code>NVIDIA/NeMo-Curator</code></li>
+</ul>
+
+<h2 class="section"><span class="secnum">13.7</span>当前仓库（v2.8 语音版）真实源码树</h2>
+
+<p>本仓库现在以语音 / 语音 LLM 为主。<code>ls nemo/</code>：</p>
+
+<pre><code>nemo/
+├── collections/                ★ 五大 collection
+│   ├── asr/                     Canary / Parakeet / Citrinet / Conformer-CTC
+│   ├── tts/                     FastPitch / HiFi-GAN / VITS
+│   ├── audio/                   audio-to-audio（去噪 / 增强 / 分离）
+│   ├── speechlm2/               ★ SALM 多模态 LLM + Duplex
+│   │   ├── models/               salm.py / salm_automodel.py:45 / duplex_*.py
+│   │   ├── data/                 salm_dataset.py / datamodule.py
+│   │   └── parts/                automodel_lora.py:27 / parallel.py /
+│   │                              optim_setup.py / pretrained.py / encoder_chunking.py
+│   └── common/                   tokenizer / 工具
+│
+├── core/                       ★ 神经类型系统 + 配置 + 优化器
+│   ├── classes/                  modelPT.py（save_to/restore_from）
+│   ├── config/                    hydra_runner.py
+│   ├── connectors/                save_restore_connector.py
+│   ├── neural_types/
+│   └── optim/
+│
+├── lightning/                  ★ PyTorch Lightning 基础
+│   ├── base.py                   Base LightningModule
+│   ├── base_callback.py
+│   ├── callback_group.py
+│   └── one_logger_callback.py
+│
+├── utils/                      exp_manager.py / export_utils.py / megatron_utils.py
+├── agents/voice_agent/         ★ 2026 新 Voice Agent
+├── deploy/                      推理部署
+└── export/                      ONNX / TRT 导出
+</code></pre>
+
+<h2 class="section"><span class="secnum">13.8</span>四份外部仓库分工速查</h2>
+
+<table>
+  <thead><tr><th style="width:240px">仓库</th><th>负责</th></tr></thead>
+  <tbody>
+    <tr><td><strong>NVIDIA/NeMo</strong>（本仓库）</td>      <td>语音 / ASR / TTS / Speech LLM / Voice Agent</td></tr>
+    <tr><td><strong>NVIDIA/NeMo-Framework</strong></td>      <td>纯 LLM 预训练 / SFT / DPO / multimodal-VLM</td></tr>
+    <tr><td><strong>NVIDIA/NeMo-RL</strong></td>             <td>大规模 RL（GRPO / PPO / DPO）</td></tr>
+    <tr><td><strong>NVIDIA/NeMo-Curator</strong></td>        <td>数据去重 / quality filter / GPU-accelerated dataset 处理</td></tr>
+    <tr><td><strong>NVIDIA/Megatron-Bridge</strong></td>     <td>Megatron ↔ HF / NeMo ↔ HF 互转</td></tr>
+    <tr><td><strong>NVIDIA/Megatron-LM</strong></td>         <td>★ 上述大部分 LLM 训练的底层算子</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.9</span>Hydra 入口模式（所有训练脚本都长这样）</h2>
+
+<p><code>nemo/core/config/hydra_runner.py</code> 提供的 <code>@hydra_runner</code> 装饰器是<strong>所有 NeMo 训练脚本的统一入口</strong>。看 <code>examples/speechlm2/salm_train.py:28–56</code>：</p>
+
+<pre><code>from nemo.core.config import hydra_runner
+
+@hydra_runner(config_path="conf", config_name="salm")
+def train(cfg):
+    trainer = Trainer(**resolve_trainer_cfg(cfg.trainer))
+    model = SALM(cfg.model)         # 或 SALMAutomodel(cfg.model)
+    datamodule = build_datamodule(cfg.data)
+    trainer.fit(model, datamodule)
+
+if __name__ == "__main__":
+    train()
+</code></pre>
+
+<p>对应配置在 <code>examples/speechlm2/conf/salm.yaml</code>。CLI 覆盖：<code>python salm_train.py trainer.devices=8 model.optim.lr=1e-4</code>。</p>
+
+<h2 class="section"><span class="secnum">13.10</span>从代码风格看 CLAUDE.md（NeMo 风格指南）</h2>
+
+<p><code>nemo/CLAUDE.md</code> 列了贡献规范，关键几条：</p>
+
+<ul>
+  <li>line-length <strong>119</strong>（不是 88，不是 100）；</li>
+  <li>black 用 <code>skip_string_normalization</code>；</li>
+  <li>isort + ruff 配套；</li>
+  <li>所有训练脚本走 <code>@hydra_runner</code>；</li>
+  <li>常用工具脚本：<code>scripts/estimate_duration_bins.py</code>、<code>scripts/oomptimizer.py</code>、<code>scripts/estimate_data_weights.py</code>、<code>scripts/convert_to_tarred_audio_dataset.py</code>。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">13.11</span>这章你需要带走的</h2>
+<ul>
+  <li>NeMo 50 万行但核心在 <code>nemo/collections/llm/</code> 和 <code>nemo/lightning/</code>；</li>
+  <li>读源码先看 recipe，然后 GPTModel，最后 MegatronStrategy；</li>
+  <li>分布式细节 90% 在 Megatron-Core，NeMo 主要做集成；</li>
+  <li>NeMo 真正的护城河是多模态 + 部署链路；</li>
+  <li>2025 实战中 NeMo 是 NVIDIA 全栈用户的首选，其他可考虑 Megatron / ColossalAI / TorchTitan。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch12.html"><div class="direction">← 上一章</div><div class="title">Checkpoint 转换</div></a>
+  <a class="next" href="../../index.html"><div class="direction">回 →</div><div class="title">总目录</div></a>
+</div>
+</main></div></body></html>

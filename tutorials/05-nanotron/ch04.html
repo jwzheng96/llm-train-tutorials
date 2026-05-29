@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 4 章 · ParallelContext · nanotron</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'neutral',themeVariables:{fontFamily:'-apple-system,sans-serif',primaryColor:'#fbfaf6',primaryTextColor:'#2a2723',primaryBorderColor:'#8b1538',lineColor:'#4d4a44',background:'#fbfaf6'}});
+</script>
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">nanotron</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与最小依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 tiny GPT</a></li>
+    <li class="current"><a data-num="04" href="ch04.html">ParallelContext</a></li>
+    <li><a data-num="05" href="ch05.html">TP/PP/DP 实现</a></li>
+    <li><a data-num="06" href="ch06.html">Distributed Optimizer</a></li>
+    <li><a data-num="07" href="ch07.html">配置：dataclass + YAML</a></li>
+    <li><a data-num="08" href="ch08.html">Nanoset 数据流水线</a></li>
+    <li><a data-num="09" href="ch09.html">模型层实现</a></li>
+    <li><a data-num="10" href="ch10.html">训练循环与 checkpoint</a></li>
+    <li><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">nanotron → HF</a></li>
+    <li><a data-num="13" href="ch13.html">5000 行通读路线</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">nanotron</a><span class="sep">›</span>第 4 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 04</div>
+  <h1>核心抽象：ParallelContext 与 Process Group</h1>
+  <div class="meta"><span>📌 commit <code>2411b02</code></span><span>nanotron 分布式的灵魂数据结构</span></div>
+</div>
+
+<p class="lead">nanotron 把 dp / pp / tp 三维 process group 装进一个 <code>ParallelContext</code> 对象。本章拆它的源码（不到 100 行）。</p>
+
+<h2 class="section"><span class="secnum">4.1</span>ParallelContext 是什么</h2>
+
+<p>看 <code>src/nanotron/parallel/context.py</code>：</p>
+
+<pre><code>class ParallelContext:
+    def __init__(self, data_parallel_size, pipeline_parallel_size, tensor_parallel_size):
+        # 1) 全局初始化
+        if not dist.is_initialized():
+            dist.init_process_group(backend="nccl")
+
+        self.world_size = dist.get_world_size()
+        assert dp * pp * tp == self.world_size
+
+        # 2) 构造三维 mesh
+        self.dp_pg = self._build_pg("dp", ...)
+        self.pp_pg = self._build_pg("pp", ...)
+        self.tp_pg = self._build_pg("tp", ...)
+
+        # 3) 当前 rank 在每维的位置
+        self.dp_rank = ...
+        self.pp_rank = ...
+        self.tp_rank = ...</code></pre>
+
+<h2 class="section"><span class="secnum">4.2</span>三维 process group 怎么排</h2>
+
+<p>nanotron 默认按 <code>(pp, dp, tp)</code> 顺序排：</p>
+
+<pre><code>rank = pp_rank * (dp_size * tp_size) + dp_rank * tp_size + tp_rank</code></pre>
+
+<p>这意味着<strong>同一个 tp group 里的卡 rank 相邻</strong>，让 TP 的 all-reduce 在 NVLink 域内最快。</p>
+
+<h2 class="section"><span class="secnum">4.3</span>16 卡示例</h2>
+
+<p>假设 16 GPU，<code>dp=2, pp=2, tp=4</code>：</p>
+
+<div class="mermaid">
+flowchart TB
+  subgraph PP0["pp_rank=0 (rank 0-7)"]
+    subgraph DP0a["dp_rank=0"]
+      G0(0) G1(1) G2(2) G3(3)
+    end
+    subgraph DP1a["dp_rank=1"]
+      G4(4) G5(5) G6(6) G7(7)
+    end
+  end
+  subgraph PP1["pp_rank=1 (rank 8-15)"]
+    subgraph DP0b["dp_rank=0"]
+      G8(8) G9(9) G10(10) G11(11)
+    end
+    subgraph DP1b["dp_rank=1"]
+      G12(12) G13(13) G14(14) G15(15)
+    end
+  end
+</div>
+
+<p>group 划分：</p>
+
+<ul>
+  <li>TP group：每行 4 卡（如 {0,1,2,3}）；</li>
+  <li>DP group：相同 PP / TP 的两组 {0,4}, {1,5}, ...；</li>
+  <li>PP group：相同 DP / TP 的两组 {0,8}, {1,9}, ...。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">4.4</span>从 ParallelContext 拿 group</h2>
+
+<pre><code>ctx = ParallelContext(dp=2, pp=2, tp=4)
+
+# TP all-reduce 用 tp_pg
+dist.all_reduce(tensor, group=ctx.tp_pg)
+
+# DP all-reduce 用 dp_pg
+dist.all_reduce(grad, group=ctx.dp_pg)
+
+# PP send/recv 用 pp_pg
+dist.send(tensor, dst=next_pp_rank, group=ctx.pp_pg)</code></pre>
+
+<h2 class="section"><span class="secnum">4.5</span>NanotronParameter</h2>
+
+<p>普通 nn.Parameter 没有"我在哪个 group 上切了"信息。nanotron 自己包了 <code>NanotronParameter</code>（看 <code>parallel/parameters.py</code>）：</p>
+
+<pre><code>class NanotronParameter(nn.Parameter):
+    def __new__(cls, tensor, ...):
+        ...
+
+    # 关键 metadata
+    self.is_tied = False                  # tied weight（如 embed/lm_head）
+    self.is_sharded = True/False
+    self.shard_metadata = ShardMetadata(group, dim, ...)
+    self.is_pipeline_metadata = ...</code></pre>
+
+<p>有了这层包装，optimizer / checkpoint 都能知道每个参数<strong>切到哪个 group 的哪个 rank</strong>，从而正确处理 reduce / save。</p>
+
+<h2 class="section"><span class="secnum">4.6</span>跟 PyTorch DeviceMesh 比</h2>
+
+<table>
+  <thead><tr><th></th><th>nanotron ParallelContext</th><th>PyTorch DeviceMesh</th></tr></thead>
+  <tbody>
+    <tr><td>实现</td><td>自家 ~100 行</td><td>PyTorch 内核</td></tr>
+    <tr><td>跟 DTensor 配合</td><td>不</td><td>原生</td></tr>
+    <tr><td>清晰度</td><td>★★★★★（小巧易读）</td><td>★★★★（更通用）</td></tr>
+    <tr><td>跟 PT 主版本绑定</td><td>不</td><td>是</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">4.7</span>ParallelContext 源码定位</h2>
+
+<table>
+  <thead><tr><th style="width:280px">符号</th><th>位置</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>ParallelContext.__init__</code></td>     <td><code>src/nanotron/parallel/context.py:12-58</code></td>          <td>校验 <code>tp×cp×dp×pp == world_size</code>，建所有 process group</td></tr>
+    <tr><td><code>_init_parallel_groups()</code></td>       <td><code>parallel/context.py:59</code></td>                          <td>真正调 <code>torch.distributed.new_group</code></td></tr>
+    <tr><td><code>NanotronParameter</code></td>             <td><code>parallel/parameters.py</code></td>                          <td>带 sharding metadata 的 Parameter</td></tr>
+    <tr><td><code>TensorPointer</code></td>                  <td><code>parallel/pipeline_parallel/</code></td>                      <td>PP 中跨 stage 引用的占位符</td></tr>
+    <tr><td>分布式辅助</td>                                <td><code>distributed.py:1-50</code></td>                                <td><code>new_group / reduce_scatter_tensor</code> 等 torch.distributed 薄封装</td></tr>
+  </tbody>
+</table>
+
+<p>5 个并行维度（tp/pp/dp/cp/ep）都在 <code>ParallelContext</code> 一个对象上。后面所有 layer / optimizer / dataloader 拿到这一个对象就够了。</p>
+
+<h2 class="section"><span class="secnum">4.8</span>这章你需要带走的</h2>
+<ul>
+  <li>ParallelContext = 3 维 process group 容器（dp / pp / tp）；</li>
+  <li>rank 排列按 (pp, dp, tp)，让 TP 在 NVLink 域内最快；</li>
+  <li>NanotronParameter 给参数加 shard / pipeline metadata；</li>
+  <li>整个抽象只 ~100 行代码，是学习分布式的好材料。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch03.html"><div class="direction">← 上一章</div><div class="title">快速上手 tiny GPT</div></a>
+  <a class="next" href="ch05.html"><div class="direction">下一章 →</div><div class="title">TP/PP/DP 实现</div></a>
+</div>
+</main></div></body></html>

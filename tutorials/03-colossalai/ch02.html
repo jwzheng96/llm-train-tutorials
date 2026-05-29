@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 2 章 · 安装与依赖 · ColossalAI</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">ColossalAI</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li class="current"><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：单卡到 8 卡</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：Booster / Plugin / ShardFormer</a></li>
+      <li><a data-num="05" href="ch05.html">Gemini 异构显存</a></li>
+      <li><a data-num="06" href="ch06.html">HybridParallelPlugin</a></li>
+      <li><a data-num="07" href="ch07.html">ShardFormer 自动切模型</a></li>
+      <li><a data-num="08" href="ch08.html">实战：Colossal-LLaMA 中文增强</a></li>
+      <li><a data-num="09" href="ch09.html">实战：ColossalChat RLHF</a></li>
+      <li><a data-num="10" href="ch10.html">性能优化</a></li>
+      <li><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+      <li><a data-num="12" href="ch12.html">Checkpoint 与 HF 互转</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读与生态</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">ColossalAI</a>
+  <span class="sep">›</span>
+  第 2 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 02</div>
+  <h1>安装与依赖：含 CUDA extension 编译</h1>
+  <div class="meta">
+    <span>📌 commit <code>4f9953be335e</code> · v0.5.0</span>
+    <span>PyPI / 源码 / Docker / NPU 四条路</span>
+  </div>
+</div>
+
+<p class="lead">
+  ColossalAI 比纯 pip 安装的框架挑剔一些：自带 CUDA 扩展（fused kernel）、对 PyTorch / CUDA 版本有要求、
+  Docker 镜像是企业部署的标准方式。本章给你 4 条装机路径 + 一份故障 checklist。
+</p>
+
+<h2 class="section"><span class="secnum">2.1</span>装前要承认的事</h2>
+
+<ul>
+  <li><strong>只支持 Linux</strong>（README 明确写"only Linux for now"）；</li>
+  <li>必须有 <strong>CUDA ≥ 11.0</strong>、<strong>GPU compute capability ≥ 7.0</strong>（V100 / RTX 20 起）；</li>
+  <li>装时<strong>默认不编译 CUDA 扩展</strong>，第一次跑训练时按需 JIT 编译；</li>
+  <li><strong>PyTorch 版本范围比较窄</strong>（<code>2.2 ≤ torch ≤ 2.5.1</code>，太新可能 break）。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">2.2</span>关键依赖（来自 <code>requirements/requirements.txt</code>）</h2>
+
+<table>
+  <thead><tr><th>依赖</th><th>版本约束</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>torch</code></td>                    <td><code>&gt;=2.2.0,&lt;=2.5.1</code></td>     <td>这个上下界<strong>钉死</strong>，新版 PyTorch 可能 break</td></tr>
+    <tr><td><code>transformers</code></td>             <td><code>==4.51.3</code></td>                <td>精确钉死</td></tr>
+    <tr><td><code>peft</code></td>                     <td><code>&gt;=0.7.1,&lt;=0.13.2</code></td>  <td>—</td></tr>
+    <tr><td><code>bitsandbytes</code></td>             <td><code>&gt;=0.39.0</code></td>             <td>QLoRA / 量化用</td></tr>
+    <tr><td><code>ray</code></td>                       <td>—</td>                                    <td>ColossalChat / 推理用</td></tr>
+    <tr><td><code>diffusers</code></td>                 <td><code>==0.29.0</code></td>                <td>Open-Sora / 文生图任务</td></tr>
+    <tr><td><code>galore_torch</code></td>              <td>—</td>                                    <td>GaLore 优化器</td></tr>
+    <tr><td><code>safetensors</code></td>               <td>—</td>                                    <td>checkpoint 格式</td></tr>
+    <tr><td><code>ninja</code></td>                     <td>—</td>                                    <td>编译 CUDA 扩展</td></tr>
+  </tbody>
+</table>
+
+<p>对 Python 版本要求是 <code>&gt;= 3.7</code>，实际推荐 <strong>3.10 / 3.11</strong>。</p>
+
+<h2 class="section"><span class="secnum">2.3</span>四条安装路径</h2>
+
+<h3>路线 A：PyPI（推荐第一次用）</h3>
+
+<pre><code># 1. 先装好对应 PyTorch
+pip install torch==2.5.1 torchvision \
+    --index-url https://download.pytorch.org/whl/cu124
+
+# 2. 装 ColossalAI（默认不编译 CUDA 扩展）
+pip install colossalai
+
+# 3. （可选）想第一次跑就编完 CUDA 扩展
+BUILD_EXT=1 pip install colossalai</code></pre>
+
+<p><strong>不带 <code>BUILD_EXT=1</code></strong> 时安装会很快（几分钟），但<strong>第一次跑训练会卡 5-15 分钟编译</strong>。
+要么提前编译（生产场景），要么开发期容忍这个延迟。</p>
+
+<h3>路线 B：源码 + editable install</h3>
+
+<pre><code>git clone https://github.com/hpcaitech/ColossalAI.git
+cd ColossalAI
+pip install -e .
+
+# 装上完整 requirements
+pip install -r requirements/requirements.txt
+pip install -r requirements/requirements-test.txt    # 跑测试时用</code></pre>
+
+<h3>路线 C：nightly 版本</h3>
+
+<pre><code>pip install colossalai-nightly</code></pre>
+
+<p>每周自动从 main 分支构建。<strong>用主仓最新特性</strong>（如 v0.5+ 的某些 plugin 更新）就靠它。</p>
+
+<h3>路线 D：Docker</h3>
+
+<pre><code># 拉官方镜像
+docker pull hpcaitech/colossalai:latest
+
+# 启动
+docker run --gpus all -it --rm --shm-size=8g \
+  -v $(pwd):/workspace \
+  -v ~/.cache/huggingface:/root/.cache/huggingface \
+  hpcaitech/colossalai:latest bash
+
+# 镜像里已经预装：
+# - CUDA 12.4 + cuDNN
+# - PyTorch 2.4
+# - ColossalAI 最新稳定版
+# - flash-attn / TransformerEngine 等可选扩展</code></pre>
+
+<p>仓库 <code>docker/</code> 目录提供 Dockerfile，企业部署时按需修改。</p>
+
+<h2 class="section"><span class="secnum">2.4</span>BUILD_EXT 在编译什么</h2>
+
+<p>ColossalAI 自带的 CUDA 扩展在 <code>extensions/</code> 目录，包括：</p>
+
+<table>
+  <thead><tr><th>扩展</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td>fused Adam</td>           <td>fused optimizer step</td></tr>
+    <tr><td>fused LayerNorm</td>      <td>NLP 模型用</td></tr>
+    <tr><td>fused softmax</td>         <td>attention 用</td></tr>
+    <tr><td>scaled upper triang masked softmax</td><td>causal attention</td></tr>
+    <tr><td>multi tensor apply</td>    <td>梯度裁剪等批量 op</td></tr>
+    <tr><td>fused RMSNorm</td>         <td>LLaMA 系</td></tr>
+    <tr><td>autochunk / fp8 / inference kernel</td><td>各类专用</td></tr>
+  </tbody>
+</table>
+
+<p>JIT 编译机制：第一次调用时检查目标 op 是否已经编译；没编译就用 <code>ninja</code> 现编一份，缓存到 <code>~/.cache/colossalai/</code>。</p>
+
+<h2 class="section"><span class="secnum">2.5</span>验证安装</h2>
+
+<pre><code># 1. import 能成功
+python -c "import colossalai; print(colossalai.__version__)"
+
+# 2. 看主要 API 能 import
+python -c "
+from colossalai.booster import Booster
+from colossalai.booster.plugin import GeminiPlugin, HybridParallelPlugin, LowLevelZeroPlugin
+print('Plugins OK')
+"
+
+# 3. 跑 colossalai CLI
+colossalai check -i
+
+# 4. （耗时）编译并 import 一个 CUDA op
+python -c "
+import torch
+from colossalai.kernel.kernel_loader import FusedAdamOpLoader
+op = FusedAdamOpLoader().load()
+print('Fused Adam loaded')
+"</code></pre>
+
+<p>第 3 条 <code>colossalai check -i</code> 会打印环境完整报告（PyTorch / CUDA / NCCL / extensions 状态），<strong>出 issue 时第一手数据</strong>。</p>
+
+<h2 class="section"><span class="secnum">2.6</span>Linux / macOS / Windows 支持矩阵</h2>
+
+<table>
+  <thead><tr><th>OS</th><th>支持</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td>Ubuntu 20.04+ / RHEL 8+</td>     <td>✅ 一等公民</td>      <td>所有 example 都在这测过</td></tr>
+    <tr><td>WSL2 (Ubuntu)</td>                <td>✅ 能用</td>          <td>性能略损于裸机</td></tr>
+    <tr><td>macOS</td>                        <td>❌</td>              <td>无 NVIDIA GPU，开发期可装但不能训</td></tr>
+    <tr><td>Windows native</td>               <td>❌</td>              <td>CUDA 扩展编译路径不通</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">2.7</span>NPU / ROCm 支持</h2>
+
+<p>v0.5+ 加入 <strong>Ascend NPU</strong> 适配（看 <code>colossalai/accelerator/</code>）：</p>
+
+<pre><code>from colossalai.accelerator import set_accelerator
+set_accelerator("npu")    # 用昇腾</code></pre>
+
+<p>需要单独装 CANN + torch_npu。AMD ROCm 暂未官方支持。</p>
+
+<h2 class="section"><span class="secnum">2.8</span>常见安装错误</h2>
+
+<table>
+  <thead>
+    <tr><th style="width:300px">现象</th><th>原因</th><th>修复</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>ImportError: cannot import name 'XXX' from 'transformers'</code></td>
+      <td>transformers 版本不是 4.51.3</td>
+      <td><code>pip install transformers==4.51.3</code></td>
+    </tr>
+    <tr>
+      <td>第一次跑训练卡很久</td>
+      <td>JIT 编译 CUDA 扩展中</td>
+      <td>正常 5-15 分钟；下次启动会快</td>
+    </tr>
+    <tr>
+      <td>JIT 编译报 <code>nvcc not found</code></td>
+      <td>没装 CUDA toolkit</td>
+      <td>装 <code>cuda-toolkit-12-4</code>；或 <code>export CUDA_HOME=/usr/local/cuda</code></td>
+    </tr>
+    <tr>
+      <td><code>RuntimeError: GPU compute capability &lt; 7.0</code></td>
+      <td>GPU 太旧</td>
+      <td>P100 / K80 等不支持，换 V100 / A100 / RTX20+</td>
+    </tr>
+    <tr>
+      <td>装 nightly 后 import 报错</td>
+      <td>nightly 偶发 bug</td>
+      <td>回退到 stable：<code>pip install colossalai==0.5.0</code></td>
+    </tr>
+    <tr>
+      <td><code>RuntimeError: ninja is required</code></td>
+      <td>缺 ninja</td>
+      <td><code>pip install ninja</code></td>
+    </tr>
+    <tr>
+      <td>多 GPU 启动报 NCCL 错</td>
+      <td>没设 <code>CUDA_DEVICE_MAX_CONNECTIONS=1</code> 等</td>
+      <td>看官方 examples 里的环境变量</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">2.9</span>装完后第一件事</h2>
+
+<p>跑仓库自带 <code>examples/language/llama/finetune.py</code> 的 demo（单卡能跑通）：</p>
+
+<pre><code>cd ColossalAI/examples/language/llama
+colossalai run --nproc_per_node 1 finetune.py \
+  --model_type meta-llama/Llama-3.2-1B \
+  --plugin gemini \
+  --batch_size 2 \
+  --max_length 512</code></pre>
+
+<p>看到 loss 在降 = 安装成功。这种最小例子也是<strong>把 JIT 编译触发完</strong>的好时机，之后的训练就不会卡。</p>
+
+<h2 class="section"><span class="secnum">2.10</span>这章带走的</h2>
+
+<ul>
+  <li>ColossalAI 只支持 Linux + NVIDIA GPU；</li>
+  <li>PyPI 装最方便，第一次跑训练会 JIT 编译 CUDA 扩展（5-15 分钟）；</li>
+  <li>生产环境用 <code>BUILD_EXT=1</code> 提前编完；</li>
+  <li>依赖版本钉得严：<code>transformers==4.51.3</code>、<code>torch &lt;= 2.5.1</code>；</li>
+  <li>故障时先跑 <code>colossalai check -i</code>，是出 issue 时的标准信息源；</li>
+  <li>NPU 通过 <code>colossalai/accelerator/</code> 支持；ROCm 暂未支持。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch01.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">项目背景与定位</div>
+  </a>
+  <a class="next" href="ch03.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">快速上手：单卡到 8 卡</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

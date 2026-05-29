@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 9 章 · Prompt / Prefix / P-Tuning · PEFT</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">PEFT</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与最小 LoRA 例子</a></li>
+      <li><a data-num="03" href="ch03.html">QLoRA 4bit 最小例子</a></li>
+      <li><a data-num="04" href="ch04.html">三大抽象</a></li>
+      <li><a data-num="05" href="ch05.html">LoRA 深挖</a></li>
+      <li><a data-num="06" href="ch06.html">QLoRA 深挖</a></li>
+      <li><a data-num="07" href="ch07.html">AdaLoRA / DoRA</a></li>
+      <li><a data-num="08" href="ch08.html">IA³ 与其他低成本方法</a></li>
+      <li class="current"><a data-num="09" href="ch09.html">Prompt / Prefix / P-Tuning</a></li>
+      <li><a data-num="10" href="ch10.html">多 adapter 高级用法</a></li>
+      <li><a data-num="11" href="ch11.html">调试与踩坑</a></li>
+      <li><a data-num="12" href="ch12.html">写一个新的 PEFT 方法</a></li>
+      <li><a data-num="13" href="ch13.html">源码走读路线图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">PEFT</a>
+  <span class="sep">›</span>
+  第 9 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 09</div>
+  <h1>Prompt / Prefix / P-Tuning：不改权重的另一条路</h1>
+  <div class="meta">
+    <span>📌 commit <code>a106ff4c7061</code></span>
+    <span>把可学参数塞进输入端的三种方法</span>
+  </div>
+</div>
+
+<p class="lead">
+  LoRA 系是"改 Linear 权重"的思路；本章的方法走另一条路——
+  <strong>权重一行不动，在输入或每层注入可学的"软 prompt"</strong>。
+  这种路径参数量更小、保存更轻，但训练通常更难调。
+</p>
+
+<h2 class="section"><span class="secnum">9.1</span>三种方法的关系</h2>
+
+<table>
+  <thead><tr><th>方法</th><th>注入位置</th><th>注入形式</th><th>论文</th></tr></thead>
+  <tbody>
+    <tr><td>Prompt Tuning</td>    <td>仅 embedding 层</td>      <td>$n$ 个可学 token embedding，prepend</td>   <td>Lester et al. 2021</td></tr>
+    <tr><td>Prefix Tuning</td>     <td>每个 transformer 层</td> <td>注入到 K 和 V 的 cache</td>               <td>Li &amp; Liang 2021</td></tr>
+    <tr><td>P-Tuning v1</td>       <td>仅 embedding 层</td>      <td>同 Prompt Tuning，但中间过 MLP 重参数化</td><td>Liu et al. 2021</td></tr>
+    <tr><td>P-Tuning v2</td>       <td>每个 transformer 层</td> <td>同 Prefix，但去掉重参数化 MLP</td>          <td>Liu et al. 2022</td></tr>
+    <tr><td>Multitask Prompt</td>  <td>仅 embedding 层</td>      <td>跨任务共享的 prompt + 任务特定 prompt</td>   <td>Wang et al. 2023</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">9.2</span>Prompt Tuning（最简单）</h2>
+
+<p>设可学 prompt $P = [p_1, p_2, \ldots, p_n] \in \mathbb{R}^{n \times d}$，把它<strong>prepend</strong> 到输入 embedding 前：</p>
+
+<p>$$H_0 = [P \;;\; \text{Embed}(x_1), \ldots, \text{Embed}(x_T)] \in \mathbb{R}^{(n+T)\times d}$$</p>
+
+<p>训练时只更新 $P$ 这 $nd$ 个参数。LLaMA-7B 用 $n=20$，<strong>总可训参数仅 80K</strong>。</p>
+
+<h3>用法</h3>
+
+<pre><code>from peft import PromptTuningConfig, PromptTuningInit, get_peft_model, TaskType
+
+cfg = PromptTuningConfig(
+    task_type=TaskType.CAUSAL_LM,
+    num_virtual_tokens=20,
+    prompt_tuning_init=PromptTuningInit.TEXT,          # 用真实文本初始化
+    prompt_tuning_init_text="Translate the input English text to French:",
+    tokenizer_name_or_path="meta-llama/Llama-2-7b-hf",
+)
+model = get_peft_model(model, cfg)</code></pre>
+
+<p>实现：<code>src/peft/tuners/prompt_tuning/model.py</code>。<code>PromptTuningInit</code> 取值：</p>
+
+<ul>
+  <li><code>RANDOM</code>：高斯初始化（不稳）；</li>
+  <li><code>TEXT</code>：用真实文本 tokenize 后的 embedding 初始化（推荐）；</li>
+  <li><code>SAMPLE_VOCAB</code>：从词表随机采 n 个 token。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">9.3</span>Prefix Tuning</h2>
+
+<p>Prompt Tuning 只在 embedding 层注入，信息要"流"过整个 transformer 才能到达深层。Prefix Tuning 直接在<strong>每一层都注入</strong>——具体是给 KV cache 加上可学的"虚拟 key/value"：</p>
+
+<p>$$K_l^{new} = [P^K_l \;;\; K_l],\quad V_l^{new} = [P^V_l \;;\; V_l],\;\; l = 1\ldots L$$</p>
+
+<p>每层 prefix 长度 $n$、维度 $d$，所以总参数 $2Lnd$。$L = 32$、$d = 4096$、$n = 20$ 时约 5.2M——比 Prompt Tuning 大但仍然小。</p>
+
+<pre><code>from peft import PrefixTuningConfig, get_peft_model
+
+cfg = PrefixTuningConfig(
+    task_type=TaskType.CAUSAL_LM,
+    num_virtual_tokens=20,
+    prefix_projection=True,          # ★ 中间过一层 MLP 重参数化（稳定训练）
+    encoder_hidden_size=512,         # MLP 隐层
+)
+model = get_peft_model(model, cfg)</code></pre>
+
+<p>实现：<code>src/peft/tuners/prefix_tuning/</code>。注意 <strong>prefix_projection=True</strong> 是必要的——直接学 $P^K, P^V$ 不稳，要经过一个 MLP $\phi$ 再映射出来：</p>
+
+<p>$$P^K_l, P^V_l = \phi_l(\text{Embed}(\text{ids}))$$</p>
+
+<h2 class="section"><span class="secnum">9.4</span>P-Tuning v1 / v2</h2>
+
+<table>
+  <thead><tr><th>版本</th><th>关键差异</th><th>对应 PEFT</th></tr></thead>
+  <tbody>
+    <tr><td>P-Tuning v1</td>  <td>Prompt Tuning + 中间用 LSTM/MLP 重参数化</td>  <td><code>PromptEncoderConfig</code></td></tr>
+    <tr><td>P-Tuning v2</td>  <td>Prefix Tuning + 去掉 MLP / 应用 BERT 类任务</td><td><code>PrefixTuningConfig(prefix_projection=False)</code></td></tr>
+  </tbody>
+</table>
+
+<h3>P-Tuning v1 用法</h3>
+
+<pre><code>from peft import PromptEncoderConfig, PromptEncoderReparameterizationType, get_peft_model
+
+cfg = PromptEncoderConfig(
+    task_type=TaskType.SEQ_CLS,
+    num_virtual_tokens=20,
+    encoder_reparameterization_type=PromptEncoderReparameterizationType.MLP,
+    encoder_hidden_size=128,
+    encoder_num_layers=2,
+)</code></pre>
+
+<p>实现：<code>src/peft/tuners/p_tuning/model.py</code>。</p>
+
+<h2 class="section"><span class="secnum">9.5</span>训练时的特殊处理</h2>
+
+<p>这一系列方法在 forward 时需要"把 prefix 拼到 input"，PEFT 通过 <code>PeftModelForXXX</code> 子类的 forward 实现。看 <code>src/peft/peft_model.py::PeftModelForCausalLM.forward</code> 的简化逻辑：</p>
+
+<pre><code>def forward(self, input_ids, attention_mask, ...):
+    peft_type = self.peft_config[self.active_adapter].peft_type
+    if peft_type == PeftType.PROMPT_TUNING:
+        # 1) 生成 prompt embedding
+        prompts = self.get_prompt(batch_size)
+        # 2) 拼到 inputs_embeds 前
+        inputs_embeds = self.word_embeddings(input_ids)
+        inputs_embeds = torch.cat([prompts, inputs_embeds], dim=1)
+        # 3) attention_mask 也要扩长
+        attention_mask = torch.cat([torch.ones(b, n).to(...), attention_mask], dim=1)
+        return self.base_model(inputs_embeds=inputs_embeds, attention_mask=attention_mask, ...)
+    elif peft_type == PeftType.PREFIX_TUNING:
+        # 1) 生成每层 past_key_values
+        past_key_values = self.get_prompt(batch_size)
+        return self.base_model(input_ids=input_ids, past_key_values=past_key_values, ...)</code></pre>
+
+<p>所以这些方法<strong>必须</strong>用 <code>PeftModelForXXX.forward</code>，不能像 LoRA 那样直接 <code>model.base_model.forward</code>。</p>
+
+<h2 class="section"><span class="secnum">9.6</span>三种方法的优劣对照</h2>
+
+<table>
+  <thead><tr><th>方法</th><th>参数量（7B）</th><th>效果</th><th>训练稳定性</th><th>推理开销</th></tr></thead>
+  <tbody>
+    <tr><td>Prompt Tuning</td>      <td>~80K</td>      <td>较低（small）</td>      <td>低</td>    <td>低</td></tr>
+    <tr><td>Prefix Tuning</td>      <td>~5M</td>       <td>中</td>                  <td>中</td>    <td>中（KV 变长）</td></tr>
+    <tr><td>P-Tuning v1</td>         <td>~200K + MLP</td><td>较 PT 好</td>           <td>较好</td>  <td>低</td></tr>
+    <tr><td>P-Tuning v2</td>         <td>~5M</td>       <td>接近全参 FT</td>         <td>较好</td>  <td>中</td></tr>
+    <tr><td>LoRA r=8</td>            <td>~3M</td>       <td>高</td>                  <td>高</td>    <td>低（可 merge）</td></tr>
+  </tbody>
+</table>
+
+<p>结论：<strong>新项目几乎都选 LoRA</strong>，因为它训练稳定、效果好、可 merge。Prompt 系适合：</p>
+
+<ul>
+  <li>研究：复现论文；</li>
+  <li>极端多任务：要存上千个 adapter；</li>
+  <li>BERT 系小模型分类任务。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">9.7</span>实战：用 Prompt Tuning 做"客户专属语气"</h2>
+
+<p>场景：base 模型回答正常，想给客户 A 专属语气（如总是"亲，您好~"开头）。</p>
+
+<pre><code>cfg = PromptTuningConfig(
+    task_type=TaskType.CAUSAL_LM,
+    num_virtual_tokens=10,
+    prompt_tuning_init=PromptTuningInit.TEXT,
+    prompt_tuning_init_text="Reply in friendly tone like a customer service rep:",
+    tokenizer_name_or_path=MODEL,
+)
+model = get_peft_model(model, cfg)
+
+# 每个客户的 prompt 训完只需 ~80 KB 存储
+model.save_pretrained(f"./prompts/customer_a")</code></pre>
+
+<p>同一台 GPU 可以同时挂上千个客户的 prompt——这是 Prompt Tuning 真正发力的场景。</p>
+
+<h2 class="section"><span class="secnum">9.8</span>常见踩坑</h2>
+
+<table>
+  <thead><tr><th style="width:240px">现象</th><th>原因</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>Prompt Tuning loss 不降</td>
+        <td>用了 RANDOM 初始化</td>
+        <td>换 TEXT 初始化</td></tr>
+    <tr><td>Prefix Tuning 训中崩</td>
+        <td>没开 prefix_projection</td>
+        <td><code>prefix_projection=True</code></td></tr>
+    <tr><td>推理时输出多了奇怪开头</td>
+        <td>generate 时 prompt 没被自动去除</td>
+        <td>用 <code>PeftModel.generate</code> 而非 base_model.generate</td></tr>
+    <tr><td>attention_mask 长度对不上</td>
+        <td>自己处理 mask 时忘了加 virtual tokens 的部分</td>
+        <td>用 <code>model.prepare_inputs_for_generation</code> 自动处理</td></tr>
+    <tr><td>num_virtual_tokens=100 反而变差</td>
+        <td>过多 virtual token 抢占了真实输入的注意力预算</td>
+        <td>典型 sweet spot 是 10-30</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">9.9</span>四种 Prompt 系实现的源码锚</h2>
+
+<p>四个 prompt 系算法在 PEFT 里都是独立 tuner，差异主要在<strong>"虚拟 token 怎么变成 prompt embedding"</strong>这一步：</p>
+
+<table>
+  <thead><tr><th style="width:200px">tuner</th><th>位置</th><th>核心类 / 字段</th></tr></thead>
+  <tbody>
+    <tr><td><code>PromptTuning</code></td>            <td><code>tuners/prompt_tuning/</code></td>            <td><code>PromptTuningConfig (config.py:30)</code>；<code>PromptEmbedding</code>（直接 nn.Embedding，无 encoder）</td></tr>
+    <tr><td><code>PrefixTuning</code></td>             <td><code>tuners/prefix_tuning/</code></td>             <td><code>PrefixTuningConfig (config.py:23)</code>；<code>PrefixEncoder</code>（可选 MLP encoder）</td></tr>
+    <tr><td><code>PTuning</code></td>                 <td><code>tuners/p_tuning/</code></td>                  <td><code>PromptEncoderConfig (config.py:29)</code>；<code>PromptEncoder</code>（MLP 或 LSTM）</td></tr>
+    <tr><td><code>MultitaskPromptTuning</code></td>   <td><code>tuners/multitask_prompt_tuning/</code></td>    <td>继承 PromptTuningConfig + 多任务 init 字段（见 ch08.10）</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">9.10</span>三者的真实差异（按"动哪里"）</h2>
+
+<p>课本上说三者都是"prompt-based"，但在<strong>"prompt embedding 作用于模型哪个位置"</strong>这一点上很不同：</p>
+
+<table>
+  <thead><tr><th style="width:200px">方法</th><th>作用位置</th><th>参数量</th><th>encoder 重参数化</th></tr></thead>
+  <tbody>
+    <tr><td>Prompt Tuning</td>          <td>仅在 input embedding 前面 prepend N 个虚拟 token</td>      <td>N × hidden_size</td>                        <td>无（直接 Embedding）</td></tr>
+    <tr><td>Prefix Tuning</td>          <td>在<strong>每一层</strong>的 K/V 前面注入 N 个 prefix</td>   <td>N × num_layers × 2 × hidden_size</td>      <td>可选 MLP（<code>prefix_projection=True</code>）</td></tr>
+    <tr><td>P-Tuning (v1)</td>          <td>仅在 input embedding，但<strong>过一个 encoder</strong></td><td>N × hidden_size + encoder 参数</td>         <td>必须有（MLP / LSTM）</td></tr>
+    <tr><td>P-Tuning v2</td>            <td>≈ Prefix Tuning（生产代码统一用 Prefix Tuning 表达）</td>   <td>同 Prefix Tuning</td>                        <td>—</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">9.11</span><code>PromptEncoderReparameterizationType</code></h2>
+
+<p>P-Tuning 的 <code>encoder_reparameterization_type</code>（config.py:41–56）有两种取值：</p>
+
+<table>
+  <thead><tr><th style="width:140px">类型</th><th>实现</th><th>用</th></tr></thead>
+  <tbody>
+    <tr><td><code>"MLP"</code></td>                  <td>2 层 MLP（默认 <code>encoder_num_layers=2</code>）</td>                          <td>主流；快</td></tr>
+    <tr><td><code>"LSTM"</code></td>                 <td>双向 LSTM</td>                                                                <td>原始论文用；现在很少用，慢且效果接近 MLP</td></tr>
+  </tbody>
+</table>
+
+<p>PromptEncoder 的字段：<code>encoder_hidden_size</code>、<code>encoder_num_layers</code>、<code>encoder_dropout</code>。</p>
+
+<h2 class="section"><span class="secnum">9.12</span>这章你需要带走的</h2>
+
+<ul>
+  <li>Prompt / Prefix / P-Tuning 是<strong>不改权重的另一条路</strong>，只在输入端塞可学 token；</li>
+  <li>Prompt Tuning 只动 embedding 层；Prefix Tuning 注入每一层的 KV cache；</li>
+  <li>P-Tuning v1 = Prompt Tuning + MLP 重参数化；v2 ≈ Prefix Tuning；</li>
+  <li>Prompt Tuning 的 TEXT 初始化是<strong>必须</strong>的；Prefix Tuning 必须开 prefix_projection；</li>
+  <li>这些方法用 <code>PeftModelForXXX.forward</code>，不能绕过；</li>
+  <li>大多数场景仍然 LoRA 更优，Prompt 系真正发力在"多 adapter 共存"。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch08.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">IA³ 与其他低成本方法</div>
+  </a>
+  <a class="next" href="ch10.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">多 adapter 高级用法</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

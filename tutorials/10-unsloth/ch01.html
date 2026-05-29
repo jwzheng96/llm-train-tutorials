@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 1 章 · 项目背景与定位 · Unsloth</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Unsloth</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li class="current"><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与硬件支持矩阵</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：Colab 跑 Llama-3 8B</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：FastLanguageModel 与 patcher</a></li>
+      <li><a data-num="05" href="ch05.html">加速原理：Triton kernel 与 fused LoRA</a></li>
+      <li><a data-num="06" href="ch06.html">显存优化</a></li>
+      <li><a data-num="07" href="ch07.html">长上下文</a></li>
+      <li><a data-num="08" href="ch08.html">与 TRL / LLaMA-Factory 集成</a></li>
+      <li><a data-num="09" href="ch09.html">多 GPU：Unsloth Pro / 社区方案</a></li>
+      <li><a data-num="10" href="ch10.html">实战：4090 训中文对话模型</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误</a></li>
+      <li><a data-num="12" href="ch12.html">模型导出与 GGUF</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：Triton kernel</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">Unsloth</a>
+  <span class="sep">›</span>
+  第 1 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 01</div>
+  <h1>项目背景与定位</h1>
+  <div class="meta"><span>📌 本章基于 unslothai/unsloth · commit 1cf145c070ea （2026-05-26）。</span></div>
+</div>
+
+<h2>1.1 一句话定位</h2>
+<p>Unsloth 是兄弟二人组 Daniel &amp; Michael Han 在 2023 年底创立的、<strong>靠手写 Triton kernel 把 LoRA / QLoRA 微调做到"单卡 2-5× 加速 + 30%-70% 显存下降"的微调加速库</strong>。它不像 LLaMA-Factory 那样追求"功能全"，而是死磕一件事：<strong>让一张 4090 / 3090 / Colab T4 上的 LoRA 训练快到不像话</strong>。</p>
+<p>如果你在 Reddit 的 r/LocalLLaMA 或 HuggingFace 论坛上看过"如何在 24 GB 显存上训 Llama-3 70B LoRA"的教程，那十有八九用到了 Unsloth。</p>
+
+<h2>1.2 为什么会有 Unsloth</h2>
+<p>LoRA 论文 2021 年就发表了，HuggingFace PEFT 把它做成开箱即用大概是 2022。但到了 2023 年下半年，社区发现一个尴尬现状：</p>
+<ul>
+  <li>同样一份 LoRA 训练脚本，<strong>80% 的时间花在 attention 和 LoRA 自身的矩阵乘上</strong>；</li>
+  <li>这些算子虽然写成了 PyTorch 调 CUDA，但<strong>没有针对"LoRA 这种特殊形状"做 fused kernel</strong>——基底 $W$ 是 $4096\times4096$，LoRA 的 $A/B$ 是 $4096\times16$，反复 launch kernel 浪费很多时间；</li>
+  <li>bitsandbytes 的 4bit 反量化、cross entropy、RoPE 这些算子也都有可优化空间。</li>
+</ul>
+
+<p>Daniel Han 是 Triton 重度用户，他和弟弟一起从零写了一组 Triton kernel，把这些算子全部 fused 起来。<strong>结果是惊人的：同样 Llama-7B QLoRA 训练，Unsloth 比 HF PEFT 默认实现快 2 倍以上，显存少 30%+，并且数学上完全等价（没有掉点）。</strong></p>
+
+<p>LoRA 在数学上是给原始线性层叠加一个低秩增量：</p>
+<p>$$y = W x + \Delta W\, x,\qquad \Delta W = \tfrac{\alpha}{r}\, B A,\quad B\in\mathbb{R}^{d\times r},\;A\in\mathbb{R}^{r\times d}$$</p>
+<p>$r \ll d$，所以 $BA$ 远小于 $W$。Unsloth 的核心 trick 就是把 $Wx$、$BAx$、激活、量化反量化、RoPE 这些步骤<strong>融成一个 Triton kernel</strong>，省掉中间的内存读写。</p>
+
+<h2>1.3 它和 PEFT / TRL / LLaMA-Factory 是什么关系</h2>
+<p>Unsloth <strong>不是替代品，而是加速插件</strong>：</p>
+
+<table>
+  <thead><tr><th style="width:230px">项目</th><th>你用 Unsloth 之后</th></tr></thead>
+  <tbody>
+    <tr><td>HuggingFace PEFT</td><td>仍然在用，但 LoRA 前后向走 Unsloth</td></tr>
+    <tr><td>HuggingFace TRL（SFTTrainer/DPOTrainer）</td><td>仍然用，模型 init 时换成 <code>FastLanguageModel.from_pretrained</code></td></tr>
+    <tr><td>LLaMA-Factory</td><td>配置文件里加 <code>use_unsloth: true</code> 即可</td></tr>
+    <tr><td>Axolotl</td><td>类似，YAML 里指定 unsloth adapter</td></tr>
+    <tr><td>transformers</td><td>仍然用，但 forward 被 patch</td></tr>
+  </tbody>
+</table>
+
+<p>Unsloth 实现的方式是<strong>对 HF 模型做 monkey patch</strong>：在你的模型加载完之后，把 <code>LlamaDecoderLayer.forward</code>、<code>F.cross_entropy</code>、<code>rotary_emb</code> 这些关键函数替换成 Unsloth 的 Triton 版本。<strong>对你的训练循环来说几乎透明。</strong></p>
+
+<h2>1.4 设计哲学：单卡为王 + 数学正确性</h2>
+<ul>
+  <li><strong>死磕单卡场景</strong>。开源版本（Unsloth OSS）支持单 GPU；多 GPU 需要付费的 Unsloth Pro。这是它的商业模式，对开源社区来说<strong>单卡场景就已经够用</strong>——大量个人开发者、初创公司都是单卡或 2 卡环境。</li>
+  <li><strong>数学等价</strong>。所有 kernel 都有对比测试，确保和原版 PyTorch 在数值上是相同的（FP32 reference），不会出现"快但精度掉了"的情况。</li>
+  <li><strong>不动训练算法</strong>。你想训 SFT 就用 TRL SFTTrainer，DPO 就用 DPOTrainer，Unsloth 不发明新算法，只让你跑得更快。</li>
+  <li><strong>Notebook 优先体验</strong>。所有官方 example 都是 Colab notebook，让"打开浏览器就能微调 Llama-3"成为可能。</li>
+</ul>
+
+<p>代价：<strong>多卡场景下开源版能力有限</strong>；<strong>对 PyTorch / transformers 版本敏感</strong>，因为 monkey patch 依赖具体类的 forward 签名；<strong>Triton kernel 调试比 PyTorch 难</strong>，遇到 kernel 错误对新手不友好。</p>
+
+<h2>1.5 它适合用来做什么、不适合做什么</h2>
+
+<table>
+  <thead><tr><th style="width:90px">判断</th><th>典型场景</th></tr></thead>
+  <tbody>
+    <tr><td><strong>✅ 适合</strong></td><td>单卡（4090 / 3090 / A100）做 7B-70B LoRA / QLoRA 微调</td></tr>
+    <tr><td></td><td>Colab、Kaggle 等免费 / 低成本 GPU 平台</td></tr>
+    <tr><td></td><td>想"用同样硬件训更长上下文"的人</td></tr>
+    <tr><td></td><td>个人开发者、初创团队做 PoC</td></tr>
+    <tr><td><strong>❌ 不适合</strong></td><td>多机多卡千亿模型预训练</td></tr>
+    <tr><td></td><td>想自己控制每一行训练代码的人（monkey patch 会让调试稍复杂）</td></tr>
+    <tr><td></td><td>模型架构非常特殊不在 Unsloth 适配列表内的</td></tr>
+  </tbody>
+</table>
+
+<h2>1.6 本书将怎么带你走完这趟旅程</h2>
+<p>Unsloth 的特殊之处在于"看不见的加速"，本书除了实战还会专门讲原理：</p>
+<ul>
+  <li><strong>第 2-3 章</strong>装好环境、跑通官方 Colab；</li>
+  <li><strong>第 4 章</strong>讲清楚 <code>FastLanguageModel.from_pretrained</code> 背后发生的 patch 流程；</li>
+  <li><strong>第 5 章</strong>是本书的"硬核章"：拆解 Unsloth 的 Triton kernel 怎么实现 fused LoRA / RoPE / cross-entropy；</li>
+  <li><strong>第 6-7 章</strong>讲显存优化与长上下文支持；</li>
+  <li><strong>第 8-9 章</strong>怎么把 Unsloth 嵌进 TRL / LLaMA-Factory / 多 GPU 方案；</li>
+  <li><strong>第 10 章</strong>完整实战：4090 上训中文对话模型；</li>
+  <li><strong>第 11 章</strong>踩坑（Triton 版本不兼容、Flash-Attention 冲突等）；</li>
+  <li><strong>第 12 章</strong>导出 GGUF / merge 后量化部署；</li>
+  <li><strong>第 13 章</strong>给一份"Triton kernel 文件地图"，方便你自己看源码学 Triton。</li>
+</ul>
+
+<p>读完之后你应该能：在单卡上把任何主流 7B-70B 模型微调跑到当前最快，并且理解 Unsloth 内部的加速来自哪里。</p>
+
+<div class="chapter-foot">
+  <a class="prev" href="index.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">本书目录</div>
+  </a>
+  <span></span>
+</div>
+</main>
+</div>
+</body>
+</html>

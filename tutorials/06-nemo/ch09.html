@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 9 章 · 多模态 · NeMo</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">NeMo</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装：Docker 是首选</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手</a></li>
+    <li><a data-num="04" href="ch04.html">NeMo Megatron 与 Megatron-Core</a></li>
+    <li><a data-num="05" href="ch05.html">Hydra 配置系统</a></li>
+    <li><a data-num="06" href="ch06.html">数据准备</a></li>
+    <li><a data-num="07" href="ch07.html">PEFT in NeMo</a></li>
+    <li><a data-num="08" href="ch08.html">NeMo Aligner</a></li>
+    <li class="current"><a data-num="09" href="ch09.html">多模态</a></li>
+    <li><a data-num="10" href="ch10.html">TensorRT-LLM 集成</a></li>
+    <li><a data-num="11" href="ch11.html">调试与调优</a></li>
+    <li><a data-num="12" href="ch12.html">Checkpoint 转换</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">NeMo</a><span class="sep">›</span>第 9 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 09</div>
+  <h1>多模态：NeVA / SpeechLLM / 视觉与语音</h1>
+  <div class="meta"><span>📌 commit <code>2ea3e0f</code></span><span>NeMo 真正的护城河</span></div>
+</div>
+
+<p class="lead">NeMo 是当前主流训练框架里<strong>多模态覆盖最全</strong>的——除了 LLM，还包括 ASR、TTS、视觉、语音 LLM。本章蜻蜓点水带一下这一面。</p>
+
+<h2 class="section"><span class="secnum">9.1</span>NeMo 多模态全家谱</h2>
+
+<table>
+  <thead><tr><th>模态</th><th>子模块</th><th>典型任务</th></tr></thead>
+  <tbody>
+    <tr><td>文本 LLM</td><td><code>collections.llm</code></td><td>GPT / Llama 训练</td></tr>
+    <tr><td>视觉 LLM</td><td><code>collections.vlm</code></td><td>NeVA / LLaVA-style</td></tr>
+    <tr><td>语音 LLM</td><td><code>collections.speechlm</code></td><td>SALM / BESTOW</td></tr>
+    <tr><td>ASR</td><td><code>collections.asr</code></td><td>Conformer / Parakeet / Canary</td></tr>
+    <tr><td>TTS</td><td><code>collections.tts</code></td><td>FastPitch / Mixer-TTS / VITS</td></tr>
+    <tr><td>多模态扩散</td><td><code>collections.multimodal</code></td><td>Stable Diffusion / DiT / Sora-style</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">9.2</span>NeVA：NVIDIA 自家的视觉 LLM</h2>
+
+<p>NeVA = NeMo Vision-and-language Assistant，是 LLaVA 架构的 NVIDIA 实现，特点是用 Megatron-Core 训练，扩展性比 LLaVA 原版好。</p>
+
+<h3>架构</h3>
+
+<pre><code>┌──────────────┐         ┌──────────────┐
+│  Vision      │         │   LLM        │
+│  Encoder     │ ───▶    │ (e.g. Llama) │
+│ (CLIP/SigLIP)│ MLP     │              │
+└──────────────┘ proj    └──────────────┘
+       │                         │
+       └──── image tokens + text tokens ────▶ output</code></pre>
+
+<h3>训两阶段</h3>
+
+<ol>
+  <li><strong>Pre-training</strong>：冻结 LLM 和 vision encoder，只训 MLP projector；</li>
+  <li><strong>Instruction tuning</strong>：解冻 LLM，全模型训。</li>
+</ol>
+
+<pre><code>python examples/multimodal/multimodal_llm/neva/neva_pretrain.py \
+    --config-path conf --config-name llava_v1_5_7b
+python examples/multimodal/multimodal_llm/neva/neva_finetune.py \
+    --config-path conf --config-name llava_v1_5_7b_finetune</code></pre>
+
+<h2 class="section"><span class="secnum">9.3</span>SpeechLLM：语音版 LLM</h2>
+
+<p>把 ASR encoder 的输出当 token 喂给 LLM，让 LLM 直接听语音回答。NeMo 提供两个变体：</p>
+
+<ul>
+  <li><strong>SALM</strong>（Speech-Augmented Language Model）：ASR encoder + LLM；</li>
+  <li><strong>BESTOW</strong>：cross-attention 风格融合，效果更好。</li>
+</ul>
+
+<pre><code>python examples/multimodal/speech_llm/modular_audio_gpt_train.py \
+    --config-name modular_audio_gpt_config \
+    model.pretrained_audio_model=stt_en_fastconformer_transducer_large \
+    model.pretrained_llm_model=./llama3_8b.nemo</code></pre>
+
+<h2 class="section"><span class="secnum">9.4</span>ASR：Conformer 和后续</h2>
+
+<p>NeMo ASR 是这个领域的事实标准之一，2020 后多次 SOTA。模型谱系：</p>
+
+<ul>
+  <li><strong>Conformer-CTC / Transducer</strong>：标准 ASR 模型；</li>
+  <li><strong>Parakeet</strong>：2024 NVIDIA 自家 ASR，效果接近 Whisper；</li>
+  <li><strong>Canary</strong>：多语言 ASR + 翻译，1B 参数；</li>
+  <li><strong>FastConformer</strong>：训练快 3-4×。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">9.5</span>TTS</h2>
+
+<p>主要模型：</p>
+<ul>
+  <li><strong>FastPitch</strong>：非自回归 TTS，快；</li>
+  <li><strong>VITS</strong>：高质量自回归 TTS；</li>
+  <li><strong>Mixer-TTS</strong>：轻量级；</li>
+  <li><strong>RAD-TTS</strong>：研究用，神经声学模型。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">9.6</span>本书后续章节不深入多模态</h2>
+
+<p>多模态每个分支都能单独写一本书，本章只做总览。重点章节安排：</p>
+<ul>
+  <li>视觉 LLM 想深入 → 看 NeMo docs/multimodal/；</li>
+  <li>ASR/TTS 想深入 → 看 NeMo docs/asr/ 和 docs/tts/；</li>
+  <li>本书后续 ch10-ch13 继续聚焦 LLM 训练栈。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">9.7</span>SALM：当前 NeMo 仓库里真实的多模态 LLM</h2>
+
+<p>本书第 1 章提到 NeMo 2.x 仓库现在专注语音 + 语音 LLM。<strong>真正能跑、有完整代码的多模态模型</strong>是 SALM（Speech-Audio-Language Model）。源码位置：</p>
+
+<table>
+  <thead><tr><th style="width:300px">文件</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>nemo/collections/speechlm2/models/salm.py</code></td>          <td>SALM 主类（Lightning + HFHubMixin）</td></tr>
+    <tr><td><code>nemo/collections/speechlm2/models/salm_automodel.py:45</code></td><td><code>SALMAutomodel</code>：FSDP2/DTensor 版本</td></tr>
+    <tr><td><code>nemo/collections/speechlm2/models/salm_asr_decoder.py</code></td><td>专门给 ASR 任务用的 decoder</td></tr>
+    <tr><td><code>nemo/collections/speechlm2/data/salm_dataset.py</code></td>     <td>音频-文本配对数据集</td></tr>
+    <tr><td><code>nemo/collections/speechlm2/parts/automodel_lora.py:27</code></td><td><code>make_peft_config()</code>：装 LoRA</td></tr>
+    <tr><td><code>nemo/collections/speechlm2/parts/optim_setup.py</code></td>     <td>configure_optimizers 实现</td></tr>
+    <tr><td><code>examples/speechlm2/salm_train.py:28</code></td>                 <td>训练入口（<code>@hydra_runner</code>）</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">9.8</span>SALM 架构：encoder + adapter + LLM</h2>
+
+<p>看 <code>salm.py</code> 的 <code>configure_model()</code>，组装方式：</p>
+
+<ol>
+  <li><strong>Speech encoder</strong>：默认 NVIDIA Canary / Parakeet（<code>parts/pretrained.py:setup_speech_encoder()</code>）；</li>
+  <li><strong>Adapter</strong>：把 encoder 的 hidden 投到 LLM hidden 维（小 MLP / Q-Former / 简单 Linear 都可配）；</li>
+  <li><strong>LLM 主体</strong>：可加载任意 HF causal LM（Llama / Nemotron / Qwen），<code>load_pretrained_hf()</code>；</li>
+  <li><strong>训练目标</strong>：standard CE（next-token），可选 auxiliary loss；</li>
+  <li><strong>推理</strong>：<code>generate()</code> 调 HF 的 <code>generate_ids</code>。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">9.9</span>FSDP2 + DTensor（不用 Megatron 的多卡训练）</h2>
+
+<p>NeMo 2.x 在语音模型这条线<strong>不依赖 Megatron-Core</strong>，纯 PyTorch FSDP2 + DTensor。看 <code>parts/parallel.py</code>：参数分片到所有 rank，forward all-gather，backward reduce-scatter，显存接近 ZeRO-3。<code>_embed_tokens()</code>（<code>salm_automodel.py:91</code>）等基础算子用 DTensor 自动处理切片 + 集合通信。启动：<code>torchrun --nproc_per_node=8 examples/speechlm2/salm_train.py</code>。SLURM / K8s 用 <code>nemo-run</code> 包装 sbatch。</p>
+
+<h2 class="section"><span class="secnum">9.10</span>语音子模块速览</h2>
+
+<table>
+  <thead><tr><th style="width:240px">collection</th><th>代表模型 / 模块</th></tr></thead>
+  <tbody>
+    <tr><td><code>nemo/collections/asr/</code></td>        <td>Canary / Parakeet / Citrinet / Conformer-CTC</td></tr>
+    <tr><td><code>nemo/collections/tts/</code></td>        <td>FastPitch / HiFi-GAN / VITS</td></tr>
+    <tr><td><code>nemo/collections/audio/</code></td>      <td>audio-to-audio（去噪 / 增强 / 分离）</td></tr>
+    <tr><td><code>nemo/collections/speechlm2/</code></td>  <td>★ SALM 多模态 LLM + Duplex（S2S 双向）</td></tr>
+    <tr><td><code>nemo/agents/voice_agent/</code></td>     <td>2026 新 Voice Agent（streaming STT+LLM+TTS）</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">9.11</span>这章你需要带走的</h2>
+<ul>
+  <li>NeMo 多模态覆盖：<strong>VLM + SpeechLLM + ASR + TTS + 多模态扩散</strong>；</li>
+  <li>NeVA = LLaVA 的 NeMo 实现，两阶段训练（projector → 全模型）；</li>
+  <li>SpeechLLM 把 ASR encoder 输出当 token 给 LLM；</li>
+  <li>ASR / TTS 是 NeMo 老牌强项，Parakeet / Canary 是 2024 sota。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch08.html"><div class="direction">← 上一章</div><div class="title">NeMo Aligner</div></a>
+  <a class="next" href="ch10.html"><div class="direction">下一章 →</div><div class="title">TensorRT-LLM 集成</div></a>
+</div>
+</main></div></body></html>

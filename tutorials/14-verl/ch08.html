@@ -1,0 +1,401 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 8 章 · Hydra 配置 · verl</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">verl</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：单机 GRPO 例子</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：Controller / WorkerGro…</a></li>
+      <li><a data-num="05" href="ch05.html">HybridFlow 架构详解</a></li>
+      <li><a data-num="06" href="ch06.html">训练后端：FSDP / Megatron 两条路</a></li>
+      <li><a data-num="07" href="ch07.html">采样后端：vLLM / SGLang / Tensor…</a></li>
+      <li class="current"><a data-num="08" href="ch08.html">配置系统：Hydra YAML</a></li>
+      <li><a data-num="09" href="ch09.html">算法：PPO / GRPO / DAPO 及变体</a></li>
+      <li><a data-num="10" href="ch10.html">自定义算法与 reward</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与性能调优</a></li>
+      <li><a data-num="12" href="ch12.html">案例：长思考链 GRPO（R1 风格）</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：调用栈与文件地图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">verl</a>
+  <span class="sep">›</span>
+  第 8 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 08</div>
+  <h1>配置系统：Hydra YAML</h1>
+  <div class="meta"><span>📌 本章源码引用基于 verl/trainer/config/ · commit 9c38b8bb1876 。Hydra 文档： hydra.cc 。</span></div>
+</div>
+
+<h2>8.1 为什么 verl 用 Hydra</h2>
+
+<p>verl 一份训练 config 有几百个字段，分散在 actor / critic / rollout / data / algorithm 等 10+ 个子组件。<strong>Hydra 解决"把若干 YAML 文件按层级组合"的问题</strong>：</p>
+
+<ul>
+  <li>每个组件一份独立 YAML（actor 一份、critic 一份、rollout 一份、...）；</li>
+  <li>顶层 YAML 用 <code>defaults:</code> 节把它们组装起来；</li>
+  <li>命令行 override 任何字段：<code>actor_rollout_ref.actor.optim.lr=1e-6</code>。</li>
+</ul>
+
+<h2>8.2 配置目录长什么样</h2>
+
+<pre><code>verl/trainer/config/
+├── ppo_trainer.yaml          ← 顶层，组合所有子组件
+├── _generated_ppo_trainer.yaml          ← Hydra 渲染后的扁平产物
+├── _generated_ppo_megatron_trainer.yaml ← Megatron 后端的渲染产物
+├── _generated_ppo_torchtitan_trainer.yaml
+├── _generated_ppo_veomni_trainer.yaml
+├── actor/                    ← actor 子组件，按后端分文件
+│   ├── dp_actor.yaml         ← FSDP actor
+│   ├── megatron_actor.yaml   ← Megatron actor
+│   └── ...
+├── critic/                   ← critic 子组件
+├── data/                     ← 数据 pipeline 配置
+│   └── legacy_data.yaml
+├── algorithm/                ← 算法字段（GAE / GRPO / KL）
+├── engine/                   ← 训练后端通用字段
+├── distillation/             ← 蒸馏配置
+├── evaluation.yaml           ← 评测配置
+└── legacy_reward_impl.yaml   ← reward 配置</code></pre>
+
+<h2>8.3 顶层 <code>ppo_trainer.yaml</code> 的 defaults 段</h2>
+
+<p>从源码 <code>verl/trainer/config/ppo_trainer.yaml</code> 摘出来：</p>
+
+<pre><code>defaults:
+
+  - model_engine: dp                                              # 默认走 FSDP 风格
+  - actor@actor_rollout_ref.actor: ${model_engine}_actor          # = dp_actor / megatron_actor
+  - data@data: legacy_data
+  - ref@actor_rollout_ref.ref: ${model_engine}_ref
+  - rollout@actor_rollout_ref.rollout: rollout
+  - model@actor_rollout_ref.model: hf_model
+  - critic@critic: ${model_engine}_critic
+  - model@critic.model: hf_model
+  - legacy_reward_impl
+  - reward@reward: reward
+  - algorithm@algorithm.rollout_correction: rollout_correction
+  - distillation@distillation: distillation
+  - _self_</code></pre>
+
+<p>这段读法：</p>
+
+<table>
+  <thead><tr><th style="width:300px">语法</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>- model_engine: dp</code></td>                  <td>定义变量 <code>model_engine</code> 默认值 = "dp"</td></tr>
+    <tr><td><code>- actor@actor_rollout_ref.actor: ${model_engine}_actor</code></td><td>把 <code>actor/${model_engine}_actor.yaml</code> 装载到 <code>actor_rollout_ref.actor</code> 这一层级</td></tr>
+    <tr><td><code>${model_engine}</code></td>                     <td>变量插值；命令行改 <code>model_engine</code> 就会切到对应文件</td></tr>
+    <tr><td><code>- _self_</code></td>                            <td>当前 YAML 的字段覆盖前面所有 default</td></tr>
+  </tbody>
+</table>
+
+<h2>8.4 命令行 override 全套语法</h2>
+
+<table>
+  <thead><tr><th style="width:300px">语法</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>data.train_files=/path/to/train.parquet</code></td>     <td>设置字段</td></tr>
+    <tr><td><code>actor_rollout_ref.actor.optim.lr=1e-6</code></td>       <td>深层字段</td></tr>
+    <tr><td><code>+data.new_field=42</code></td>                         <td>新增不存在的字段</td></tr>
+    <tr><td><code>~data.train_files</code></td>                         <td>删除字段</td></tr>
+    <tr><td><code>trainer.logger=[wandb,tensorboard]</code></td>        <td>列表值</td></tr>
+    <tr><td><code>algorithm.adv_estimator=grpo</code></td>              <td>切换算法（见第 9 章）</td></tr>
+    <tr><td><code>model_engine=megatron</code></td>                    <td>整组切换到 Megatron 后端</td></tr>
+  </tbody>
+</table>
+
+<h2>8.5 几个最常被改的字段速查</h2>
+
+<h3>数据 & batch</h3>
+<table>
+  <thead><tr><th style="width:300px">字段</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>data.train_files</code></td>                            <td>训练数据 parquet 路径</td></tr>
+    <tr><td><code>data.val_files</code></td>                              <td>验证集</td></tr>
+    <tr><td><code>data.train_batch_size</code></td>                      <td>每次 rollout 的 prompt 数</td></tr>
+    <tr><td><code>data.max_prompt_length</code></td>                     <td>prompt 截断长度</td></tr>
+    <tr><td><code>data.max_response_length</code></td>                   <td>response 生成长度上限</td></tr>
+    <tr><td><code>data.filter_overlong_prompts</code></td>               <td>过长 prompt 是否丢</td></tr>
+    <tr><td><code>data.truncation</code></td>                            <td><code>error / left / right</code></td></tr>
+  </tbody>
+</table>
+
+<h3>actor</h3>
+<table>
+  <thead><tr><th style="width:300px">字段</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>actor_rollout_ref.actor.optim.lr</code></td>              <td>学习率，PPO/GRPO 通常 1e-6 ~ 5e-7</td></tr>
+    <tr><td><code>actor_rollout_ref.actor.ppo_mini_batch_size</code></td>   <td>训练 actor 的 mini batch</td></tr>
+    <tr><td><code>actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu</code></td><td>单卡 micro batch</td></tr>
+    <tr><td><code>actor_rollout_ref.actor.ppo_epochs</code></td>           <td>每批 PPO 迭代轮数</td></tr>
+    <tr><td><code>actor_rollout_ref.actor.use_kl_loss</code></td>           <td>是否在 loss 里加 KL 项</td></tr>
+    <tr><td><code>actor_rollout_ref.actor.kl_loss_coef</code></td>          <td>KL 系数</td></tr>
+    <tr><td><code>actor_rollout_ref.actor.entropy_coef</code></td>          <td>熵奖励系数</td></tr>
+    <tr><td><code>actor_rollout_ref.actor.clip_ratio</code></td>            <td>PPO clip 阈值，默认 0.2</td></tr>
+  </tbody>
+</table>
+
+<h3>算法</h3>
+<table>
+  <thead><tr><th style="width:300px">字段</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>algorithm.adv_estimator</code></td>      <td><code>gae / grpo / reinforce_plus_plus / dapo</code></td></tr>
+    <tr><td><code>algorithm.gamma</code></td>              <td>折扣因子</td></tr>
+    <tr><td><code>algorithm.lam</code></td>                <td>GAE λ</td></tr>
+    <tr><td><code>algorithm.use_kl_in_reward</code></td>   <td>是否把 KL 加到 reward（vs 加到 loss）</td></tr>
+    <tr><td><code>algorithm.kl_penalty</code></td>         <td><code>kl / abs / mse / low_var_kl / full</code></td></tr>
+    <tr><td><code>algorithm.norm_adv_by_std_in_grpo</code></td><td>GRPO 是否用 std 归一</td></tr>
+  </tbody>
+</table>
+
+<h3>训练器</h3>
+<table>
+  <thead><tr><th style="width:300px">字段</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>trainer.project_name</code></td>          <td>WandB / TB 项目名</td></tr>
+    <tr><td><code>trainer.experiment_name</code></td>       <td>实验名</td></tr>
+    <tr><td><code>trainer.total_epochs</code></td>          <td>总训练轮数</td></tr>
+    <tr><td><code>trainer.save_freq</code></td>             <td>多少 step 保存一次</td></tr>
+    <tr><td><code>trainer.test_freq</code></td>             <td>多少 step 跑一次验证</td></tr>
+    <tr><td><code>trainer.logger</code></td>                <td><code>[wandb] / [tensorboard] / [console]</code></td></tr>
+    <tr><td><code>trainer.n_gpus_per_node</code></td>       <td>每节点 GPU 数</td></tr>
+    <tr><td><code>trainer.nnodes</code></td>                <td>节点数</td></tr>
+    <tr><td><code>trainer.default_local_dir</code></td>     <td>checkpoint 保存目录</td></tr>
+  </tbody>
+</table>
+
+<h2>8.6 字段查不到怎么办</h2>
+
+<ol>
+  <li>从 <code>_generated_ppo_trainer.yaml</code>（Hydra 渲染产物）grep：所有"扁平"字段名都在这里；</li>
+  <li>找不到 → 在 <code>verl/trainer/config/*/*.yaml</code> 里 grep；</li>
+  <li>还是找不到 → 看 <code>verl/trainer/config/config.py</code>（dataclass 定义）；</li>
+  <li>都没有 → 拼错了，<strong>Hydra 默认会 silently 忽略未知字段</strong>，要打开 <code>strict</code> 模式：
+    <pre><code>HYDRA_FULL_ERROR=1 python -m verl.trainer.main_ppo ...</code></pre>
+  </li>
+</ol>
+
+<h2>8.7 写自己的 YAML 而不是命令行长串</h2>
+
+<p>命令行越来越长时，把 override 抽成一份 <code>my_config.yaml</code>：</p>
+
+<pre><code># my_config.yaml
+defaults:
+  - ppo_trainer        # 继承 verl 默认
+  - _self_
+
+data:
+  train_files: ${oc.env:HOME}/data/gsm8k/train.parquet
+  val_files: ${oc.env:HOME}/data/gsm8k/test.parquet
+  max_response_length: 4096
+
+actor_rollout_ref:
+  model:
+    path: Qwen/Qwen3-4B
+  actor:
+    optim:
+      lr: 1.0e-6
+    ppo_mini_batch_size: 256
+  rollout:
+    n: 8
+    temperature: 1.0
+
+algorithm:
+  adv_estimator: grpo
+
+trainer:
+  project_name: my_grpo
+  experiment_name: qwen3_4b_gsm8k
+  total_epochs: 10</code></pre>
+
+<p>启动：</p>
+
+<pre><code>python -m verl.trainer.main_ppo \
+  --config-path . --config-name my_config</code></pre>
+
+<h2>8.8 多机配置的 Hydra 风格</h2>
+
+<pre><code>trainer.nnodes=2 \
+trainer.n_gpus_per_node=8 \
++ray_init.address=10.0.0.1:6379          # ★ 加号表示新增字段</code></pre>
+
+<h2>8.9 Hydra 调试技巧</h2>
+
+<table>
+  <thead><tr><th>命令</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>HYDRA_FULL_ERROR=1 python -m verl.trainer.main_ppo ...</code></td><td>完整堆栈</td></tr>
+    <tr><td><code>python -m verl.trainer.main_ppo --help</code></td>                  <td>看顶层选项</td></tr>
+    <tr><td><code>python -m verl.trainer.main_ppo --cfg job</code></td>               <td>打印最终生效的扁平 config（不会真跑训练）</td></tr>
+    <tr><td><code>python -m verl.trainer.main_ppo --info</code></td>                  <td>看 Hydra 解析结果</td></tr>
+  </tbody>
+</table>
+
+<p><code>--cfg job</code> 是<strong>调试 Hydra 最有用的开关</strong>——所有 override 后的字段一目了然。</p>
+
+<h2>8.10 <code>ppo_trainer.yaml</code> 的 defaults 组合顺序</h2>
+
+<p>verl 的顶层 config 文件是 <code>verl/trainer/config/ppo_trainer.yaml</code>，开头那段 <code>defaults:</code>（line 8–47）就是 Hydra 的合成总账。读源码定位字段时这块必须先看：</p>
+
+<pre><code># ppo_trainer.yaml 节选
+defaults:
+  - model_engine: dp                       # actor / critic / ref 默认走 dp（→ FSDP）
+  - actor:        dp_actor                 # → trainer/config/actor/dp_actor.yaml
+  - critic:       dp_critic                # → critic/dp_critic.yaml
+  - ref:          dp_ref                   # → ref/dp_ref.yaml
+  - rollout:      vllm                     # → rollout/vllm.yaml
+  - reward_model: ~                        # 默认无神经 reward
+  - distillation: ~                        # 默认无在线蒸馏
+  - reward_correction: ~                   # 默认无 rollout correction
+  - data:         default
+  - trainer:      default
+  - algorithm:    default
+  - hydra:        default
+  - _self_                                 # ★ 当前文件覆盖所有 defaults</code></pre>
+
+<p>两个值得知道的细节：</p>
+
+<ul>
+  <li><code>_self_</code> 在最后 = 本文件里的字段优先级最高，default 段先 merge 完再被本文件覆盖；</li>
+  <li><code>~</code> = "不加载这一组"——所以默认情况下没有 reward_model / distillation；要启用就在命令行 <code>reward_model=naive</code> 这样切到一个具体 yaml。</li>
+</ul>
+
+<h2>8.11 <code>algorithm</code> 段全字段</h2>
+
+<p>RL 算法的字段几乎全在 <code>algorithm</code> 这一组里。verl 把它落到 <code>verl/trainer/config/algorithm.py</code> 的 <code>AlgoConfig</code> dataclass，下表是最常碰的：</p>
+
+<table>
+  <thead><tr><th style="width:260px">字段</th><th>含义 / 取值</th></tr></thead>
+  <tbody>
+    <tr><td><code>adv_estimator</code></td>          <td>"gae" / "grpo" / "rloo" / "reinforce_plus_plus" / "remax" / "opo" / "gdpo" / "grpo_passk" / "gpg" / "rloo_vectorized" / "grpo_vectorized" / "optimal_token_baseline" / "tir_optimal_token_baseline"（详见 ch09）</td></tr>
+    <tr><td><code>gamma</code></td>                   <td>折扣（GAE / R++）</td></tr>
+    <tr><td><code>lam</code></td>                     <td>GAE λ</td></tr>
+    <tr><td><code>use_kl_in_reward</code></td>       <td>KL 加到 reward 上做 token-level shaping（默认 False）</td></tr>
+    <tr><td><code>kl_penalty</code></td>             <td>"kl" / "abs" / "mse" / "low_var_kl" / "full"</td></tr>
+    <tr><td><code>kl_ctrl.type</code></td>           <td>"fixed" / "adaptive"</td></tr>
+    <tr><td><code>kl_ctrl.kl_coef</code></td>        <td>固定时的 β</td></tr>
+    <tr><td><code>kl_ctrl.target_kl</code></td>      <td>adaptive 时的目标 KL</td></tr>
+    <tr><td><code>norm_adv_by_std_in_grpo</code></td><td>True = GRPO；False = Dr.GRPO（不除 std）</td></tr>
+    <tr><td><code>use_pf_ppo</code></td>             <td>ICML25 Priority Filtering PPO</td></tr>
+    <tr><td><code>filter_groups</code></td>          <td>DAPO 风格 group-level 过滤（去掉无信号 group）</td></tr>
+    <tr><td><code>rollout_correction</code></td>     <td>off-policy IS / RS 矫正子段</td></tr>
+    <tr><td><code>gdpo_reward_keys</code></td>       <td>GDPO 时各维度 reward 的 key 列表</td></tr>
+    <tr><td><code>gdpo_reward_weights</code></td>    <td>多维 reward 的聚合权重</td></tr>
+    <tr><td><code>transfer_queue</code></td>         <td>非 None 即启用 TransferQueue 异步数据通道</td></tr>
+  </tbody>
+</table>
+
+<h2>8.12 <code>PolicyLossConfig</code>：actor 段最难懂的字段</h2>
+
+<p>PPO loss 不是只有一种——<code>actor.policy_loss</code> 子段（来自 <code>workers/config/actor.py:78</code> 的 <code>PolicyLossConfig</code>）选择具体公式：</p>
+
+<table>
+  <thead><tr><th style="width:200px"><code>policy_loss.mode</code></th><th>背后函数</th><th>典型场景</th></tr></thead>
+  <tbody>
+    <tr><td><code>vanilla</code>（默认）</td>     <td><code>compute_policy_loss_vanilla()</code></td>      <td>经典 PPO clip，绝大多数情况</td></tr>
+    <tr><td><code>clip-cov</code></td>             <td><code>compute_policy_loss_clip_cov()</code></td>     <td>token 重要性加权 clip</td></tr>
+    <tr><td><code>kl-cov</code></td>                <td><code>compute_policy_loss_kl_cov()</code></td>       <td>KL 协方差正则</td></tr>
+    <tr><td><code>gspo</code></td>                  <td><code>compute_policy_loss_gspo()</code></td>          <td>序列级 IS × token-level ratio（2025-11）</td></tr>
+    <tr><td><code>sapo</code></td>                  <td><code>compute_policy_loss_sapo()</code></td>          <td>sigmoid soft-clip（2025-11）</td></tr>
+    <tr><td><code>gpg</code></td>                   <td><code>compute_policy_loss_gpg()</code></td>           <td>group policy gradient</td></tr>
+    <tr><td><code>cispo</code></td>                 <td><code>compute_policy_loss_cispo()</code></td>         <td>clipped IS PPO（rollout IS 矫正）</td></tr>
+    <tr><td><code>geo_mean</code></td>              <td><code>compute_policy_loss_geo_mean()</code></td>      <td>序列长度归一的几何均值，数值稳定</td></tr>
+    <tr><td><code>dppo_tv</code> / <code>dppo_kl</code></td><td><code>compute_policy_loss_dppo_*()</code></td><td>DPPO 双策略约束</td></tr>
+    <tr><td><code>bypass_mode</code></td>           <td><code>compute_policy_loss_bypass_mode()</code></td>   <td>off-policy 矫正路径（搭 rollout_correction）</td></tr>
+  </tbody>
+</table>
+
+<p>所有函数都在 <code>verl/trainer/ppo/core_algos.py</code>，通过 <code>POLICY_LOSS_REGISTRY</code> + <code>@register_policy_loss(name)</code> 注册。ch09.10–9.12 会展开公式细节。</p>
+
+<h2>8.13 <code>RolloutCorrectionConfig</code>：off-policy 矫正预设</h2>
+
+<p>2025-11 加入的 rollout correction 是为了应对"rollout 完后训练阶段策略已经变了"的 off-policy 情况。配置在 <code>algorithm.rollout_correction</code>：</p>
+
+<table>
+  <thead><tr><th style="width:240px">字段</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>bypass_mode</code></td>          <td>True = 用 rollout 的 logprob 当 old_logprob（2 策略）；False = 重新算 old_logprob（3 策略）</td></tr>
+    <tr><td><code>rollout_is</code></td>           <td>"token" / "sequence" —— 重要性采样粒度</td></tr>
+    <tr><td><code>rollout_rs</code></td>           <td>"token_k1/k2/k3" / "seq_*_k1/k2/k3" —— 拒绝采样阈值</td></tr>
+  </tbody>
+</table>
+
+<p>仓库给了几个开箱预设（函数式调用而非 YAML 一行字段）：</p>
+
+<table>
+  <thead><tr><th style="width:280px">预设</th><th>组合</th></tr></thead>
+  <tbody>
+    <tr><td><code>decoupled_token_is()</code></td>      <td>3-策略 + token-IS</td></tr>
+    <tr><td><code>decoupled_seq_is()</code></td>        <td>3-策略 + sequence-IS</td></tr>
+    <tr><td><code>bypass_ppo_clip_geo_rs()</code></td>  <td>2-策略 + PPO clip + 几何 RS</td></tr>
+  </tbody>
+</table>
+
+<p>不熟时先用 <code>bypass_mode=False</code> 跑同步路径（默认），<strong>等观察到 IS ratio 显著偏离 1 再开矫正</strong>。</p>
+
+<h2>8.14 <code>EngineConfig</code> / <code>EngineRouterReplayConfig</code> 速览</h2>
+
+<p>这两组字段在 ch06 已经讲过实现——这里给 YAML 写法快查：</p>
+
+<pre><code>actor_rollout_ref:
+  actor:
+    strategy: fsdp                # or megatron / torchtitan / veomni / automodel / mindspeed
+    use_dynamic_bsz: true
+    max_token_len_per_gpu: 16384
+    infer_max_token_len_per_gpu: 16384
+    param_offload: false
+    optimizer_offload: false
+    grad_offload: false
+    router_replay:
+      mode: "R2"                  # disabled / R2 / R3（MoE 用）</code></pre>
+
+<h2>8.15 这章你需要带走什么</h2>
+
+<ul>
+  <li>知道 verl config 是 Hydra 组件式组装，<code>_self_</code> 决定优先级；</li>
+  <li>能用命令行 override 任何深层字段；</li>
+  <li>会用 <code>--cfg job</code> 看最终生效的 config；</li>
+  <li>能写自己的 <code>my_config.yaml</code> 取代长 bash 脚本；</li>
+  <li>记得 <code>+</code> 新增、<code>~</code> 删除、<code>${var}</code> 插值这套语法；</li>
+  <li>看到 <code>algorithm</code> / <code>actor.policy_loss</code> / <code>rollout_correction</code> 段时知道每个字段的来源类。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch07.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">采样后端：vLLM / SGLang / TensorRT-LLM</div>
+  </a>
+  <a class="next" href="ch09.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">算法：PPO / GRPO / DAPO 及变体</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

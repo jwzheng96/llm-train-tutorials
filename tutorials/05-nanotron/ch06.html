@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 6 章 · Distributed Optimizer · nanotron</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">nanotron</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与最小依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 tiny GPT</a></li>
+    <li><a data-num="04" href="ch04.html">ParallelContext</a></li>
+    <li><a data-num="05" href="ch05.html">TP/PP/DP 实现</a></li>
+    <li class="current"><a data-num="06" href="ch06.html">Distributed Optimizer (ZeRO-1)</a></li>
+    <li><a data-num="07" href="ch07.html">配置：dataclass + YAML</a></li>
+    <li><a data-num="08" href="ch08.html">Nanoset 数据流水线</a></li>
+    <li><a data-num="09" href="ch09.html">模型层实现</a></li>
+    <li><a data-num="10" href="ch10.html">训练循环与 checkpoint</a></li>
+    <li><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">nanotron → HF</a></li>
+    <li><a data-num="13" href="ch13.html">5000 行通读路线</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">nanotron</a><span class="sep">›</span>第 6 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 06</div>
+  <h1>ZeRO-1 风格的 Distributed Optimizer</h1>
+  <div class="meta"><span>📌 commit <code>2411b02</code></span><span>把 AdamW state 切到 DP 各 rank</span></div>
+</div>
+
+<p class="lead">nanotron 没用 DeepSpeed / Megatron-Core 的 distributed optimizer，自己实现了一个 ZeRO-1（仅切 optimizer state）。本章看它的设计。</p>
+
+<h2 class="section"><span class="secnum">6.1</span>问题：Adam state 占大头</h2>
+
+<p>fp32 mixed precision 训练时，每个参数的内存账：</p>
+
+<table>
+  <thead><tr><th>项</th><th>每参数 bytes</th></tr></thead>
+  <tbody>
+    <tr><td>bf16 weight</td><td>2</td></tr>
+    <tr><td>bf16 grad</td><td>2</td></tr>
+    <tr><td>fp32 master weight</td><td>4</td></tr>
+    <tr><td>Adam m (fp32)</td><td>4</td></tr>
+    <tr><td>Adam v (fp32)</td><td>4</td></tr>
+    <tr><td><strong>合计</strong></td><td><strong>16 bytes / param</strong></td></tr>
+  </tbody>
+</table>
+
+<p>其中 master + m + v 共 12 bytes（75%）都是 fp32 optimizer state。如果把它沿 DP 切，单卡显存减 ~75%。</p>
+
+<h2 class="section"><span class="secnum">6.2</span>nanotron 的 ZeRO-1</h2>
+
+<p>看 <code>src/nanotron/optim/zero.py</code>（约 300 行）：</p>
+
+<pre><code>class ZeroDistributedOptimizer(Optimizer):
+    def __init__(self, named_params, optimizer_builder, dp_pg):
+        self.dp_pg = dp_pg
+        dp_size = dp_pg.size()
+        dp_rank = dp_pg.rank()
+
+        # 1) 把所有 parameter 平分到 DP rank
+        self.local_params = self._shard_params(named_params, dp_rank, dp_size)
+
+        # 2) 只为本地那份建 optimizer state
+        self.optimizer = optimizer_builder(self.local_params)
+
+    @torch.no_grad()
+    def step(self):
+        # 3) 每张卡只更新自己那份
+        self.optimizer.step()
+
+        # 4) all-gather 更新后的 weight
+        for p_full, p_shards in self.param_groups:
+            dist.all_gather(p_shards, p_local, group=self.dp_pg)</code></pre>
+
+<h2 class="section"><span class="secnum">6.3</span>shard 划分策略</h2>
+
+<p>nanotron 把<strong>每个 parameter 单独切</strong>（不像 DeepSpeed flatten 一坨）。具体：</p>
+
+<ul>
+  <li>对一个 weight tensor，按总 numel 平分给 dp_size 个 rank；</li>
+  <li>每 rank 保有自己那 1/N（fp32 master + m + v）；</li>
+  <li>训练前 forward / backward 用完整 bf16 weight；</li>
+  <li>反向后 reduce-scatter 梯度到自己负责的 shard；</li>
+  <li>step 后 all-gather 更新好的 bf16 weight。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">6.4</span>显存对比（7B 模型）</h2>
+
+<table>
+  <thead><tr><th>方案</th><th>每卡 optim 占用</th></tr></thead>
+  <tbody>
+    <tr><td>普通 Adam（DDP）</td><td>~84 GB（全量 12 bytes/param × 7B）</td></tr>
+    <tr><td>ZeRO-1（DP=8）</td><td>~10.5 GB</td></tr>
+    <tr><td>ZeRO-1（DP=64）</td><td>~1.3 GB</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">6.5</span>跟 ZeRO-2 / ZeRO-3 区别</h2>
+
+<table>
+  <thead><tr><th>等级</th><th>切谁</th><th>nanotron 是否支持</th></tr></thead>
+  <tbody>
+    <tr><td>ZeRO-1</td><td>optimizer state</td><td>✅</td></tr>
+    <tr><td>ZeRO-2</td><td>+ gradient</td><td>未直接实现（PP 自带 grad 切）</td></tr>
+    <tr><td>ZeRO-3</td><td>+ parameter</td><td>未实现（用 TP/PP 替代）</td></tr>
+  </tbody>
+</table>
+
+<p>nanotron 设计上是<strong>TP + PP + ZeRO-1</strong>，跟 Megatron 一致。要 ZeRO-3 的人通常该选 ColossalAI / DeepSpeed。</p>
+
+<h2 class="section"><span class="secnum">6.6</span>启用</h2>
+
+<p>YAML 里：</p>
+
+<pre><code>optimizer:
+  zero_stage: 1                # 1 启用 ZeRO-1；0 关闭
+  weight_decay: 0.1
+  clip_grad: 1.0
+  optimizer_factory:
+    name: adam_w
+    adam_beta1: 0.9
+    adam_beta2: 0.95
+    adam_eps: 1.0e-8
+    torch_adam_is_fused: true</code></pre>
+
+<h2 class="section"><span class="secnum">6.7</span>梯度累积时怎么办</h2>
+
+<p>nanotron 的 grad accumulation 在 DP all-reduce 之前：</p>
+
+<ol>
+  <li>多次 micro_batch 前向 + 反向，梯度累加到 .grad；</li>
+  <li>所有 micro_batch 跑完，再 DP all-reduce；</li>
+  <li>ZeRO optimizer step。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">6.8</span>optim/ 模块源码定位</h2>
+
+<table>
+  <thead><tr><th style="width:300px">文件</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>src/nanotron/optim/base.py:28</code></td>                              <td><code>BaseOptimizer</code> ABC</td></tr>
+    <tr><td><code>src/nanotron/optim/gradient_accumulator.py:18</code></td>             <td>梯度累积 + FP32 主梯度 + DP allreduce</td></tr>
+    <tr><td><code>src/nanotron/optim/optimizer_from_gradient_accumulator.py</code></td><td>把累积器和内部 optimizer 粘起来</td></tr>
+    <tr><td><code>src/nanotron/optim/zero.py</code></td>                                 <td>ZeRO-1：optim state 分片到 DP rank</td></tr>
+    <tr><td><code>src/nanotron/optim/clip_grads.py</code></td>                            <td>全局 grad norm 跨 DP/TP 合并</td></tr>
+    <tr><td><code>src/nanotron/optim/named_optimizer.py</code></td>                       <td>按 name 分组（weight_decay / no_decay）</td></tr>
+    <tr><td><code>src/nanotron/optim/inherit_from_other_optimizer.py</code></td>          <td>checkpoint 兼容层</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">6.9</span>这章你需要带走的</h2>
+<ul>
+  <li>nanotron 自带 ZeRO-1 distributed optimizer，~300 行；</li>
+  <li>核心：每 parameter 切 + 本地 step + all-gather 更新后 weight；</li>
+  <li>7B 模型显存 84GB → 10GB（DP=8）；</li>
+  <li>没实现 ZeRO-2/3，因为 TP+PP 是另一条路径；</li>
+  <li>YAML 用 <code>optimizer.zero_stage: 1</code> 启用。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch05.html"><div class="direction">← 上一章</div><div class="title">TP/PP/DP 实现</div></a>
+  <a class="next" href="ch07.html"><div class="direction">下一章 →</div><div class="title">配置：dataclass + YAML</div></a>
+</div>
+</main></div></body></html>

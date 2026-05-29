@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 8 章 · 流水线并行 PP · Megatron-LM</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({
+  startOnLoad: true,
+  theme: 'neutral',
+  themeVariables: {
+    fontFamily: '-apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", sans-serif',
+    fontSize: '14px',
+    primaryColor: '#fbfaf6',
+    primaryTextColor: '#2a2723',
+    primaryBorderColor: '#8b1538',
+    lineColor: '#4d4a44',
+    secondaryColor: '#f3f1e8',
+    tertiaryColor: '#e9e6d9',
+    background: '#fbfaf6',
+    mainBkg: '#fbfaf6',
+    secondBkg: '#f3f1e8',
+    tertiaryTextColor: '#2a2723',
+    nodeBorder: '#c2bea9',
+    clusterBkg: '#f6f4eb',
+    clusterBorder: '#d6d3c4',
+    titleColor: '#8b1538',
+    edgeLabelBackground: '#fbfaf6',
+    textColor: '#2a2723'
+  },
+  flowchart: { htmlLabels: true, curve: 'basis' }
+});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Megatron-LM</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">环境准备与安装</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：跑通最小可见的训练循环</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：rank / parallel state …</a></li>
+      <li><a data-num="05" href="ch05.html">配置系统：arguments.py 全字段拆解</a></li>
+      <li><a data-num="06" href="ch06.html">数据流水线：indexed dataset 与 mmap</a></li>
+      <li><a data-num="07" href="ch07.html">张量并行 TP 与列并行 / 行并行的实现</a></li>
+      <li class="current"><a data-num="08" href="ch08.html">流水线并行 PP 与 interleaved sche…</a></li>
+      <li><a data-num="09" href="ch09.html">序列并行 SP / 上下文并行 CP</a></li>
+      <li><a data-num="10" href="ch10.html">性能优化：fused kernel / flash-a…</a></li>
+      <li><a data-num="11" href="ch11.html">OOM、NCCL hang、loss spike 排查…</a></li>
+      <li><a data-num="12" href="ch12.html">Checkpoint：Megatron ↔ Huggi…</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：从 pretrain_gpt.py 顺藤摸瓜</a></li>
+      <li><a data-num="A" href="appendix-a.html">论文与延伸阅读</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">Megatron-LM</a>
+  <span class="sep">›</span>
+  第 8 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 08</div>
+  <h1>流水线并行 PP 与 interleaved schedule</h1>
+  <div class="meta"><span>📌 源码引用基于 megatron/core/pipeline_parallel/ · commit 432d76b2b8bf 。</span></div>
+</div>
+
+<h2>8.1 为什么 TP 之外还要 PP</h2>
+
+<p>TP 的痛点：</p>
+
+<ul>
+  <li>受限于<strong>单节点 NVLink 域</strong>，TP 度 ≤ 8；</li>
+  <li>跨节点 TP 性能会塌方；</li>
+  <li>对 175B 这种级别的模型，TP=8 还不够（每卡仍要 22B 的状态）。</li>
+</ul>
+
+<p>PP 把模型的<strong>不同层放到不同 GPU 上</strong>，每张卡只算一段。175B 经典配置 PP=16，每张卡装 6 层，配上 TP=8 就 8×16=128 卡支撑一份完整模型。</p>
+
+<h2>8.2 PP 的核心问题：bubble</h2>
+
+<p>如果只把一个 batch 送进 pipeline，会出现严重空闲：</p>
+
+<div class="mermaid">
+sequenceDiagram
+  participant S0 as Stage 0
+  participant S1 as Stage 1
+  participant S2 as Stage 2
+  participant S3 as Stage 3
+  S0->>S0: fwd
+  S0-->>S1: hidden
+  S1->>S1: fwd
+  Note over S0: idle
+  S1-->>S2: hidden
+  S2->>S2: fwd
+  Note over S0,S1: idle
+  S2-->>S3: hidden
+  S3->>S3: fwd
+  Note over S0,S2: idle
+  S3-->>S3: bwd
+  S3-->>S2: grad
+  Note over S0,S1: idle
+  S2-->>S2: bwd
+  S2-->>S1: grad
+  Note over S0: idle
+  S1-->>S1: bwd
+  S1-->>S0: grad
+  S0-->>S0: bwd
+</div>
+
+<p>每条 stage 在 forward / backward 大部分时间都在<strong>等别人</strong>。这就是 pipeline bubble。</p>
+
+<h2>8.3 解决之一：micro batch 流水</h2>
+
+<p>把一个 global batch 拆成 $m$ 个 micro batch，让它们像水管里的水一样接连进入 pipeline：</p>
+
+<div class="mermaid">
+gantt
+    dateFormat  X
+    axisFormat %s
+    section S0
+    μ1 fwd  :a1, 0, 1
+    μ2 fwd  :a2, 1, 2
+    μ3 fwd  :a3, 2, 3
+    μ4 fwd  :a4, 3, 4
+    μ1 bwd  :a5, 7, 8
+    μ2 bwd  :a6, 8, 9
+    μ3 bwd  :a7, 9, 10
+    μ4 bwd  :a8, 10, 11
+    section S1
+    μ1 fwd  :b1, 1, 2
+    μ2 fwd  :b2, 2, 3
+    μ3 fwd  :b3, 3, 4
+    μ4 fwd  :b4, 4, 5
+    μ1 bwd  :b5, 6, 7
+    μ2 bwd  :b6, 7, 8
+    μ3 bwd  :b7, 8, 9
+    μ4 bwd  :b8, 9, 10
+    section S2
+    μ1 fwd  :c1, 2, 3
+    μ2 fwd  :c2, 3, 4
+    μ3 fwd  :c3, 4, 5
+    μ4 fwd  :c4, 5, 6
+    μ1 bwd  :c5, 5, 6
+    μ2 bwd  :c6, 6, 7
+    μ3 bwd  :c7, 7, 8
+    μ4 bwd  :c8, 8, 9
+</div>
+
+<p>bubble 比例：</p>
+
+<p>$$ \text{bubble ratio} = \frac{S - 1}{m + S - 1} $$</p>
+
+<p>$S$ = stage 数，$m$ = micro batch 数。<strong>$m$ 越大 bubble 越小</strong>，但单步显存压力越大（要存 $m$ 份激活）。</p>
+
+<h2>8.4 1F1B：让显存可控的调度</h2>
+
+<p>"all-forward-all-backward"（GPipe 风格）虽然简单，但每个 stage 要存 $m$ 份激活，显存爆炸。Megatron 用 <strong>"1F1B（one-forward-one-backward）"</strong>调度：前向到第 $S$ 个 micro batch 后开始穿插反向。</p>
+
+<div class="mermaid">
+gantt
+    dateFormat  X
+    axisFormat %s
+    title 1F1B 调度（S=4 stages, m=8 micro batches）
+    section S0
+    F1 :0, 1
+    F2 :1, 2
+    F3 :2, 3
+    F4 :3, 4
+    F5/B1 :4, 5
+    F6/B2 :5, 6
+    F7/B3 :6, 7
+    F8/B4 :7, 8
+    B5 :8, 9
+    B6 :9, 10
+    B7 :10, 11
+    B8 :11, 12
+    section S3
+    F1 :3, 4
+    F2/B1 :4, 5
+    F3/B2 :5, 6
+    F4/B3 :6, 7
+    F5/B4 :7, 8
+    F6/B5 :8, 9
+    F7/B6 :9, 10
+    F8/B7 :10, 11
+    B8 :11, 12
+</div>
+
+<p>每张卡同时只持有 ~$S$ 份激活（不是 $m$ 份）。</p>
+
+<h2>8.5 Interleaved（virtual pipeline）：进一步降 bubble</h2>
+
+<p>1F1B 已经把激活控制住了，但 bubble 仍存在。Megatron 提出 <strong>virtual pipeline</strong>（也叫 interleaved 1F1B）：让<strong>每张物理卡持有多段不连续的层</strong>。</p>
+
+<p>例如 PP=4，每张卡原本装 $L/4$ 层；启用 virtual pipeline=2 后，每张卡装 <strong>两段 $L/8$ 层</strong>，分别对应 virtual stage 0 和 4。这样一个 micro batch 在 pipeline 里转两圈，bubble 变小：</p>
+
+<p>$$ \text{bubble ratio}_\text{interleaved} = \frac{1}{v} \cdot \frac{S - 1}{m + S - 1} $$</p>
+
+<p>$v$ 是 virtual pipeline 大小。代价是<strong>通信次数变 $v$ 倍</strong>，所以对网络带宽要求更高。</p>
+
+<h2>8.6 在 Megatron 里怎么打开</h2>
+
+<pre><code># 基本 PP
+--pipeline-model-parallel-size 16
+
+# Interleaved（virtual pipeline）
+--pipeline-model-parallel-size 16 \
+--virtual-pipeline-model-parallel-size 2 \
+--num-layers-per-virtual-pipeline-stage 3        # 96 层 / (16 × 2) = 3 层每 vstage
+
+# 让 embedding 单独占一个 stage（loss balancing）
+--standalone-embedding-stage</code></pre>
+
+<h2>8.7 layer 怎么分配到 stage</h2>
+
+<p>Megatron 提供几种 layer layout 策略：</p>
+
+<table>
+  <thead><tr><th style="width:240px">flag / 字段</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>--num-layers-per-pipeline-stage</code></td>          <td>固定每 stage 层数</td></tr>
+    <tr><td><code>--account-for-embedding-in-pipeline-split</code></td><td>把 embedding/lm_head 当成"半层"算进 split</td></tr>
+    <tr><td><code>--account-for-loss-in-pipeline-split</code></td>     <td>loss 层也算</td></tr>
+    <tr><td><code>PipelineParallelLayerLayout</code></td>             <td>自定义 layout 类（高级用法）</td></tr>
+  </tbody>
+</table>
+
+<h2>8.8 关键源码</h2>
+
+<table>
+  <thead><tr><th style="width:300px">文件</th><th>角色</th></tr></thead>
+  <tbody>
+    <tr><td><code>megatron/core/pipeline_parallel/schedules.py</code></td>          <td><strong>核心</strong>：1F1B / interleaved 调度实现</td></tr>
+    <tr><td><code>megatron/core/pipeline_parallel/p2p_communication.py</code></td>  <td>NCCL p2p 通信封装（send / recv hidden）</td></tr>
+    <tr><td><code>megatron/core/pipeline_parallel/combined_1f1b.py</code></td>      <td>combined 1F1B（更新版）</td></tr>
+    <tr><td><code>megatron/core/pipeline_parallel/utils.py</code></td>              <td>工具函数</td></tr>
+    <tr><td><code>megatron/core/pipeline_parallel/hybrid_cp_schedule.py</code></td><td>PP + CP 混合调度</td></tr>
+  </tbody>
+</table>
+
+<h2>8.9 forward_backward_func：用户可见入口</h2>
+
+<p>外部代码（包括 <code>pretrain_gpt.py</code>）调的入口是：</p>
+
+<pre><code>from megatron.core.pipeline_parallel.schedules import get_forward_backward_func
+
+forward_backward_func = get_forward_backward_func()
+
+losses = forward_backward_func(
+    forward_step_func=forward_step_func,
+    data_iterator=data_iterator,
+    model=[model],
+    num_microbatches=num_microbatches,
+    seq_length=seq_length,
+    micro_batch_size=micro_batch_size,
+    forward_only=False,
+)</code></pre>
+
+<p>这个函数返回的不是单一 forward / backward，而是<strong>整套 1F1B 调度的执行结果</strong>。算法工程师只要传 <code>forward_step_func</code> 这一个 callback，剩下都交给 schedule。</p>
+
+<h2>8.10 PP 通信量</h2>
+
+<p>每个 micro batch 跨 stage 的 p2p 通信 = $B_\mu \cdot S \cdot H \cdot 2\,\text{bytes}$（bf16）。<br>
+全 step 通信量约 $2 m \cdot B_\mu \cdot S \cdot H \cdot 2$（前向 + 反向）。</p>
+
+<p>相比 TP 的 all-reduce，<strong>PP 通信量小很多</strong>，所以 PP 能跨节点（infiniband 即可），TP 不行（要 NVLink）。</p>
+
+<h2>8.11 PP 跨节点 vs TP 跨节点</h2>
+
+<table>
+  <thead><tr><th>并行</th><th>每层通信</th><th>能跨节点？</th></tr></thead>
+  <tbody>
+    <tr><td>TP</td>     <td>每层 2 次 all-reduce</td>          <td>不行（需要 NVLink）</td></tr>
+    <tr><td>PP</td>     <td>每 micro batch 一对 p2p send/recv</td><td>可以（infiniband 足够）</td></tr>
+    <tr><td>DP</td>     <td>每步 1 次 all-reduce 梯度</td>      <td>可以</td></tr>
+  </tbody>
+</table>
+
+<p><strong>经典放置法</strong>：单节点内 TP=8，跨节点 PP=16，再跨更大范围 DP。</p>
+
+<h2>8.12 PP 的典型坑</h2>
+
+<table>
+  <thead><tr><th style="width:300px">现象</th><th>原因</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td>loss 只在最后 stage 有效</td>                <td>正常，loss 计算只在末尾 stage</td><td>用 <code>finalize_model_grads</code> 等接口跨 rank 同步</td></tr>
+    <tr><td>num_layers 不能被 PP 整除</td>                <td>—</td>                              <td>调 num_layers 或用 <code>num-layers-per-pipeline-stage</code> 显式分配</td></tr>
+    <tr><td>m (micro batch 数) 太小</td>                  <td>bubble 大</td>                       <td>升 global_batch_size 或降 DP</td></tr>
+    <tr><td>interleaved 通信极慢</td>                     <td>跨节点 + 高 v 值</td>                <td>降 virtual_pipeline_size 到 2</td></tr>
+    <tr><td>某 stage OOM 别 stage 没事</td>               <td>layer layout 不均</td>               <td>用 <code>--standalone-embedding-stage</code> 或自定义 layout</td></tr>
+    <tr><td>第 1 stage embedding 显存高</td>              <td>embedding 大</td>                    <td>同上，或 TP 切 vocab</td></tr>
+  </tbody>
+</table>
+
+<h2>8.13 schedules.py：三个 forward_backward 函数</h2>
+
+<p>所有 PP 调度集中在 <code>megatron/core/pipeline_parallel/schedules.py</code>（104KB）。入口和三种调度：</p>
+
+<table>
+  <thead><tr><th style="width:80px">行号</th><th>函数</th><th>触发条件</th></tr></thead>
+  <tbody>
+    <tr><td>48</td>   <td><code>get_forward_backward_func()</code></td>                                                       <td>dispatcher：根据 <code>pipeline_model_parallel_size</code> 和 <code>virtual_pipeline_model_parallel_size</code> 选择</td></tr>
+    <tr><td>592</td>  <td><code>forward_backward_no_pipelining</code></td>                                                     <td>PP=1（退化为纯 DP/TP）</td></tr>
+    <tr><td>896</td>  <td><code>forward_backward_pipelining_with_interleaving</code></td>                                       <td>VP&gt;1 时的 interleaved 1F1B（最复杂）</td></tr>
+    <tr><td>2039</td> <td><code>forward_backward_pipelining_without_interleaving</code></td>                                     <td>PP&gt;1, VP=1 普通 1F1B</td></tr>
+  </tbody>
+</table>
+
+<p>另外新文件 <code>pipeline_parallel/hybrid_cp_schedule.py</code>（2025-Q2）专门为 <strong>PP + CP 联合</strong> 设计——超长序列下原 1F1B 的 buffer 数与 chunk 模型不再够用。</p>
+
+<h2>8.14 ParallelState 关键 API</h2>
+
+<p>调试 PP 时一定会用到，<code>megatron/core/parallel_state.py</code>（1790 行）的核心几个：</p>
+
+<table>
+  <thead><tr><th style="width:80px">行号</th><th>函数</th><th>返回</th></tr></thead>
+  <tbody>
+    <tr><td>1621</td><td><code>get_tensor_model_parallel_world_size()</code></td>           <td>TP 组大小</td></tr>
+    <tr><td>1629</td><td><code>get_pipeline_model_parallel_world_size()</code></td>          <td>PP stage 数</td></tr>
+    <tr><td>1649</td><td><code>get_tensor_model_parallel_rank()</code></td>                   <td>当前 TP rank</td></tr>
+    <tr><td>1657</td><td><code>get_pipeline_model_parallel_rank()</code></td>                 <td>当前 PP stage</td></tr>
+    <tr><td>1710</td><td><code>get_virtual_pipeline_model_parallel_rank()</code></td>         <td>当前 VP chunk index</td></tr>
+    <tr><td>1733</td><td><code>get_tensor_model_parallel_src_rank()</code></td>               <td>TP 组里负责广播的 rank</td></tr>
+    <tr><td>1749</td><td><code>get_data_parallel_src_rank()</code></td>                       <td>DP 组里负责加载数据的 rank</td></tr>
+    <tr><td>1503</td><td><code>get_context_parallel_group()</code></td>                        <td>★ CP 组（2025 新）</td></tr>
+    <tr><td>1526</td><td><code>get_hybrid_data_context_parallel_groups()</code></td>           <td>★ DP×CP 复合组</td></tr>
+  </tbody>
+</table>
+
+<p>整个文件有约 <strong>53 个 get_*_world_size / get_*_rank</strong>，覆盖所有并行维度（TP/PP/DP/CP/EP/MoE 内 DP/MoE 内 EP/...）。</p>
+
+<h2>8.15 这章你需要带走什么</h2>
+
+<ul>
+  <li>PP 把不同层放到不同 GPU；</li>
+  <li>1F1B 调度把显存占用从 $m$ 份激活降到 $S$ 份；</li>
+  <li>bubble 比例 = $(S{-}1)/(m{+}S{-}1)$，调大 micro batch 数 $m$ 来降；</li>
+  <li>Interleaved（virtual pipeline）进一步降 bubble，代价是通信变多；</li>
+  <li>PP 可跨节点，TP 不行；</li>
+  <li><code>forward_backward_func</code> 是用户可见入口。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch07.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">张量并行 TP 与列并行 / 行并行的实现</div>
+  </a>
+  <a class="next" href="ch09.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">序列并行 SP / 上下文并行 CP</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

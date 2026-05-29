@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 3 章 · 快速上手 tiny GPT · nanotron</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">nanotron</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与最小依赖</a></li>
+    <li class="current"><a data-num="03" href="ch03.html">快速上手 tiny GPT</a></li>
+    <li><a data-num="04" href="ch04.html">ParallelContext</a></li>
+    <li><a data-num="05" href="ch05.html">TP/PP/DP 实现</a></li>
+    <li><a data-num="06" href="ch06.html">Distributed Optimizer</a></li>
+    <li><a data-num="07" href="ch07.html">配置：dataclass + YAML</a></li>
+    <li><a data-num="08" href="ch08.html">Nanoset 数据流水线</a></li>
+    <li><a data-num="09" href="ch09.html">模型层实现</a></li>
+    <li><a data-num="10" href="ch10.html">训练循环与 checkpoint</a></li>
+    <li><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">nanotron → HF</a></li>
+    <li><a data-num="13" href="ch13.html">5000 行通读路线</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">nanotron</a><span class="sep">›</span>第 3 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 03</div>
+  <h1>快速上手：训一个 tiny GPT</h1>
+  <div class="meta"><span>📌 commit <code>2411b02</code></span><span>tiny llama config 跑 10 分钟看 loss</span></div>
+</div>
+
+<p class="lead">nanotron 的入门用 <code>examples/config_tiny_llama.yaml</code>，一个 ~50M 参数的 mini Llama。本章把它跑通。</p>
+
+<h2 class="section"><span class="secnum">3.1</span>看 tiny config</h2>
+
+<pre><code># examples/config_tiny_llama.yaml（简化）
+general:
+  project: debug
+  run: tiny_llama
+  seed: 42
+
+checkpoints:
+  checkpoint_interval: 1000
+  checkpoints_path: ./checkpoints
+
+model:
+  model_config:
+    hidden_size: 16
+    intermediate_size: 64
+    num_attention_heads: 4
+    num_hidden_layers: 2
+    num_key_value_heads: 4
+    vocab_size: 256
+    max_position_embeddings: 2048
+    is_llama_config: true
+
+parallelism:
+  dp: 2
+  pp: 1
+  tp: 2
+  pp_engine: 1f1b
+  tp_mode: ALL_REDUCE
+
+tokens:
+  batch_accumulation_per_replica: 1
+  micro_batch_size: 2
+  sequence_length: 128
+  train_steps: 50
+
+optimizer:
+  optimizer_factory:
+    adam_beta1: 0.9
+    adam_beta2: 0.95
+    adam_eps: 1.0e-08
+    learning_rate_scheduler:
+      learning_rate: 1.0e-3
+      lr_warmup_steps: 10
+      lr_decay_starting_step: 50
+
+data_stages:
+  - name: stable_phase
+    start_training_step: 1
+    data:
+      dataset:
+        dataset_overwrite_cache: false
+        dataset_processing_num_proc_per_process: 1
+        hf_dataset_or_datasets: stas/openwebtext-10k
+        hf_dataset_splits: train
+        text_column_name: text
+      num_loading_workers: 1
+      seed: 42</code></pre>
+
+<h2 class="section"><span class="secnum">3.2</span>启动</h2>
+
+<pre><code># 4 卡（2 DP × 2 TP × 1 PP）
+torchrun --nproc_per_node=4 run_train.py \
+    --config-file examples/config_tiny_llama.yaml</code></pre>
+
+<p>跑 50 step，loss 应该从 5.5 降到 ~3.5。整个流程几分钟。</p>
+
+<h2 class="section"><span class="secnum">3.3</span>启动脚本拆解</h2>
+
+<pre><code># run_train.py（约 50 行）
+import argparse
+from nanotron.config import Config, get_config_from_file
+from nanotron.trainer import DistributedTrainer
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config-file", required=True)
+    args = parser.parse_args()
+
+    config = get_config_from_file(args.config_file)
+    trainer = DistributedTrainer(config)
+    trainer.train(dataloader_builder)
+
+if __name__ == "__main__":
+    main()</code></pre>
+
+<p>所有复杂度被封到 <code>DistributedTrainer</code> 里。</p>
+
+<h2 class="section"><span class="secnum">3.4</span>多卡 / 多机</h2>
+
+<pre><code># 单机 8 卡
+torchrun --nproc_per_node=8 run_train.py --config-file ...
+
+# 多机
+NNODES=2 NODE_RANK=$RANK MASTER_ADDR=10.0.0.5 MASTER_PORT=12345 \
+torchrun --nproc_per_node=8 --nnodes=$NNODES \
+    --node_rank=$NODE_RANK \
+    --master_addr=$MASTER_ADDR --master_port=$MASTER_PORT \
+    run_train.py --config-file ...</code></pre>
+
+<p>启动方式跟普通 PyTorch DDP 一致。</p>
+
+<h2 class="section"><span class="secnum">3.5</span>训练日志</h2>
+
+<pre><code>[rank0] step: 10  loss: 5.21  tokens/s/gpu: 12345
+[rank0] step: 20  loss: 4.82  ...
+
+# wandb（如开）
+wandb_logger:
+  project: my-nanotron
+  name: tiny-run</code></pre>
+
+<h2 class="section"><span class="secnum">3.6</span>常见踩坑</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>"NCCL error"</td><td>多机要 NCCL_SOCKET_IFNAME=eth0</td></tr>
+    <tr><td>"dp * tp * pp != world_size"</td><td>三者乘积必须 = GPU 数</td></tr>
+    <tr><td>OOM</td><td>降 micro_batch_size 或 sequence_length</td></tr>
+    <tr><td>dataset 下载慢</td><td>本地 jsonl 路径或镜像</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">3.7</span>这章你需要带走的</h2>
+<ul>
+  <li>启动两步：选 yaml + torchrun run_train.py；</li>
+  <li>tiny config 一两分钟看到效果，验证环境；</li>
+  <li>分布式三维：dp × tp × pp = world_size；</li>
+  <li>多机沿用 PyTorch torchrun 风格。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch02.html"><div class="direction">← 上一章</div><div class="title">安装与最小依赖</div></a>
+  <a class="next" href="ch04.html"><div class="direction">下一章 →</div><div class="title">ParallelContext</div></a>
+</div>
+</main></div></body></html>

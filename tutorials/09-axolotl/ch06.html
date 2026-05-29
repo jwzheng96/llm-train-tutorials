@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 6 章 · 训练算法 · Axolotl</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Axolotl</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装：Docker / Modal / 本地</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 QLoRA</a></li>
+    <li><a data-num="04" href="ch04.html">配置文件结构</a></li>
+    <li><a data-num="05" href="ch05.html">数据集格式与 type</a></li>
+    <li class="current"><a data-num="06" href="ch06.html">训练算法</a></li>
+    <li><a data-num="07" href="ch07.html">PEFT 与量化</a></li>
+    <li><a data-num="08" href="ch08.html">DeepSpeed / FSDP</a></li>
+    <li><a data-num="09" href="ch09.html">自定义 prompt 模板</a></li>
+    <li><a data-num="10" href="ch10.html">实战 Hermes 风格对话</a></li>
+    <li><a data-num="11" href="ch11.html">常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">导出与 Inference</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">Axolotl</a><span class="sep">›</span>第 6 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 06</div>
+  <h1>训练算法：SFT / DPO / ORPO / KTO / GRPO</h1>
+  <div class="meta"><span>📌 commit <code>ab1a0d8</code></span><span>一份 YAML 切换不同算法</span></div>
+</div>
+
+<p class="lead">Axolotl 用 <code>rl</code> 字段决定走 SFT 还是 RLHF。底层都是 TRL。</p>
+
+<h2 class="section"><span class="secnum">6.1</span>rl 字段取值</h2>
+
+<table>
+  <thead><tr><th>rl 值</th><th>算法</th><th>数据格式</th></tr></thead>
+  <tbody>
+    <tr><td>未设</td><td>SFT</td><td>chat_template / alpaca / sharegpt</td></tr>
+    <tr><td>dpo</td><td>DPO</td><td>prompt + chosen + rejected</td></tr>
+    <tr><td>ipo</td><td>IPO</td><td>同 DPO</td></tr>
+    <tr><td>kto</td><td>KTO</td><td>prompt + completion + label(bool)</td></tr>
+    <tr><td>orpo</td><td>ORPO</td><td>prompt + chosen + rejected</td></tr>
+    <tr><td>simpo</td><td>SimPO</td><td>同 DPO</td></tr>
+    <tr><td>grpo</td><td>GRPO</td><td>prompt + reward_funcs</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">6.2</span>SFT 配方（前一章已讲）</h2>
+
+<p>主要靠 chat_template type + sample_packing 跑通。无需 rl 字段。</p>
+
+<h2 class="section"><span class="secnum">6.3</span>DPO 配方</h2>
+
+<pre><code>base_model: ./sft_out
+rl: dpo
+rl_beta: 0.1
+
+datasets:
+  - path: HuggingFaceH4/ultrafeedback_binarized
+    split: train_prefs
+    type: chatml.intel
+
+sequence_len: 2048
+micro_batch_size: 1
+gradient_accumulation_steps: 8
+num_epochs: 1
+learning_rate: 5e-7                  # ★ DPO 用极小 lr
+optimizer: adamw_torch
+lr_scheduler: cosine
+warmup_ratio: 0.03
+
+adapter: lora
+lora_r: 16
+lora_target_modules: [q_proj, k_proj, v_proj, o_proj]
+
+bf16: auto
+gradient_checkpointing: true</code></pre>
+
+<h2 class="section"><span class="secnum">6.4</span>KTO 配方</h2>
+
+<pre><code>rl: kto
+rl_beta: 0.1
+kto_desirable_weight: 1.0
+kto_undesirable_weight: 1.0
+
+datasets:
+  - path: argilla/kto-mix-15k
+    type: kto.argilla</code></pre>
+
+<h2 class="section"><span class="secnum">6.5</span>ORPO 配方（单阶段）</h2>
+
+<p>ORPO 不要 SFT 前置、不要 reference 模型：</p>
+
+<pre><code>base_model: meta-llama/Meta-Llama-3-8B    # 直接从 base 起
+rl: orpo
+orpo_alpha: 0.1                            # SFT loss vs odds ratio 权重
+
+datasets:
+  - path: argilla/distilabel-capybara-dpo-7k-binarized
+    type: chat_template.argilla</code></pre>
+
+<p>ORPO 显存最省，效果接近 SFT+DPO 两阶段（但调起来更敏感）。</p>
+
+<h2 class="section"><span class="secnum">6.6</span>GRPO 配方</h2>
+
+<pre><code>rl: grpo
+trl:                                 # GRPO 用 trl 字段
+  num_generations: 8
+  max_completion_length: 1024
+  vllm_server_host: ""
+  vllm_server_port: 8000
+  reward_funcs:
+    - "axolotl.integrations.grpo.rewards.format_reward"
+    - "axolotl.integrations.grpo.rewards.accuracy_reward"
+  beta: 0.04
+
+datasets:
+  - path: openai/gsm8k
+    name: main
+    type: grpo.gsm8k</code></pre>
+
+<p>Axolotl 内置几个 reward function，也支持指向自定义 Python 函数。</p>
+
+<h2 class="section"><span class="secnum">6.7</span>决策表</h2>
+
+<table>
+  <thead><tr><th>需求</th><th>选</th></tr></thead>
+  <tbody>
+    <tr><td>第一次微调</td><td>SFT</td></tr>
+    <tr><td>有偏好数据，跳过 RM</td><td>DPO</td></tr>
+    <tr><td>偏好数据噪声大</td><td>IPO / cDPO</td></tr>
+    <tr><td>只有 thumbs up/down</td><td>KTO</td></tr>
+    <tr><td>显存极紧 + 想跳 SFT</td><td>ORPO</td></tr>
+    <tr><td>推理任务 + rule reward</td><td>GRPO</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">6.8</span><code>HFRLTrainerBuilder._get_trainer_cls()</code> 真实 dispatch</h2>
+
+<p>YAML 一行 <code>rl: dpo</code> 背后做了什么？看 <code>core/builders/rl.py:39–99</code> 的真实 dispatch：</p>
+
+<table>
+  <thead><tr><th style="width:180px">RLType</th><th>选的 Trainer 类</th><th>父类</th></tr></thead>
+  <tbody>
+    <tr><td><code>RLType.DPO</code></td>     <td><code>AxolotlDPOTrainer</code></td>     <td><code>trl.DPOTrainer</code></td></tr>
+    <tr><td><code>RLType.IPO</code></td>     <td>同上，loss_type 切换</td>                <td>同上</td></tr>
+    <tr><td><code>RLType.KTO</code></td>     <td><code>AxolotlKTOTrainer</code></td>     <td><code>trl.KTOTrainer</code></td></tr>
+    <tr><td><code>RLType.ORPO</code></td>     <td><code>AxolotlORPOTrainer</code></td>    <td><code>trl.ORPOTrainer</code></td></tr>
+    <tr><td><code>RLType.SIMPO</code></td>    <td><code>AxolotlCPOTrainer</code></td>     <td><code>trl.CPOTrainer</code>（SimPO = CPO 变体）</td></tr>
+    <tr><td><code>RLType.GRPO</code></td>     <td><code>AxolotlGRPOTrainer</code> 或 <code>AxolotlAsyncGRPOTrainer</code></td><td><code>trl.GRPOTrainer</code></td></tr>
+    <tr><td><code>RLType.GDPO</code></td>     <td>同 GRPO trainer 但 advantage 公式不同</td><td>—</td></tr>
+    <tr><td><code>RLType.EBFT</code></td>     <td><code>EBFTStrategy</code>（独立路径）</td><td>不走 TRL</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">6.9</span>EBFT：能量基特征训练</h2>
+
+<p>2024-12 引入的 EBFT 是 Axolotl 在 TRL 之外的独门 RLHF 方法。位置 <code>prompt_strategies/ebft/</code>（5 个变种）+ <code>core/builders/rl.py</code> 的 EBFT 分支。</p>
+
+<table>
+  <thead><tr><th style="width:240px">EBFT 变种</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>ebft_chat_multiturn</code></td>          <td>多轮对话特征对齐</td></tr>
+    <tr><td><code>ebft_opencode</code></td>                 <td>代码生成场景</td></tr>
+    <tr><td><code>ebft_reasoning</code></td>                <td>推理任务</td></tr>
+    <tr><td><code>ebft_strided_chat</code></td>             <td>跨步采样 chat</td></tr>
+    <tr><td><code>ebft_strided_structured</code></td>       <td>结构化输出 + strided</td></tr>
+  </tbody>
+</table>
+
+<p>原理：不显式对比 chosen/rejected，而是把"模型内部 hidden state 的能量"作为目标。比 DPO 更稳，但配置门槛高。</p>
+
+<h2 class="section"><span class="secnum">6.10</span>GDPO：Generalized DPO（2026-02 新）</h2>
+
+<p><code>rl: gdpo</code> 在 2026-02 加入，是 DPO 的<strong>泛化版本</strong>：</p>
+
+<ul>
+  <li>不需要严格 chosen/rejected 对，可处理多个 candidate；</li>
+  <li>用 group baseline 类似 GRPO，但仍走"已采样数据"而非在线生成；</li>
+  <li>配置上接近 DPO（同样 dataset schema），但 trainer 是 GRPO trainer 借壳；</li>
+  <li>对偏好质量不高的数据更鲁棒。</li>
+</ul>
+
+<p>示例配置见 <code>examples/llama-3/qlora-1b-gdpo.yaml</code>。新算法慎用，先在小模型跑通对比 DPO。</p>
+
+<h2 class="section"><span class="secnum">6.11</span>GRPO + vllm_serve：在线 rollout 路径</h2>
+
+<p>GRPO 与 DPO/KTO/ORPO 最大差异：<strong>训练时实时采样而非读静态数据</strong>。Axolotl 的实现路径：</p>
+
+<ol>
+  <li><strong>独立 vLLM server 起来</strong>：<code>axolotl vllm_serve config.yml</code>（<code>cli/main.py:321</code>）；</li>
+  <li>训练 YAML 加：
+<pre><code>rl: grpo
+vllm:
+  enable: true
+  host: localhost
+  port: 8000
+  tensor_parallel_size: 1
+trl:
+  reward_funcs:
+    - axolotl.integrations.grpo.rewards.format_reward
+    - axolotl.integrations.grpo.rewards.accuracy_reward
+  beta: 0.04
+  num_generations: 8</code></pre>
+  </li>
+  <li>训练 trainer 拉 vLLM 生成 → 算 reward → 算 advantage → 反向；</li>
+  <li>多卡时 <code>AxolotlAsyncGRPOTrainer</code> 异步并发，rollout 与 forward 重叠。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">6.12</span>这章你需要带走的</h2>
+<ul>
+  <li>切算法 = 改 YAML 里的 <code>rl</code> 字段；</li>
+  <li>底层都是 TRL，参数风格一致；</li>
+  <li>ORPO / SimPO 跳 SFT 直接对齐，最省；</li>
+  <li>GRPO 用 <code>trl.reward_funcs</code> 列表配 reward。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch05.html"><div class="direction">← 上一章</div><div class="title">数据集格式与 type</div></a>
+  <a class="next" href="ch07.html"><div class="direction">下一章 →</div><div class="title">PEFT 与量化</div></a>
+</div>
+</main></div></body></html>

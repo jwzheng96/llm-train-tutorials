@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 8 章 · Nanoset · nanotron</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">nanotron</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与最小依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 tiny GPT</a></li>
+    <li><a data-num="04" href="ch04.html">ParallelContext</a></li>
+    <li><a data-num="05" href="ch05.html">TP/PP/DP 实现</a></li>
+    <li><a data-num="06" href="ch06.html">Distributed Optimizer</a></li>
+    <li><a data-num="07" href="ch07.html">配置：dataclass + YAML</a></li>
+    <li class="current"><a data-num="08" href="ch08.html">Nanoset 数据流水线</a></li>
+    <li><a data-num="09" href="ch09.html">模型层实现</a></li>
+    <li><a data-num="10" href="ch10.html">训练循环与 checkpoint</a></li>
+    <li><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">nanotron → HF</a></li>
+    <li><a data-num="13" href="ch13.html">5000 行通读路线</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">nanotron</a><span class="sep">›</span>第 8 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 08</div>
+  <h1>数据流水线：Nanoset 与 token packing</h1>
+  <div class="meta"><span>📌 commit <code>2411b02</code></span><span>预 tokenize + memory-mapped + 多语料 blend</span></div>
+</div>
+
+<p class="lead">预训练数据加载是性能关键。nanotron 有自家 Nanoset 格式（类似 Megatron 的 indexed dataset）+ 直接吃 HF dataset 两条路。</p>
+
+<h2 class="section"><span class="secnum">8.1</span>两种数据加载方式</h2>
+
+<table>
+  <thead><tr><th></th><th>HF dataset 直读</th><th>Nanoset (preprocessed)</th></tr></thead>
+  <tbody>
+    <tr><td>预处理</td><td>无</td><td>预 tokenize + mmap</td></tr>
+    <tr><td>启动时间</td><td>慢（第一次 tokenize）</td><td>快</td></tr>
+    <tr><td>规模</td><td>≤ 数十 GB</td><td>TB 级也可</td></tr>
+    <tr><td>多源 blend</td><td>支持</td><td>支持（带 weight）</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">8.2</span>HF dataset 直读（简单场景）</h2>
+
+<pre><code>data_stages:
+  - name: simple
+    start_training_step: 1
+    data:
+      dataset:
+        hf_dataset_or_datasets: stas/openwebtext-10k
+        hf_dataset_splits: train
+        text_column_name: text
+      num_loading_workers: 4
+      seed: 42</code></pre>
+
+<h2 class="section"><span class="secnum">8.3</span>Nanoset：预处理 + mmap</h2>
+
+<p>大语料用这条路。预处理脚本看 <code>tools/preprocess_data.py</code>：</p>
+
+<pre><code>python tools/preprocess_data.py \
+    --input ./raw/pile_chunk_001.jsonl \
+    --output-prefix ./nanoset_data/pile_001 \
+    --tokenizer-name-or-path meta-llama/Llama-3-8B \
+    --workers 32 \
+    --append-eod</code></pre>
+
+<p>产物 <code>./nanoset_data/pile_001_text.bin</code> + <code>.idx</code>，跟 Megatron indexed dataset 兼容。</p>
+
+<h3>训练时引用</h3>
+
+<pre><code>data_stages:
+  - name: stage_pretrain
+    start_training_step: 1
+    data:
+      dataset:
+        dataset_folder: ./nanoset_data
+        # 自动扫描 .bin/.idx 文件
+      num_loading_workers: 8</code></pre>
+
+<h2 class="section"><span class="secnum">8.4</span>多源 blend</h2>
+
+<pre><code>data_stages:
+  - name: pretrain_mix
+    start_training_step: 1
+    data:
+      dataset:
+        dataset_folder:
+          - path: ./web_data
+            weight: 0.7
+          - path: ./code_data
+            weight: 0.25
+          - path: ./math_data
+            weight: 0.05
+      num_loading_workers: 8</code></pre>
+
+<h2 class="section"><span class="secnum">8.5</span>token packing</h2>
+
+<p>nanotron 默认对预训练数据做 packing：把多个文档拼到 max_seq_len，文档之间加 EOS 分隔。</p>
+
+<p>注意：<strong>预训练 packing 通常不严格 mask 跨文档 attention</strong>（OPT 论文做法），因为只是为了塞满序列。如果想严格 mask 用 <code>use_doc_eod_attn_mask=True</code>（部分版本）。</p>
+
+<h2 class="section"><span class="secnum">8.6</span>data sampler / shuffle</h2>
+
+<p>nanotron 用 <code>BlendableDataset</code> + 确定性 shuffle，保证：</p>
+
+<ul>
+  <li>不同 DP rank 看不同 sample；</li>
+  <li>seed 固定时完全可复现；</li>
+  <li>resume 后从同一 sample 接着读。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">8.7</span>实战经验</h2>
+
+<table>
+  <thead><tr><th>场景</th><th>推荐</th></tr></thead>
+  <tbody>
+    <tr><td>验证 / 小模型</td><td>HF dataset 直读</td></tr>
+    <tr><td>≥ 10B token 预训练</td><td>Nanoset</td></tr>
+    <tr><td>多源混合</td><td>多 dataset_folder + weight</td></tr>
+    <tr><td>分阶段切换</td><td>multi data_stages</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">8.8</span>常见踩坑</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>第一次启动巨慢</td><td>HF dataset 在 tokenize；增 num_proc 或预处理成 Nanoset</td></tr>
+    <tr><td>多 rank 看同样数据</td><td>seed 没设；查 sampler 是 BlendableDataset</td></tr>
+    <tr><td>data 不够用</td><td>nanotron 会重复采样，对 PT 是正常的</td></tr>
+    <tr><td>权重失衡</td><td>检查 weight 和；weight 决定<strong>采样概率</strong>而非<strong>实际数据量</strong></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">8.9</span>这章你需要带走的</h2>
+<ul>
+  <li>两种数据路径：HF dataset 直读 vs Nanoset 预处理；</li>
+  <li>大规模用 Nanoset，跟 Megatron indexed 格式兼容；</li>
+  <li>多源 blend 用 dataset_folder + weight；</li>
+  <li>multi data_stages 实现分阶段切换数据。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch07.html"><div class="direction">← 上一章</div><div class="title">配置</div></a>
+  <a class="next" href="ch09.html"><div class="direction">下一章 →</div><div class="title">模型层实现</div></a>
+</div>
+</main></div></body></html>

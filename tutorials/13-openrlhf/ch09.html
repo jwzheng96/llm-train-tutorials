@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 9 章 · 算法 · OpenRLHF</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">OpenRLHF</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：单机 PPO demo</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：四个角色</a></li>
+      <li><a data-num="05" href="ch05.html">Ray 在 OpenRLHF 里做什么</a></li>
+      <li><a data-num="06" href="ch06.html">vLLM rollout 采样后端</a></li>
+      <li><a data-num="07" href="ch07.html">DeepSpeed 训练后端</a></li>
+      <li><a data-num="08" href="ch08.html">三种部署模式</a></li>
+      <li class="current"><a data-num="09" href="ch09.html">算法：PPO / GRPO / RLOO / REINFORCE++</a></li>
+      <li><a data-num="10" href="ch10.html">自定义 Reward 与数据</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与排查</a></li>
+      <li><a data-num="12" href="ch12.html">案例：70B PPO 全流程</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">OpenRLHF</a>
+  <span class="sep">›</span>
+  第 9 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 09</div>
+  <h1>算法：PPO / GRPO / RLOO / REINFORCE++ / DAPO</h1>
+  <div class="meta">
+    <span>📌 commit <code>6c6056daa522</code></span>
+    <span>同一入口 5 种算法 — 公式 + flag + 何时用</span>
+  </div>
+</div>
+
+<p class="lead">
+  OpenRLHF 把所有"PPO 家族"算法统一收口到 <code>train_ppo_ray</code> 入口，通过
+  <code>--algo.advantage_estimator</code> 一个开关切换。本章把支持的 5 种算法的数学公式、
+  关键差异、何时选哪个讲清楚。
+</p>
+
+<h2 class="section"><span class="secnum">9.1</span>算法谱系</h2>
+
+<table>
+  <thead>
+    <tr><th>算法</th><th>advantage_estimator</th><th>需要 Critic</th><th>n_samples</th><th>核心思路</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>PPO</td>                       <td><code>gae</code></td>                              <td>✓</td><td>1</td><td>经典 actor-critic + clipped ratio</td></tr>
+    <tr><td>GRPO</td>                      <td><code>group_norm</code></td>                       <td>✗</td><td>4-16</td><td>组内归一替代 critic</td></tr>
+    <tr><td>RLOO</td>                       <td><code>rloo</code></td>                              <td>✗</td><td>2-8</td><td>leave-one-out 平均</td></tr>
+    <tr><td>REINFORCE++</td>                 <td><code>reinforce_plus_plus</code></td>              <td>✗</td><td>1</td><td>reward 标准化 + 一些工程改进</td></tr>
+    <tr><td>REINFORCE++-baseline</td>        <td><code>reinforce_plus_plus_baseline</code></td>     <td>✗</td><td>≥2</td><td>组均值当 baseline（ScaleRL 验证）</td></tr>
+    <tr><td>DAPO（变体）</td>                 <td>同 group_norm + 特殊 flag</td>                    <td>✗</td><td>16+</td><td>动态采样 + clip higher</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">9.2</span>共同的 policy loss</h2>
+
+<p>无论哪种算法，policy 更新公式都是 PPO clipped objective：</p>
+
+<p>$$
+\mathcal{L}_\text{policy} = -\mathbb{E}\!\left[\min\!\big(\rho_t \hat A_t,\;\mathrm{clip}(\rho_t,\,1-\epsilon,\,1+\epsilon)\hat A_t\big)\right]
+$$</p>
+
+<p>差别<strong>只在 advantage $\hat A_t$ 怎么算</strong>。这就是为什么 OpenRLHF 能用一份代码支持所有算法——只是 advantage estimator 不同。</p>
+
+<h2 class="section"><span class="secnum">9.3</span>PPO：经典 GAE</h2>
+
+<h3>公式</h3>
+
+<p>$$
+\hat A_t^\text{GAE} = \sum_{l=0}^{\infty} (\gamma\lambda)^l \delta_{t+l}, \quad \delta_t = r_t + \gamma V(s_{t+1}) - V(s_t)
+$$</p>
+
+<p>这是 PPO 标配。需要 critic 给 $V$。</p>
+
+<h3>典型配置</h3>
+
+<pre><code>--algo.advantage_estimator gae \
+--algo.gamma 1.0 \
+--algo.lam 0.95 \
+--rollout.n_samples_per_prompt 1 \
+--critic.model_name_or_path &lt;RM 路径&gt;</code></pre>
+
+<h3>何时用</h3>
+
+<ul>
+  <li>有训练好的 RM；</li>
+  <li>需要 token-level advantage（更精细的信用分配）；</li>
+  <li>对收敛稳定性最敏感的场景。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">9.4</span>GRPO：组内归一</h2>
+
+<h3>公式</h3>
+
+<p>同一 prompt 采样 $G$ 个 response $\{y_1, ..., y_G\}$，对每个的 reward $r_i$ 做组内归一：</p>
+
+<p>$$
+\hat A_i = \frac{r_i - \mathrm{mean}(\{r_j\})}{\mathrm{std}(\{r_j\})}
+$$</p>
+
+<p>每个 response 内的所有 token 共享同一个 advantage（即 outcome-level）。</p>
+
+<h3>典型配置</h3>
+
+<pre><code>--algo.advantage_estimator group_norm \
+--rollout.n_samples_per_prompt 8 \
+# 不需要 critic：
+# 删掉 --critic.* 参数</code></pre>
+
+<h3>何时用</h3>
+
+<ul>
+  <li>有<strong>可验证 reward</strong>（数学、代码、规则）；</li>
+  <li>显存不够跑 critic；</li>
+  <li>训推理模型（R1 / DeepSeek 风格）。</li>
+</ul>
+
+<h3>OpenRLHF 0.10 的 GRPO 增强</h3>
+
+<table>
+  <thead><tr><th>flag</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>--algo.dynamic_filtering_enable</code></td>      <td>组内 reward 全相同（全对或全错）时丢掉该组</td></tr>
+    <tr><td><code>--algo.dynamic_filtering_range 0.0 1.0</code></td><td>定义"全对/全错"阈值</td></tr>
+    <tr><td><code>--algo.advantage.is_correction_enable</code></td><td>importance sampling 修正（训推 mismatch）</td></tr>
+    <tr><td><code>--algo.advantage.normalize_by_std</code></td>    <td>是否除 std（关掉 = 只减均值）</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">9.5</span>RLOO：Leave-One-Out</h2>
+
+<h3>公式</h3>
+
+<p>同一 prompt 的 $G$ 个 response，对每个 $i$，advantage = 自己的 reward 减<strong>其他 $G-1$ 个的平均</strong>：</p>
+
+<p>$$
+\hat A_i = r_i - \frac{1}{G-1}\sum_{j\neq i} r_j = \frac{G}{G-1}\big(r_i - \bar r\big)
+$$</p>
+
+<p>和 GRPO 的差别：<strong>不除 std</strong>。</p>
+
+<h3>典型配置</h3>
+
+<pre><code>--algo.advantage_estimator rloo \
+--rollout.n_samples_per_prompt 4</code></pre>
+
+<h3>何时用</h3>
+
+<ul>
+  <li>GRPO 训不稳（reward 分布不均匀让 std 噪声大）；</li>
+  <li>论文复现：Cohere RLOO 论文用这个。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">9.6</span>REINFORCE++</h2>
+
+<p>OpenRLHF 自家提出的简化算法。原理：</p>
+
+<p>$$
+\hat A_t = r_\tau - \mu_\tau / \sigma_\tau
+$$</p>
+
+<p>其中 $r_\tau$ 是带 KL 惩罚的<strong>整段 trajectory reward</strong>，$\mu_\tau, \sigma_\tau$ 是当前 batch 上的全局均值方差。
+不需要 critic、不需要 leave-one-out。</p>
+
+<h3>典型配置</h3>
+
+<pre><code>--algo.advantage_estimator reinforce_plus_plus \
+--rollout.n_samples_per_prompt 1</code></pre>
+
+<h3>何时用</h3>
+
+<ul>
+  <li>显存最紧、训练数据巨大；</li>
+  <li>不需要 n_samples_per_prompt &gt; 1，单条采样也能训；</li>
+  <li>Magistral / 字节大模型用过类似方法。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">9.7</span>REINFORCE++-baseline（v0.10 新增）</h2>
+
+<p>ScaleRL 论文（2025/10）验证有效。原理：</p>
+
+<p>$$
+\hat A_i = r_i - \mathrm{mean}(\{r_j\}_{j=1}^G)
+$$</p>
+
+<p>看着像 GRPO 不除 std。差别：</p>
+
+<table>
+  <thead><tr><th></th><th>GRPO</th><th>REINFORCE++-baseline</th><th>RLOO</th></tr></thead>
+  <tbody>
+    <tr><td>减均值</td>         <td>✓</td><td>✓</td><td>✓（leave-one-out 形式）</td></tr>
+    <tr><td>除 std</td>         <td>✓</td><td>✗</td><td>✗</td></tr>
+    <tr><td>leave-self-out</td><td>✗</td><td>✗</td><td>✓</td></tr>
+  </tbody>
+</table>
+
+<h3>典型配置</h3>
+
+<pre><code>--algo.advantage_estimator reinforce_plus_plus_baseline \
+--rollout.n_samples_per_prompt 8</code></pre>
+
+<h3>ProRL V2 / ScaleRL 经验</h3>
+
+<p>2026/2 NVIDIA ProRL V2 用 REINFORCE++-baseline + 长训练复现了 1.5B SOTA 推理模型。仓库有专用脚本：</p>
+
+<pre><code>bash examples/scripts/train_prorlv2_math_hybrid_engine.sh</code></pre>
+
+<h2 class="section"><span class="secnum">9.8</span>DAPO：动态采样 + clip higher</h2>
+
+<p>字节 DAPO 论文提出的 GRPO 改进，OpenRLHF 通过组合 flag 实现：</p>
+
+<pre><code>--algo.advantage_estimator group_norm \
+--algo.dynamic_filtering_enable \              # 全对/全错的组丢掉
+--algo.dynamic_filtering_range 0.0 1.0 \
+--algo.clip_ratio_low 0.2 \                     # ★ 非对称 clip
+--algo.clip_ratio_high 0.28 \
+--algo.token_level_loss \                       # ★ token 级 loss（避免长 response 主导）
+--rollout.n_samples_per_prompt 16</code></pre>
+
+<p>仓库有专用脚本：</p>
+
+<pre><code>bash examples/scripts/train_dapo_ray_hybrid_engine.sh</code></pre>
+
+<h2 class="section"><span class="secnum">9.9</span>KL 项的两种放法</h2>
+
+<table>
+  <thead><tr><th>放法</th><th>含义</th><th>flag</th></tr></thead>
+  <tbody>
+    <tr>
+      <td>KL → reward</td>
+      <td>$r_\text{total} = r - \beta_\text{KL} \cdot (\log\pi_\theta - \log\pi_\text{ref})$</td>
+      <td><code>--algo.kl.in_reward</code>（默认）</td>
+    </tr>
+    <tr>
+      <td>KL → loss</td>
+      <td>policy loss 里加额外 KL 正则</td>
+      <td><code>--algo.kl.in_loss</code></td>
+    </tr>
+  </tbody>
+</table>
+
+<h3>KL 系数控制</h3>
+
+<table>
+  <thead><tr><th>flag</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>--algo.kl.init_coef</code></td>      <td>初始系数（典型 0.001 - 0.01）</td></tr>
+    <tr><td><code>--algo.kl.target</code></td>          <td>目标 KL（开自适应）</td></tr>
+    <tr><td><code>--algo.kl.horizon</code></td>          <td>自适应控制器周期</td></tr>
+    <tr><td><code>--algo.kl.use_adaptive</code></td>     <td>开自适应（推荐）</td></tr>
+  </tbody>
+</table>
+
+<p>自适应 KL：</p>
+
+<p>$$
+\beta_{t+1} = \beta_t \cdot \begin{cases}
+1 + \alpha & \text{if } \mathrm{KL}_t &gt; 2\,\text{target} \\
+1 - \alpha & \text{if } \mathrm{KL}_t &lt; 0.5\,\text{target} \\
+1 & \text{otherwise}
+\end{cases}
+$$</p>
+
+<p>OpenAI 经典做法，让 KL 维持在 target 附近。</p>
+
+<h2 class="section"><span class="secnum">9.10</span>选哪个算法</h2>
+
+<table>
+  <thead><tr><th>场景</th><th>推荐</th><th>理由</th></tr></thead>
+  <tbody>
+    <tr><td>有偏好数据 + RM 训好了</td>      <td>PPO</td>          <td>能用 token-level advantage</td></tr>
+    <tr><td>可验证 reward（数学 / 代码）</td><td>GRPO / RLOO</td>  <td>不用 critic，省显存</td></tr>
+    <tr><td>R1 风格长思考链</td>             <td>GRPO + DAPO</td>   <td>token-level loss + clip higher 稳定长 response</td></tr>
+    <tr><td>1.5B 小模型推理 RL</td>           <td>REINFORCE++-baseline</td><td>ProRL V2 / ScaleRL 验证</td></tr>
+    <tr><td>显存极紧</td>                    <td>REINFORCE++</td>   <td>n_samples=1 也能跑</td></tr>
+    <tr><td>偏好对齐（不是推理）</td>         <td>PPO 或 DPO</td>    <td>DPO 见下一节</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">9.11</span>顺便讲：DPO（offline）</h2>
+
+<p>OpenRLHF 也支持 DPO 系，但走<strong>独立 CLI</strong>（不通过 train_ppo_ray）：</p>
+
+<pre><code>python -m openrlhf.cli.train_dpo \
+  --pretrain &lt;SFT 模型&gt; \
+  --dataset &lt;preference 数据&gt; \
+  --apply_chat_template \
+  --max_len 4096 \
+  --train_batch_size 256 \
+  --micro_train_batch_size 4 \
+  --learning_rate 5e-7 \
+  --beta 0.1 \
+  --save_path ./dpo_output
+
+# 其他变体
+--ipo                       # IPO
+--label_smoothing 0.1       # cDPO</code></pre>
+
+<p>DPO 是 offline 算法，不需要 vLLM rollout 和四个 Ray group，资源消耗只有 PPO 的 1/4。<strong>偏好对齐任务首选</strong>。</p>
+
+<h2 class="section"><span class="secnum">9.12</span>6 个 advantage estimator 完整对照</h2>
+
+<p>本章前面提了 PPO / GRPO / RLOO / REINFORCE++。实际仓库 <code>--algo.advantage.estimator</code> 接受 6 种值（<code>openrlhf/trainer/ppo_utils/experience_maker.py:35</code>）。这是切算法时的查表：</p>
+
+<table>
+  <thead><tr><th style="width:180px">estimator</th><th>baseline</th><th>需要 critic</th><th>典型用</th></tr></thead>
+  <tbody>
+    <tr><td><code>"gae"</code>（默认）</td>             <td>GAE: $\hat A_t = \sum_l (\gamma\lambda)^l \delta_{t+l}$</td><td>✅</td>           <td>经典 PPO</td></tr>
+    <tr><td><code>"reinforce"</code></td>                <td>纯收益 $\sum \gamma^t r_t$（无 baseline）</td>            <td>❌</td>           <td>极简 REINFORCE</td></tr>
+    <tr><td><code>"reinforce_baseline"</code></td>      <td>batch mean: $R - \mathrm{mean}(R)$</td>                  <td>❌</td>           <td><strong>★ REINFORCE++-baseline，推理任务首选</strong></td></tr>
+    <tr><td><code>"rloo"</code></td>                     <td>留一法：$\tfrac{1}{n-1}\sum_{j\neq i} R_j$</td>           <td>❌</td>           <td>多样本 per-prompt 时</td></tr>
+    <tr><td><code>"group_norm"</code></td>                <td>GRPO group z-score：$\tfrac{R-\mu}{\sigma+\varepsilon}$</td><td>❌</td>           <td>组内归一</td></tr>
+    <tr><td><code>"dr_grpo"</code></td>                  <td>Dr.GRPO：组内减均值<strong>不除 std</strong></td>          <td>❌</td>           <td>简化版 GRPO，避免 std 退化</td></tr>
+  </tbody>
+</table>
+
+<p>选 estimator 的速决：</p>
+
+<ul>
+  <li><strong>有可信 RM + 求稳</strong>：GAE（经典 PPO）；</li>
+  <li><strong>推理任务 + 规则 reward</strong>：reinforce_baseline（ProRL V2 / ScaleRL 都用这个）；</li>
+  <li><strong>R1 风格 + 多样本</strong>：group_norm（GRPO）；</li>
+  <li><strong>显存极紧</strong>：reinforce 或 reinforce_baseline（无 critic 省 25%）。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">9.13</span>vLLM Importance Sampling 矫正三种</h2>
+
+<p>多样本 / 异步训练时 vLLM 采样的 logp 和训练侧重新算的 logp <strong>不完全一致</strong>（quantization、kernel 差异），需要 IS 矫正。<code>openrlhf/models/loss.py:188–210</code> 的 <code>PolicyLoss</code> 提供三种：</p>
+
+<table>
+  <thead><tr><th style="width:200px">--algo.is.mode</th><th>原理</th><th>什么时候用</th></tr></thead>
+  <tbody>
+    <tr><td><code>"tis"</code>（Token IS）</td>           <td>对 token-level <code>ratio</code> 做 <code>clamp(ratio, lo, hi)</code></td><td>常规多样本</td></tr>
+    <tr><td><code>"icepop"</code></td>                  <td>把 ratio 偏离 1 太远的 token 系数<strong>置 0</strong>（filter outlier）</td><td>vLLM/training 数值差异大时</td></tr>
+    <tr><td><code>"seq-mask-tis"</code></td>            <td>序列级 mask + token 级 TIS（混合）</td>                  <td>长 CoT，部分 token 失真</td></tr>
+  </tbody>
+</table>
+
+<p>启用方式：<code>--algo.advantage.is_correction_enable --algo.is.mode icepop</code>。ProRL V2 默认走 icepop。</p>
+
+<h2 class="section"><span class="secnum">9.14</span>DAPO 的两个独门改进</h2>
+
+<p>DAPO 不是新算法本体，而是<strong>"GRPO + 训练技巧组合"</strong>。看 <code>train_dapo_ray_hybrid_engine.sh</code> 能找到这两个关键 flag：</p>
+
+<table>
+  <thead><tr><th style="width:280px">flag</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>--actor.eps_clip_low_high 0.2 0.27</code></td>     <td>非对称 PPO clip：上界 0.27 大于下界 0.2，鼓励探索</td></tr>
+    <tr><td><code>--algo.dynamic_filtering_enable --algo.dynamic_filtering_range 0 1</code></td><td>过滤 group 内"全对/全错"无信号样本，省 RL step</td></tr>
+    <tr><td><code>--actor.token_level_loss_enable</code></td>           <td>token 级 loss reduction（更适合长 CoT）</td></tr>
+    <tr><td><code>--reward.stop_properly_penalty_coef 0.0</code></td>   <td>关掉"未停止"惩罚，让长 CoT 自由产生</td></tr>
+  </tbody>
+</table>
+
+<p>这四个 flag 单独看都不大，但配合起来让 R1 风格训练长度涌现更稳定。</p>
+
+<h2 class="section"><span class="secnum">9.15</span>这章你需要带走的</h2>
+
+<ul>
+  <li>OpenRLHF 5 种 RL 算法 + DPO 都收口在统一抽象下；</li>
+  <li><strong>切算法 = 改一个 advantage_estimator flag</strong>；</li>
+  <li>有 critic = PPO；无 critic = GRPO / RLOO / REINFORCE++ 系；</li>
+  <li>KL 默认进 reward，OpenAI 经典做法；KL 自适应控制器维持在 target；</li>
+  <li>可验证 reward 选 GRPO；偏好对齐选 DPO；最小显存选 REINFORCE++；</li>
+  <li>DAPO = GRPO + 动态采样 + 非对称 clip + token 级 loss。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch08.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">三种部署模式</div>
+  </a>
+  <a class="next" href="ch10.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">自定义 Reward 与数据</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 13 章 · 源码走读路线图 · PEFT</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">PEFT</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与最小 LoRA 例子</a></li>
+      <li><a data-num="03" href="ch03.html">QLoRA 4bit 最小例子</a></li>
+      <li><a data-num="04" href="ch04.html">三大抽象</a></li>
+      <li><a data-num="05" href="ch05.html">LoRA 深挖</a></li>
+      <li><a data-num="06" href="ch06.html">QLoRA 深挖</a></li>
+      <li><a data-num="07" href="ch07.html">AdaLoRA / DoRA</a></li>
+      <li><a data-num="08" href="ch08.html">IA³ 与其他低成本方法</a></li>
+      <li><a data-num="09" href="ch09.html">Prompt / Prefix / P-Tuning</a></li>
+      <li><a data-num="10" href="ch10.html">多 adapter 高级用法</a></li>
+      <li><a data-num="11" href="ch11.html">调试与踩坑</a></li>
+      <li><a data-num="12" href="ch12.html">写一个新的 PEFT 方法</a></li>
+      <li class="current"><a data-num="13" href="ch13.html">源码走读路线图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">PEFT</a>
+  <span class="sep">›</span>
+  第 13 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 13</div>
+  <h1>源码走读路线图与生态</h1>
+  <div class="meta">
+    <span>📌 commit <code>a106ff4c7061</code></span>
+    <span>2.7 万行 / 找问题落点 / 跟生态</span>
+  </div>
+</div>
+
+<p class="lead">
+  PEFT 仓库代码量约 2.7 万行（不算 tests / docs），整体结构清晰。
+  本章给一份"该按什么顺序读"的路线图，外加上下游生态、关键 commit、提 PR 指南。
+</p>
+
+<h2 class="section"><span class="secnum">13.1</span>仓库目录全景</h2>
+
+<pre><code>peft/                                 https://github.com/huggingface/peft
+├── src/peft/                         ★ 核心库
+│   ├── __init__.py                   公共 API 导出
+│   ├── auto.py                       AutoPeftModel 自动选 task
+│   ├── config.py                     PeftConfig 基类
+│   ├── peft_model.py                 ★ PeftModel + 任务子类（CausalLM 等）
+│   ├── mapping.py / mapping_func.py  ★ get_peft_model 入口
+│   ├── mixed_model.py                同一 base 上挂多种 tuner
+│   ├── functional.py                 一些纯函数 API
+│   ├── helpers.py                    辅助工具
+│   ├── tuners/                       ★ 40+ tuner 实现
+│   │   ├── tuners_utils.py            BaseTuner / BaseTunerLayer
+│   │   ├── lora/                     ★ LoRA + QLoRA + DoRA + 量化兼容
+│   │   ├── adalora/                  AdaLoRA
+│   │   ├── ia3/                       IA³
+│   │   ├── loha/ / lokr/ / oft/ / boft/ / hra/  正交家族
+│   │   ├── vera/ / fourierft/        实验性 LoRA 变种
+│   │   ├── prompt_tuning/ / prefix_tuning/ / p_tuning/  Prompt 系
+│   │   ├── multitask_prompt_tuning/
+│   │   ├── poly/                     Polytropon
+│   │   ├── adaption_prompt/          LLaMA-Adapter
+│   │   ├── trainable_tokens/         扩词表用
+│   │   ├── ...（还有 30+ 实验性 tuner）
+│   ├── utils/                        loftq / pissa / hub / hf save_load
+│   ├── optimizers/                   特定 PEFT 用的优化器（少）
+│   └── import_utils.py               可选依赖判断
+├── examples/                          ★ 80+ 跑得通的样例
+│   ├── lora_finetuning/
+│   ├── qlora_finetuning/
+│   ├── int8_training/
+│   ├── dora_finetuning/
+│   ├── loftq_finetuning/
+│   ├── pissa_finetuning/
+│   ├── lora_dreambooth/
+│   ├── multi_adapter_examples/
+│   └── ...（很多）
+├── tests/                             单元测试（也是好的"小例子"）
+├── docs/source/                      官方文档源
+├── method_comparison/                 PEFT 方法 benchmark
+└── scripts/</code></pre>
+
+<h2 class="section"><span class="secnum">13.2</span>建议的阅读顺序</h2>
+
+<table>
+  <thead><tr><th style="width:60px">优先级</th><th>文件</th><th>读什么</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td><code>src/peft/__init__.py</code></td>            <td>看公共 API 边界</td></tr>
+    <tr><td>2</td><td><code>src/peft/config.py</code></td>              <td>PeftConfig 基类</td></tr>
+    <tr><td>3</td><td><code>src/peft/mapping_func.py</code></td>        <td>get_peft_model 主入口</td></tr>
+    <tr><td>4</td><td><code>src/peft/peft_model.py</code></td>          <td>PeftModel / from_pretrained / save_pretrained</td></tr>
+    <tr><td>5</td><td><code>src/peft/tuners/tuners_utils.py</code></td><td>BaseTuner / BaseTunerLayer（每个 tuner 都继承）</td></tr>
+    <tr><td>6</td><td><code>src/peft/tuners/lora/config.py</code></td>  <td>最经典的 config</td></tr>
+    <tr><td>7</td><td><code>src/peft/tuners/lora/layer.py</code></td>   <td>LoRA 实现核心</td></tr>
+    <tr><td>8</td><td><code>src/peft/tuners/lora/model.py</code></td>   <td>LoraModel（注入 adapter）</td></tr>
+    <tr><td>9</td><td><code>src/peft/tuners/lora/bnb.py</code></td>     <td>量化兼容 layer 写法范本</td></tr>
+    <tr><td>10</td><td><code>src/peft/utils/save_and_load.py</code></td><td>adapter 怎么落盘</td></tr>
+    <tr><td>11</td><td><code>src/peft/tuners/ia3/</code></td>          <td>对比另一种 tuner 的实现差异</td></tr>
+    <tr><td>12</td><td><code>src/peft/tuners/prompt_tuning/</code></td><td>对比 prompt 系怎么不替换权重</td></tr>
+    <tr><td>13</td><td><code>src/peft/mixed_model.py</code></td>       <td>看多 tuner 共存怎么实现</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.3</span>核心调用栈一图速记</h2>
+
+<pre><code>用户 import peft
+   │
+get_peft_model(base, LoraConfig(...))           ← mapping_func.py
+   │
+   ├── PEFT_TYPE_TO_TUNER_MAPPING[LORA] → LoraModel
+   ├── PEFT_TYPE_TO_PEFT_MODEL_MAPPING[CAUSAL_LM][LORA] → PeftModelForCausalLM
+   └── PeftModelForCausalLM(base, cfg, "default")
+           │
+           └── base_model = LoraModel(base, {default: cfg}, "default")
+                   │
+                   ├── BaseTuner.inject_adapter
+                   │       └── for each module:
+                   │             _check_target_module_exists?
+                   │                → _create_and_replace
+                   │                       → ScaleLoraLinear / Linear8bitLt / Linear4bit
+                   ├── _mark_only_adapters_as_trainable
+                   └── return
+
+forward 路径:
+   PeftModel.forward
+       → base_model.forward
+       → 原 transformer.forward 但 q_proj / v_proj 已替换为 LoraLinear
+       → LoraLinear.forward = base_layer(x) + B(A(x)) * scaling</code></pre>
+
+<h2 class="section"><span class="secnum">13.4</span>关键 commit 时间线</h2>
+
+<table>
+  <thead><tr><th>时间</th><th>变更</th></tr></thead>
+  <tbody>
+    <tr><td>2022-12</td><td>项目首次开源（v0.1）</td></tr>
+    <tr><td>2023-04</td><td>QLoRA 集成（bnb 4bit + LoRA）</td></tr>
+    <tr><td>2023-07</td><td>多 adapter 一等公民（add_adapter / set_adapter）</td></tr>
+    <tr><td>2023-09</td><td>LoftQ 初始化</td></tr>
+    <tr><td>2023-12</td><td>AdaLoRA 重构 + IA³ / LoHa / LoKr 集成</td></tr>
+    <tr><td>2024-02</td><td>DoRA 加入</td></tr>
+    <tr><td>2024-03</td><td>VeRA 加入</td></tr>
+    <tr><td>2024-04</td><td>PiSSA / OLoRA 初始化</td></tr>
+    <tr><td>2024-06</td><td>OFT / BOFT / HRA 集成</td></tr>
+    <tr><td>2024-09</td><td>add_weighted_adapter 支持 TIES / DARE</td></tr>
+    <tr><td>2024-12</td><td>FourierFT / rsLoRA / Trainable Tokens</td></tr>
+    <tr><td>2025-Q1</td><td>TorchAO 量化兼容 / EVA 初始化</td></tr>
+    <tr><td>2025-Q2</td><td>40+ tuner / 长上下文兼容 / vLLM serving 适配</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.5</span>关联论文</h2>
+
+<table>
+  <thead><tr><th>论文</th><th>对应实现</th></tr></thead>
+  <tbody>
+    <tr><td>Hu et al., <strong>LoRA</strong>, 2021</td>                       <td>tuners/lora/</td></tr>
+    <tr><td>Zhang et al., <strong>AdaLoRA</strong>, 2023</td>                 <td>tuners/adalora/</td></tr>
+    <tr><td>Liu et al., <strong>(IA)³</strong>, 2022</td>                     <td>tuners/ia3/</td></tr>
+    <tr><td>Liu et al., <strong>DoRA</strong>, 2024</td>                      <td>tuners/lora/dora.py</td></tr>
+    <tr><td>Kopiczko et al., <strong>VeRA</strong>, 2024</td>                 <td>tuners/vera/</td></tr>
+    <tr><td>Dettmers et al., <strong>QLoRA</strong>, 2023</td>                <td>tuners/lora/bnb.py</td></tr>
+    <tr><td>Li et al., <strong>LoftQ</strong>, 2024</td>                      <td>utils/loftq_utils.py</td></tr>
+    <tr><td>Meng et al., <strong>PiSSA</strong>, 2024</td>                    <td>tuners/lora/layer.py（init）</td></tr>
+    <tr><td>Buyukakyuz et al., <strong>OLoRA</strong>, 2024</td>              <td>tuners/lora/layer.py（init）</td></tr>
+    <tr><td>Paischer et al., <strong>EVA</strong>, 2024</td>                  <td>tuners/lora/eva.py</td></tr>
+    <tr><td>Liu et al., <strong>LoHa</strong>, 2022</td>                      <td>tuners/loha/</td></tr>
+    <tr><td>Edalati et al., <strong>LoKr</strong> (KronA), 2022</td>           <td>tuners/lokr/</td></tr>
+    <tr><td>Qiu et al., <strong>OFT</strong>, 2023</td>                       <td>tuners/oft/</td></tr>
+    <tr><td>Liu et al., <strong>BOFT</strong>, 2024</td>                       <td>tuners/boft/</td></tr>
+    <tr><td>Lester et al., <strong>Prompt Tuning</strong>, 2021</td>          <td>tuners/prompt_tuning/</td></tr>
+    <tr><td>Li &amp; Liang, <strong>Prefix Tuning</strong>, 2021</td>         <td>tuners/prefix_tuning/</td></tr>
+    <tr><td>Liu et al., <strong>P-Tuning v2</strong>, 2022</td>               <td>tuners/p_tuning/ (+ prefix)</td></tr>
+    <tr><td>Yadav et al., <strong>TIES-Merging</strong>, 2023</td>            <td>add_weighted_adapter 内</td></tr>
+    <tr><td>Yu et al., <strong>DARE</strong>, 2024</td>                       <td>add_weighted_adapter 内</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.6</span>下游生态</h2>
+
+<table>
+  <thead><tr><th>项目</th><th>跟 PEFT 的关系</th></tr></thead>
+  <tbody>
+    <tr><td>transformers</td>          <td>底座，PEFT 直接对接</td></tr>
+    <tr><td>TRL</td>                   <td>SFT / DPO / GRPO trainer 默认走 PEFT</td></tr>
+    <tr><td>LLaMA-Factory</td>          <td>UI 包装，底层是 PEFT</td></tr>
+    <tr><td>Axolotl</td>                <td>YAML 包装，底层是 PEFT</td></tr>
+    <tr><td>Unsloth</td>                <td>用自家 fused kernel 跑 LoRA，但仍兼容 PEFT 的 adapter 格式</td></tr>
+    <tr><td>ms-swift</td>                <td>魔搭微调框架，也走 PEFT</td></tr>
+    <tr><td>vLLM</td>                    <td>支持多 LoRA 共享 base 推理</td></tr>
+    <tr><td>TGI / SGLang</td>            <td>同上</td></tr>
+    <tr><td>Diffusers</td>                <td>SD/SDXL 微调用 PEFT 的 LoRA / LoHa</td></tr>
+  </tbody>
+</table>
+
+<p>可以说"装了 transformers 就有 PEFT"已经是事实标准。</p>
+
+<h2 class="section"><span class="secnum">13.7</span>对照其他 PEFT 工具</h2>
+
+<table>
+  <thead><tr><th></th><th>HuggingFace PEFT</th><th>Adapter-Transformers</th><th>OpenDelta</th></tr></thead>
+  <tbody>
+    <tr><td>维护方</td>           <td>HuggingFace</td>            <td>UKP（已 archived，并入 HF）</td><td>清华 OpenBMB</td></tr>
+    <tr><td>覆盖算法</td>          <td>40+</td>                    <td>20+</td>                       <td>10+</td></tr>
+    <tr><td>多 adapter 支持</td>   <td>★★★★★</td>               <td>★★★★</td>                    <td>★★</td></tr>
+    <tr><td>量化集成</td>          <td>5+ 后端</td>                <td>无</td>                        <td>无</td></tr>
+    <tr><td>社区活跃度</td>        <td>极高</td>                    <td>低</td>                        <td>中</td></tr>
+  </tbody>
+</table>
+
+<p>结论：<strong>现在事实上的 PEFT 标准就是 HF PEFT</strong>。</p>
+
+<h2 class="section"><span class="secnum">13.8</span>社区入口</h2>
+
+<ul>
+  <li><strong>GitHub</strong>: <code>https://github.com/huggingface/peft</code>（21k+ ⭐）</li>
+  <li><strong>官方文档</strong>: <code>https://huggingface.co/docs/peft</code></li>
+  <li><strong>论坛</strong>: HuggingFace Discuss / GitHub Issues</li>
+  <li><strong>每周 PEFT digest</strong>: HF 博客</li>
+  <li><strong>新方法征集</strong>: 关注 <code>method_comparison/</code> 目录</li>
+</ul>
+
+<h2 class="section"><span class="secnum">13.9</span>提 issue / PR 礼仪</h2>
+
+<ol>
+  <li>提 bug：附 <strong>最小复现代码 + transformers/peft/torch 版本</strong>；</li>
+  <li>提 feature：先在 issue 里讨论范围；新方法要带论文链接；</li>
+  <li>PR：跑 <code>make quality</code>（ruff + mypy）；写测试到 <code>tests/</code>；</li>
+  <li>新 tuner 的 PR 通常需要 review 2-4 周；</li>
+  <li>commit 风格：<code>FEAT: ...</code> / <code>FIX: ...</code> / <code>DOC: ...</code> / <code>TST: ...</code>。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">13.10</span><code>examples/</code> 55 子目录速查</h2>
+
+<p>仓库的 <code>examples/</code> 已经有 55+ 个子目录，每个一份完整可跑脚本。按主题分类的查表：</p>
+
+<table>
+  <thead><tr><th style="width:240px">主题</th><th>子目录</th></tr></thead>
+  <tbody>
+    <tr><td><strong>LoRA 主流</strong></td>            <td><code>lora_finetuning/</code> / <code>causal_language_modeling/</code> / <code>sft/</code></td></tr>
+    <tr><td><strong>QLoRA / 量化</strong></td>          <td><code>int8_training/</code> / <code>fp4_finetuning/</code> / <code>qalora_finetuning/</code> / <code>loftq_finetuning/</code></td></tr>
+    <tr><td><strong>LoRA 初始化变种</strong></td>       <td><code>olora_finetuning/</code> / <code>pissa_finetuning/</code> / <code>eva_finetuning/</code> / <code>corda_finetuning/</code> / <code>monteclora_finetuning/</code></td></tr>
+    <tr><td><strong>LoRA 增强</strong></td>             <td><code>dora_finetuning/</code> / <code>lora_ga_finetuning/</code> / <code>lorafa_finetune/</code></td></tr>
+    <tr><td><strong>新方法</strong></td>                 <td><code>vera/</code> / <code>pvera/</code> / <code>shira_finetuning/</code> / <code>hira_finetuning/</code> / <code>randlora_finetuning/</code> / <code>delora_finetuning/</code> / <code>gralora_finetuning/</code> / <code>miss_finetuning/</code> / <code>lily_finetuning/</code> / <code>adamss_finetuning/</code></td></tr>
+    <tr><td><strong>正交家族</strong></td>               <td><code>boft_dreambooth/</code> / <code>boft_controlnet/</code> / <code>oft_dreambooth/</code> / <code>hra_dreambooth/</code></td></tr>
+    <tr><td><strong>多 adapter</strong></td>             <td><code>multi_adapter_examples/</code> / <code>arrow_multitask/</code></td></tr>
+    <tr><td><strong>多模态 / 视觉</strong></td>           <td><code>stable_diffusion/</code> / <code>lora_dreambooth/</code> / <code>image_classification/</code> / <code>semantic_segmentation/</code> / <code>feature_extraction/</code></td></tr>
+    <tr><td><strong>Prompt 系</strong></td>             <td><code>conditional_generation/</code> / <code>sequence_classification/</code>（T5 任务）</td></tr>
+    <tr><td><strong>特殊场景</strong></td>               <td><code>dna_language_models/</code>（DNA 序列） / <code>kappaTune/</code>（layer-wise target） / <code>ephemeral_gpu_offloading/</code></td></tr>
+  </tbody>
+</table>
+
+<p>新人最值得先打开的 5 份：</p>
+
+<ol>
+  <li><code>lora_finetuning/</code> — 最简 SFT；</li>
+  <li><code>loftq_finetuning/</code> — QLoRA + 不掉精度初始化；</li>
+  <li><code>dora_finetuning/</code> — DoRA 一键替换 LoRA；</li>
+  <li><code>multi_adapter_examples/</code> — 多 adapter add / set / weighted 全套；</li>
+  <li><code>pissa_finetuning/</code> — 快收敛 init 实战。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">13.11</span><code>method_comparison/</code>：PEFT 方法基准</h2>
+
+<p><code>repos/peft/method_comparison/</code> 是 PEFT 团队维护的<strong>方法级 benchmark</strong>。当下覆盖：</p>
+
+<table>
+  <thead><tr><th style="width:240px">benchmark</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>MetaMathQA/</code></td>           <td>~13B token 的数学题基准；评测各种 PEFT 方法在数学任务上的表现</td></tr>
+    <tr><td><code>text_generation_benchmark/</code></td><td>LLM 生成质量指标对比</td></tr>
+    <tr><td>Gradio Space 在线 dashboard</td>          <td><code>huggingface.co/spaces/peft-internal-testing/PEFT-method-comparison</code> 实时查最新对比</td></tr>
+  </tbody>
+</table>
+
+<p>每个方法的实验 config 是独立 JSON 文件，<strong>同 base + 同数据 + 不同方法</strong>跑出来公平对比。"我该选 LoRA 还是 DoRA？"——去这个 Space 看你的 base 模型 + 任务对应的 leaderboard。</p>
+
+<h2 class="section"><span class="secnum">13.12</span>跟着测试读 API</h2>
+
+<p>PEFT 的 <code>tests/</code> 不是单纯回归测试，是<strong>每个 tuner 用法的金标准最小例</strong>。下表是<strong>"想学 X，先 grep test_X.py"</strong>：</p>
+
+<table>
+  <thead><tr><th style="width:340px">测试文件</th><th>覆盖什么</th></tr></thead>
+  <tbody>
+    <tr><td><code>tests/test_initialization.py</code>（7,600+ 行）</td>     <td>所有 init 模式：default / gaussian / pissa / loftq / eva / olora / orthogonal</td></tr>
+    <tr><td><code>tests/test_lora_variants.py</code></td>                   <td>LoRA / DoRA / LoRA-GA</td></tr>
+    <tr><td><code>tests/test_vera.py</code></td>                            <td>VeRA shared random matrix</td></tr>
+    <tr><td><code>tests/test_boft.py</code></td>                            <td>BOFT 蝶形分解</td></tr>
+    <tr><td><code>tests/test_cpt.py</code> / <code>test_cartridge.py</code></td><td>新方法的入门示例</td></tr>
+    <tr><td><code>tests/test_common_gpu.py</code> (92 KB)</td>                <td>所有方法的 GPU 训练 e2e</td></tr>
+    <tr><td><code>tests/test_custom_models.py</code> (292 KB)</td>           <td>非 HF 标准架构上挂 PEFT</td></tr>
+    <tr><td><code>tests/test_lora_conversion.py</code></td>                  <td>merge / unmerge 等价</td></tr>
+    <tr><td><code>tests/test_auto.py</code></td>                             <td>AutoPeftModelForXxx 加载</td></tr>
+    <tr><td><code>tests/test_helpers.py</code></td>                          <td>target_modules / modules_to_save 选择逻辑</td></tr>
+    <tr><td><code>tests/test_gpu_examples.py</code> (273 KB)</td>             <td>真实场景训练（LLaMA / Mistral / Qwen 等）</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.13</span>给读者的下一步</h2>
+
+<ol>
+  <li>从 <code>examples/lora_finetuning/</code> 跑通一个最小例子；</li>
+  <li>读 <code>tuners/lora/layer.py</code>（不到 1000 行）把 LoRA 实现彻底搞懂；</li>
+  <li>读 <code>tuners/lora/bnb.py</code> 理解量化兼容怎么做；</li>
+  <li>读 <code>peft_model.py::PeftModelForCausalLM.forward</code>（看 prompt 系怎么注入）；</li>
+  <li>挑一个你感兴趣的新方法（DoRA / PiSSA / VeRA）读它的 layer.py；</li>
+  <li>按第 12 章实现一个属于自己的 PoC tuner。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">13.11</span>结语</h2>
+
+<p>
+  PEFT 是当前 LLM 微调生态的中枢——你看 LLaMA-Factory、Axolotl、TRL、ms-swift、vLLM、Diffusers，
+  底层都在调它。理解 PEFT 的三层抽象、能读懂 LoRA 的 layer.py，就掌握了 90% 的 PEFT 实战需求。
+</p>
+
+<p>
+  剩下的 10% 是新方法、量化集成、多 adapter 服务化——本书已经把每条线的入口都给你指了。
+  剩下的功夫在源码里。
+</p>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch12.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">写一个新的 PEFT 方法</div>
+  </a>
+  <a class="next" href="../../index.html">
+    <div class="direction">回 →</div>
+    <div class="title">总目录</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

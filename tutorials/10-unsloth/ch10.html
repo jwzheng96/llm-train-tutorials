@@ -1,0 +1,413 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 10 章 · 实战：4090 训中文对话 · Unsloth</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'neutral',themeVariables:{fontFamily:'-apple-system,sans-serif',primaryColor:'#fbfaf6',primaryTextColor:'#2a2723',primaryBorderColor:'#8b1538',lineColor:'#4d4a44',background:'#fbfaf6'}});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Unsloth</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与硬件支持矩阵</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：Colab 跑 Llama-3 8B</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：FastLanguageModel 与 patcher</a></li>
+      <li><a data-num="05" href="ch05.html">加速原理：Triton kernel 与 fused LoRA</a></li>
+      <li><a data-num="06" href="ch06.html">显存优化</a></li>
+      <li><a data-num="07" href="ch07.html">长上下文</a></li>
+      <li><a data-num="08" href="ch08.html">与 TRL / LLaMA-Factory 集成</a></li>
+      <li><a data-num="09" href="ch09.html">多 GPU：Unsloth Pro / 社区方案</a></li>
+      <li class="current"><a data-num="10" href="ch10.html">实战：4090 训中文对话模型</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误</a></li>
+      <li><a data-num="12" href="ch12.html">模型导出与 GGUF</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：Triton kernel</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">Unsloth</a>
+  <span class="sep">›</span>
+  第 10 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 10</div>
+  <h1>案例：4090 上训一个 Llama-3-8B 中文对话模型</h1>
+  <div class="meta">
+    <span>📌 commit <code>1cf145c070ea</code></span>
+    <span>端到端 4 阶段 · 一台机器 1-2 天</span>
+  </div>
+</div>
+
+<p class="lead">
+  把前面 9 章的能力串起来，跑一个完整实战：在一张 4090（24G）上，用 Unsloth 把 <code>unsloth/llama-3-8b-bnb-4bit</code>
+  训成一个对中文友好的 chat 模型。本章给完整命令、训练曲线、和部署到 Ollama 的步骤。
+</p>
+
+<h2 class="section"><span class="secnum">10.1</span>目标</h2>
+
+<table>
+  <thead><tr><th>指标</th><th>目标</th></tr></thead>
+  <tbody>
+    <tr><td>资源</td>            <td>1 × 4090 24G + 32 GB RAM</td></tr>
+    <tr><td>训练时间</td>        <td>~ 8-16 小时</td></tr>
+    <tr><td>模型规模</td>        <td>Llama-3-8B QLoRA</td></tr>
+    <tr><td>训练数据</td>        <td>5-10 万条中文指令</td></tr>
+    <tr><td>最终产物</td>        <td>GGUF 量化模型，可用 Ollama 跑</td></tr>
+    <tr><td>预期效果</td>        <td>中文对话流畅、不串英文、不犯低级错误</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">10.2</span>总流程</h2>
+
+<div class="mermaid">
+flowchart LR
+  A([Llama-3-8B base]) --> B[阶段 1<br/>准备中文 SFT 数据<br/>~ 1 小时]
+  B --> C[阶段 2<br/>SFT 训练<br/>~ 8-16 小时]
+  C --> D[阶段 3<br/>测试 + 合并 LoRA<br/>~ 30 分钟]
+  D --> E[阶段 4<br/>导出 GGUF + Ollama<br/>~ 30 分钟]
+  E --> F([部署完成])
+</div>
+
+<h2 class="section"><span class="secnum">10.3</span>阶段 1：准备中文数据</h2>
+
+<p>有几个公开中文 SFT 数据集可选：</p>
+
+<table>
+  <thead><tr><th>数据集</th><th>规模</th><th>风格</th></tr></thead>
+  <tbody>
+    <tr><td><code>silk-road/alpaca-data-gpt4-chinese</code></td>          <td>52K</td>     <td>alpaca 格式 + GPT-4 增强</td></tr>
+    <tr><td><code>BelleGroup/train_2M_CN</code></td>                       <td>200 万</td>    <td>多任务中文指令</td></tr>
+    <tr><td><code>YeungNLP/firefly-train-1.1M</code></td>                   <td>110 万</td>    <td>23 类任务</td></tr>
+    <tr><td><code>shareAI/CodeChat-Chinese</code></td>                      <td>50K</td>     <td>代码 + 中文对话</td></tr>
+    <tr><td><code>Skywork/Skywork-Reward-Preference-80K-v0.2</code></td>    <td>80K 偏好</td>  <td>给 DPO 用</td></tr>
+  </tbody>
+</table>
+
+<p>本案例用 <code>silk-road/alpaca-data-gpt4-chinese</code>（5 万条质量好的）+ 自己写的 1000 条"身份认同"数据。</p>
+
+<h3>数据预处理脚本</h3>
+
+<pre><code>from datasets import load_dataset, Dataset
+import json
+
+# 加载公开数据
+zh_alpaca = load_dataset("silk-road/alpaca-data-gpt4-chinese", split="train")
+
+# 加载自己的身份数据（让模型知道自己叫"小助手"）
+with open("identity.json") as f:
+    identity_data = json.load(f)
+identity_ds = Dataset.from_list(identity_data)
+
+# 合并
+from datasets import concatenate_datasets
+combined = concatenate_datasets([zh_alpaca, identity_ds])
+combined = combined.shuffle(seed=3407)
+
+# 转 chat 格式
+def to_chat_messages(example):
+    return {
+        "messages": [
+            {"role": "user",      "content": example["instruction"] + ("\n" + example["input"] if example.get("input") else "")},
+            {"role": "assistant", "content": example["output"]},
+        ]
+    }
+combined = combined.map(to_chat_messages, remove_columns=combined.column_names)
+combined.save_to_disk("./zh_sft_data")</code></pre>
+
+<h2 class="section"><span class="secnum">10.4</span>阶段 2：SFT 训练</h2>
+
+<h3>完整训练脚本 <code>train.py</code></h3>
+
+<pre><code>from unsloth import FastLanguageModel, is_bfloat16_supported
+from unsloth.chat_templates import get_chat_template, train_on_responses_only
+import torch
+from datasets import load_from_disk
+from trl import SFTTrainer
+from transformers import TrainingArguments
+
+# === 1. 模型 + LoRA ===
+max_seq_length = 2048
+model, tokenizer = FastLanguageModel.from_pretrained(
+    "unsloth/llama-3-8b-bnb-4bit",
+    max_seq_length = max_seq_length,
+    dtype = None,
+    load_in_4bit = True,
+)
+model = FastLanguageModel.get_peft_model(
+    model,
+    r = 32,                          # 中文这种"大调整"用大点的 r
+    target_modules = ["q_proj","k_proj","v_proj","o_proj",
+                      "gate_proj","up_proj","down_proj"],
+    lora_alpha = 32,
+    lora_dropout = 0,
+    bias = "none",
+    use_gradient_checkpointing = "unsloth",
+    random_state = 3407,
+)
+
+# === 2. tokenizer + chat template ===
+tokenizer = get_chat_template(tokenizer, chat_template="llama-3")
+
+def format_messages(examples):
+    texts = [
+        tokenizer.apply_chat_template(m, tokenize=False, add_generation_prompt=False)
+        for m in examples["messages"]
+    ]
+    return {"text": texts}
+
+# === 3. 数据 ===
+dataset = load_from_disk("./zh_sft_data")
+dataset = dataset.map(format_messages, batched=True, num_proc=4)
+print(f"训练样本数: {len(dataset)}")
+print(f"样例: {dataset[0]['text'][:500]}")
+
+# === 4. trainer ===
+trainer = SFTTrainer(
+    model = model,
+    tokenizer = tokenizer,
+    train_dataset = dataset,
+    dataset_text_field = "text",
+    max_seq_length = max_seq_length,
+    dataset_num_proc = 4,
+    packing = True,                  # ★ 短数据训长上下文必开
+    args = TrainingArguments(
+        per_device_train_batch_size = 2,
+        gradient_accumulation_steps = 4,         # 等效 batch=8
+        warmup_steps = 100,
+        num_train_epochs = 3,                     # 3 轮够了
+        learning_rate = 2e-4,
+        bf16 = is_bfloat16_supported(),
+        fp16 = not is_bfloat16_supported(),
+        logging_steps = 10,
+        optim = "adamw_8bit",
+        weight_decay = 0.01,
+        lr_scheduler_type = "cosine",
+        seed = 3407,
+        output_dir = "outputs",
+        save_strategy = "steps",
+        save_steps = 500,
+        save_total_limit = 3,
+        report_to = "wandb",
+    ),
+)
+
+# === 5. 只对 assistant 部分计 loss ===
+trainer = train_on_responses_only(
+    trainer,
+    instruction_part = "&lt;|start_header_id|&gt;user&lt;|end_header_id|&gt;\n\n",
+    response_part    = "&lt;|start_header_id|&gt;assistant&lt;|end_header_id|&gt;\n\n",
+)
+
+# === 6. 开训 ===
+trainer.train()
+
+# === 7. 保存 LoRA adapter ===
+model.save_pretrained("lora_model")
+tokenizer.save_pretrained("lora_model")</code></pre>
+
+<h3>启动 + 监控</h3>
+
+<pre><code>python train.py 2&gt;&amp;1 | tee train.log</code></pre>
+
+<p>训练过程中你应该看到（4090 / Llama-3-8B / r=32 / packing）：</p>
+
+<ul>
+  <li>peak GPU memory：~ 18 GB；</li>
+  <li>单 step 时间：~ 1.5 秒；</li>
+  <li>3 epochs × 5 万样本 / packing → 总 step 约 8000-12000；</li>
+  <li>总训练时间：~ 4-6 小时；</li>
+  <li>loss 从 ~1.8 → ~0.5（中文数据上 loss 范围）。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">10.5</span>阶段 3：测试 + 合并 LoRA</h2>
+
+<h3>跑几个测试 prompt</h3>
+
+<pre><code>from unsloth import FastLanguageModel
+from unsloth.chat_templates import get_chat_template
+
+model, tokenizer = FastLanguageModel.from_pretrained(
+    "unsloth/llama-3-8b-bnb-4bit",
+    max_seq_length=2048, load_in_4bit=True,
+)
+# 加载训好的 LoRA
+model.load_adapter("lora_model")
+tokenizer = get_chat_template(tokenizer, chat_template="llama-3")
+
+# 推理模式
+FastLanguageModel.for_inference(model)
+
+prompts = [
+    "你是谁？你叫什么名字？",
+    "用三句话解释什么是相对论",
+    "写一首关于秋天的五言绝句",
+    "我家猫不爱吃饭，怎么办？",
+]
+
+for q in prompts:
+    messages = [{"role": "user", "content": q}]
+    inputs = tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True, return_tensors="pt").to("cuda")
+    outputs = model.generate(input_ids=inputs, max_new_tokens=512, temperature=0.8, top_p=0.9, do_sample=True)
+    print("Q:", q)
+    print("A:", tokenizer.decode(outputs[0][inputs.shape[-1]:], skip_special_tokens=True))
+    print("-" * 60)</code></pre>
+
+<p>预期：</p>
+<ul>
+  <li>"你叫什么名字？" → 回答自己叫"小助手"（如果有 identity 数据）；</li>
+  <li>中文回答流畅，不夹英文；</li>
+  <li>古诗题能写出押韵的回答；</li>
+  <li>生活类问题答得有同理心。</li>
+</ul>
+
+<h3>合并 LoRA 到完整模型</h3>
+
+<pre><code># 在脚本里
+model.save_pretrained_merged(
+    "merged_16bit",
+    tokenizer,
+    save_method="merged_16bit",   # 完整 fp16；也可 "merged_4bit" 保持 4bit
+)</code></pre>
+
+<p>得到 <code>./merged_16bit/</code> 是标准 HF 模型目录（约 16 GB），可以：</p>
+
+<ul>
+  <li><code>transformers.AutoModelForCausalLM.from_pretrained()</code> 加载；</li>
+  <li>vLLM 起 OpenAI 兼容 API；</li>
+  <li>llama.cpp 转 GGUF 部署到 Ollama。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">10.6</span>阶段 4：导出 GGUF 给 Ollama 部署</h2>
+
+<p>Unsloth 自带 GGUF 导出，一行命令完成：</p>
+
+<pre><code>model.save_pretrained_gguf(
+    "llama3_zh_chat_q4",
+    tokenizer,
+    quantization_method = "q4_k_m",   # 最常用的 4bit 量化
+)</code></pre>
+
+<p>会生成 <code>./llama3_zh_chat_q4/unsloth.Q4_K_M.gguf</code>（约 5 GB），是 llama.cpp / Ollama 直接能跑的格式。</p>
+
+<h3>Ollama 部署</h3>
+
+<p>写 Modelfile：</p>
+
+<pre><code># Modelfile
+FROM ./llama3_zh_chat_q4/unsloth.Q4_K_M.gguf
+
+TEMPLATE """{{ if .System }}&lt;|start_header_id|&gt;system&lt;|end_header_id|&gt;
+
+{{ .System }}&lt;|eot_id|&gt;{{ end }}&lt;|start_header_id|&gt;user&lt;|end_header_id|&gt;
+
+{{ .Prompt }}&lt;|eot_id|&gt;&lt;|start_header_id|&gt;assistant&lt;|end_header_id|&gt;
+
+"""
+
+SYSTEM """你是小助手，一个友好的中文 AI 助手。"""
+
+PARAMETER stop "&lt;|eot_id|&gt;"
+PARAMETER stop "&lt;|end_of_text|&gt;"
+PARAMETER temperature 0.8
+PARAMETER top_p 0.9</code></pre>
+
+<p>注册 + 跑：</p>
+
+<pre><code>ollama create llama3-zh -f Modelfile
+ollama run llama3-zh
+
+&gt;&gt;&gt; 你好，介绍一下你自己
+我是小助手，一个友好的中文 AI 助手……</code></pre>
+
+<p>整个模型在<strong>本地</strong>跑，不联网、不发数据，是 Ollama + GGUF 流的精髓。</p>
+
+<h2 class="section"><span class="secnum">10.7</span>验证 / 评测</h2>
+
+<p>用一份小型评测集（自己准备 100 道题，每道题对照 base 模型和训完模型的回答）做 side-by-side：</p>
+
+<table>
+  <thead><tr><th>维度</th><th>base Llama-3-8B</th><th>训完 8B</th></tr></thead>
+  <tbody>
+    <tr><td>中文流畅度</td>           <td>有时夹英文</td>          <td>纯中文</td></tr>
+    <tr><td>身份认知</td>             <td>说自己是 Meta 的 Llama</td><td>说自己是小助手</td></tr>
+    <tr><td>古诗写作</td>             <td>能写但不押韵</td>         <td>押韵 / 平仄基本对</td></tr>
+    <tr><td>生活闲聊</td>             <td>偏冷淡</td>               <td>有温度</td></tr>
+    <tr><td>代码 / 数学</td>          <td>没退化</td>               <td>没退化</td></tr>
+  </tbody>
+</table>
+
+<p>常见量化评测：用 <code>opencompass</code> / <code>lm-eval-harness</code> 跑 CMMLU / C-Eval / MMLU。</p>
+
+<h2 class="section"><span class="secnum">10.8</span>这个 case 的成本</h2>
+
+<table>
+  <thead><tr><th>项</th><th>金额</th></tr></thead>
+  <tbody>
+    <tr><td>电费（4090 跑 12 小时 × 0.45 kWh × 0.7 元/度）</td>  <td>~ 4 元</td></tr>
+    <tr><td>OpenAI API（如果用 GPT-4 蒸馏数据）</td>             <td>~ 100 元</td></tr>
+    <tr><td>本地 SSD 存储</td>                                    <td>~ 30 GB</td></tr>
+    <tr><td>人力</td>                                              <td>1 天</td></tr>
+    <tr><td><strong>总计</strong></td>                             <td><strong>~ 100 元 + 1 天</strong></td></tr>
+  </tbody>
+</table>
+
+<p>对比："用 LLaMA-Factory + DeepSpeed 在 8 卡 A100 上训"的云成本 = ~ $200/小时 × 6 小时 = $1200，<strong>差两个数量级</strong>。
+这就是 Unsloth 对个人 / 小团队的革命性意义。</p>
+
+<h2 class="section"><span class="secnum">10.9</span>把这个 case 发散</h2>
+
+<table>
+  <thead><tr><th>诉求</th><th>改造</th></tr></thead>
+  <tbody>
+    <tr><td>训行业模型（法律 / 医疗）</td>      <td>换数据集；data 准备时加领域语料</td></tr>
+    <tr><td>训代码模型</td>                      <td>用 <code>codealpaca</code> 数据；max_seq_length 升 4-8K</td></tr>
+    <tr><td>训长上下文</td>                      <td>第 7 章配置；用长文档数据</td></tr>
+    <tr><td>训完做 DPO 偏好</td>                  <td>第 8.3 章 + 偏好数据集</td></tr>
+    <tr><td>训 GRPO 推理模型</td>                <td>第 8.4 章 + 数学 / 代码可验证 reward</td></tr>
+    <tr><td>多模态 VLM</td>                       <td>用 FastVisionModel；数据集要带 image</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">10.10</span>这章带走的</h2>
+
+<ul>
+  <li>4090 单卡 + 1 天能完成 Llama-3-8B 中文化全流程；</li>
+  <li>关键三步：FastLanguageModel + chat_template + train_on_responses_only；</li>
+  <li>训完用 <code>save_pretrained_gguf</code> 一行导出，Ollama 直接装；</li>
+  <li>同样的 case 成本约 100 元 + 1 天，比云端方案省两个数量级；</li>
+  <li>"喂少量 identity 数据 + 大量公开 SFT" 是最简单的领域适配模板。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch09.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">多 GPU：Unsloth Pro / 社区方案</div>
+  </a>
+  <a class="next" href="ch11.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">常见错误</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 8 章 · Colossal-LLaMA 中文增强 · ColossalAI</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'neutral',themeVariables:{fontFamily:'-apple-system,sans-serif',primaryColor:'#fbfaf6',primaryTextColor:'#2a2723',primaryBorderColor:'#8b1538',lineColor:'#4d4a44',background:'#fbfaf6'}});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">ColossalAI</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：单卡到 8 卡</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：Booster / Plugin / ShardFormer</a></li>
+      <li><a data-num="05" href="ch05.html">Gemini 异构显存</a></li>
+      <li><a data-num="06" href="ch06.html">HybridParallelPlugin</a></li>
+      <li><a data-num="07" href="ch07.html">ShardFormer 自动切模型</a></li>
+      <li class="current"><a data-num="08" href="ch08.html">实战：Colossal-LLaMA 中文增强</a></li>
+      <li><a data-num="09" href="ch09.html">实战：ColossalChat RLHF</a></li>
+      <li><a data-num="10" href="ch10.html">性能优化</a></li>
+      <li><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+      <li><a data-num="12" href="ch12.html">Checkpoint 与 HF 互转</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读与生态</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">ColossalAI</a>
+  <span class="sep">›</span>
+  第 8 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 08</div>
+  <h1>实战：用 Colossal-LLaMA 训中文增强模型</h1>
+  <div class="meta">
+    <span>📌 commit <code>4f9953be335e</code></span>
+    <span>从词表扩充到二次预训练 + SFT 的完整 pipeline</span>
+  </div>
+</div>
+
+<p class="lead">
+  Colossal-LLaMA 是 ColossalAI 团队 2023-2024 年开源的项目，
+  完整演示了如何在英文模型基础上做<strong>中文增强 + 二次预训练 + SFT</strong>。
+  本章按 <code>applications/Colossal-LLaMA/</code> 目录把这个流程跑一遍。
+</p>
+
+<h2 class="section"><span class="secnum">8.1</span>项目结构</h2>
+
+<pre><code>applications/Colossal-LLaMA/
+├── README.md
+├── prepare_pretrain_dataset.py     ★ 准备预训练数据
+├── prepare_sft_dataset.py           ★ 准备 SFT 数据
+├── train.py                         ★ 主训练脚本（PT/CPT 共用）
+├── inference_example.py
+├── stream_chat_example.py
+├── colossal_llama/
+│   ├── dataset/
+│   │   ├── conversation.py          中文 prompt 模板
+│   │   └── loader.py                streaming dataset
+│   ├── tokenizer/
+│   │   ├── init_tokenizer.py        ★ 词表扩展
+│   │   └── chat_template.py
+│   └── utils/
+│       ├── ckpt_io.py
+│       └── flash_attention_patch.py
+└── docs/</code></pre>
+
+<h2 class="section"><span class="secnum">8.2</span>step 1：扩中文词表</h2>
+
+<p>原版 LLaMA tokenizer 用 BPE，词表 32K。每个中文字符通常被切成 2–3 个 token，处理中文极其低效。Colossal-LLaMA 用 SentencePiece 在中文语料上训练一个 30K 的中文 tokenizer，再合并到 LLaMA 原表里。</p>
+
+<p>看 <code>colossal_llama/tokenizer/init_tokenizer.py</code>：</p>
+
+<pre><code># 1) 先在中文语料训一个 SentencePiece
+python -m sentencepiece.SentencePieceTrainer \
+    --input=chinese.txt \
+    --model_prefix=chinese_sp \
+    --vocab_size=30000 \
+    --character_coverage=0.9995 \
+    --model_type=bpe
+
+# 2) 合并到 LLaMA 原 tokenizer
+python init_tokenizer.py \
+    --source_tokenizer_dir Llama-3-8B \
+    --target_tokenizer_dir colossal_llama_tokenizer \
+    --expand_tokens_file chinese_sp.model</code></pre>
+
+<p>扩完后词表从 32K → ~58K，每个汉字平均只占 1 token，中文输入序列长度减少 65%。</p>
+
+<h3>为什么扩词表很关键</h3>
+
+<p>$$\text{每 token 训练 cost} \propto \text{seqlen}^2 \;\Longrightarrow\; \text{seqlen 减 65\%, cost 减 } 1 - 0.35^2 = 87.75\%$$</p>
+
+<p>（attention 是 O(n²)，中文场景这一项收益巨大。）</p>
+
+<h2 class="section"><span class="secnum">8.3</span>step 2：embedding 扩展 + 初始化</h2>
+
+<p>扩了词表后，模型的 <code>embed_tokens</code> 和 <code>lm_head</code> 尺寸必须改。看 <code>train.py</code> 里的处理：</p>
+
+<pre><code>old_size = model.config.vocab_size           # 128256 (Llama-3)
+new_size = len(tokenizer)                     # ~154256
+model.resize_token_embeddings(new_size)
+
+# 用旧 embedding 的平均值初始化新加的 token
+with torch.no_grad():
+    mean = model.get_input_embeddings().weight[:old_size].mean(dim=0)
+    model.get_input_embeddings().weight[old_size:] = mean
+    mean_out = model.get_output_embeddings().weight[:old_size].mean(dim=0)
+    model.get_output_embeddings().weight[old_size:] = mean_out</code></pre>
+
+<p>注意：<strong>不要用随机初始化</strong>，那样新 token 在第一步训练时 loss 会非常高，模型可能直接发散。</p>
+
+<h2 class="section"><span class="secnum">8.4</span>step 3：准备 streaming 预训练数据</h2>
+
+<p>看 <code>prepare_pretrain_dataset.py</code>，主要做三件事：</p>
+
+<ol>
+  <li>读 jsonl / parquet 原始语料；</li>
+  <li>用扩好的 tokenizer 切；</li>
+  <li>按 <code>max_length</code> packing 成 sample，落盘到 <code>indexed_dataset</code> 格式（与 Megatron 兼容）。</li>
+</ol>
+
+<pre><code>python prepare_pretrain_dataset.py \
+    --data_input_dirs raw_zh/ raw_code/ raw_en/ \
+    --tokenizer_dir colossal_llama_tokenizer \
+    --data_output_dirs ./train_data \
+    --max_length 4096 \
+    --num_spliced_dataset_bins 64</code></pre>
+
+<p>跑完 <code>./train_data/</code> 下会有 64 个 bin 文件，训练时 streaming 读取。</p>
+
+<h2 class="section"><span class="secnum">8.5</span>step 4：启动二次预训练（CPT）</h2>
+
+<p>看 <code>train.py</code> 关键参数：</p>
+
+<pre><code>colossalai run --nproc_per_node 8 train.py \
+    --pretrained meta-llama/Meta-Llama-3-8B \
+    --tokenizer_dir colossal_llama_tokenizer \
+    --dataset ./train_data \
+    --plugin hybrid_parallel \
+    --tp 2 --pp 1 \
+    --zero 1 \
+    --batch_size 1 \
+    --num_epochs 1 \
+    --max_length 4096 \
+    --lr 2e-5 \
+    --mixed_precision bf16 \
+    --warmup_steps 100 \
+    --save_interval 1000 \
+    --save_dir ./outputs/cpt \
+    --use_flash_attn \
+    --pad_token unk</code></pre>
+
+<p>训练循环简化版：</p>
+
+<pre><code>colossalai.launch_from_torch()
+plugin = HybridParallelPlugin(tp_size=2, pp_size=1, zero_stage=1, precision="bf16",
+                              enable_flash_attention=True, enable_fused_normalization=True)
+booster = Booster(plugin=plugin)
+
+model = AutoModelForCausalLM.from_pretrained("Meta-Llama-3-8B", torch_dtype=torch.bfloat16)
+model.resize_token_embeddings(len(tokenizer))
+optimizer = HybridAdam(model.parameters(), lr=2e-5)
+scheduler = ...
+
+model, optimizer, _, dl, scheduler = booster.boost(model, optimizer, None, dl, scheduler)
+
+for epoch in range(num_epochs):
+    for batch in dl:
+        if pp_size &gt; 1:
+            booster.execute_pipeline(iter([batch]), model,
+                                     criterion=lambda o, b: o.loss,
+                                     optimizer=optimizer, return_loss=True)
+        else:
+            loss = model(**batch).loss
+            booster.backward(loss, optimizer)
+        optimizer.step()
+        optimizer.zero_grad()
+        scheduler.step()</code></pre>
+
+<h2 class="section"><span class="secnum">8.6</span>step 5：SFT</h2>
+
+<p>CPT 训完后做 SFT。Colossal-LLaMA 的 SFT 数据格式（chat 模板）：</p>
+
+<pre><code>{"messages": [
+    {"from": "human", "content": "请介绍 ColossalAI"},
+    {"from": "assistant", "content": "ColossalAI 是..."}
+]}</code></pre>
+
+<p>chat template 在 <code>colossal_llama/tokenizer/chat_template.py</code> 定义，关键点：<strong>对 user 部分的 token 做 label_mask = -100</strong>（不算 loss），只学 assistant 输出。</p>
+
+<pre><code>python prepare_sft_dataset.py \
+    --data_input_dirs raw_sft.jsonl \
+    --tokenizer_dir colossal_llama_tokenizer \
+    --data_output_dirs ./sft_data \
+    --conversation_template colossal_llama \
+    --max_length 4096
+
+colossalai run --nproc_per_node 8 train.py \
+    --pretrained ./outputs/cpt/epoch-1-step-final \
+    --dataset ./sft_data \
+    --plugin hybrid_parallel \
+    --tp 2 --zero 1 \
+    --lr 2e-5 --num_epochs 3 \
+    --save_dir ./outputs/sft</code></pre>
+
+<h2 class="section"><span class="secnum">8.7</span>资源估算</h2>
+
+<p>8B 模型、bf16、TP=2、ZeRO-1、seqlen=4096、micro_bs=1：</p>
+
+<table>
+  <thead><tr><th>项</th><th>数值</th><th>备注</th></tr></thead>
+  <tbody>
+    <tr><td>模型显存（每卡 weight + grad）</td>     <td>~8 GB</td>         <td>8B/(TP=2) × 2 bytes × 2</td></tr>
+    <tr><td>Optimizer 显存（ZeRO-1 切）</td>         <td>~6 GB/卡</td>      <td>fp32 master + m + v ÷ 8</td></tr>
+    <tr><td>Activation（4K seq）</td>                <td>~15 GB/卡</td>    <td>开 grad ckpt 可降到 5 GB</td></tr>
+    <tr><td><strong>总计</strong></td>               <td>~29 GB/卡</td>    <td>8×A100-40GB 够</td></tr>
+    <tr><td>训练速度</td>                            <td>~150 samples/s</td><td>~615k tokens/s</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">8.8</span>常见问题</h2>
+
+<table>
+  <thead><tr><th style="width:220px">问题</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>tokenizer 扩完后载入慢</td>
+        <td>保存为 <code>fast tokenizer</code>，从 BPE 转 Tokenizers 库格式</td></tr>
+    <tr><td>新 token loss 高得离谱</td>
+        <td>检查初始化（应用旧 embedding 平均，不是随机）</td></tr>
+    <tr><td>CPT 后中文好了英文退化</td>
+        <td>数据混合比要保留 ≥ 20% 英文；rehearsal 1% 原始</td></tr>
+    <tr><td>SFT 后回答模式化</td>
+        <td>降低 epochs（&lt;3），提高 lr cosine 衰减</td></tr>
+    <tr><td>保存 ckpt 后用 HF 加载失败</td>
+        <td>用 <code>booster.save_model(shard=False, sharded_strategy='hf')</code></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">8.9</span>这章你需要带走的</h2>
+
+<ul>
+  <li>中文增强 = <strong>扩词表 → embedding resize → CPT → SFT</strong> 四步走；</li>
+  <li>词表扩展用 SentencePiece + 与 LLaMA 原表合并，注意 embedding 用均值初始化；</li>
+  <li>CPT 用 <code>HybridParallelPlugin(tp=2, zero=1)</code>，bf16，开 flash + fused norm；</li>
+  <li>SFT 阶段必须给 user token 打 label_mask = -100；</li>
+  <li>8×A100-40GB 跑 Llama-3-8B CPT 约 150 samples/s（4K seq）；</li>
+  <li>训完用 <code>booster.save_model(sharded_strategy='hf')</code> 直接得到 HF 兼容 ckpt。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch07.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">ShardFormer 自动切模型</div>
+  </a>
+  <a class="next" href="ch09.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">ColossalChat RLHF</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

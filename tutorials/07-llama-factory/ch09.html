@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 9 章 · 多模态 · LLaMA-Factory</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({
+  startOnLoad: true,
+  theme: 'neutral',
+  themeVariables: {
+    fontFamily: '-apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", sans-serif',
+    fontSize: '14px',
+    primaryColor: '#fbfaf6',
+    primaryTextColor: '#2a2723',
+    primaryBorderColor: '#8b1538',
+    lineColor: '#4d4a44',
+    secondaryColor: '#f3f1e8',
+    tertiaryColor: '#e9e6d9',
+    background: '#fbfaf6',
+    mainBkg: '#fbfaf6',
+    secondBkg: '#f3f1e8',
+    tertiaryTextColor: '#2a2723',
+    nodeBorder: '#c2bea9',
+    clusterBkg: '#f6f4eb',
+    clusterBorder: '#d6d3c4',
+    titleColor: '#8b1538',
+    edgeLabelBackground: '#fbfaf6',
+    textColor: '#2a2723'
+  },
+  flowchart: { htmlLabels: true, curve: 'basis' }
+});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">LLaMA-Factory</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">环境准备与安装</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：跑通你的第一次 LoRA SFT</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：6 类 args / template / …</a></li>
+      <li><a data-num="05" href="ch05.html">配置系统：YAML 全字段拆解</a></li>
+      <li><a data-num="06" href="ch06.html">SFT：全参 / LoRA / QLoRA / 长上下文</a></li>
+      <li><a data-num="07" href="ch07.html">DPO / ORPO / SimPO：偏好对齐</a></li>
+      <li><a data-num="08" href="ch08.html">PPO 与 GRPO：RLHF 全流程</a></li>
+      <li class="current"><a data-num="09" href="ch09.html">多模态：LLaVA / Qwen2-VL / Qwen…</a></li>
+      <li><a data-num="10" href="ch10.html">加速集成：DeepSpeed / FSDP / Uns…</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与调试</a></li>
+      <li><a data-num="12" href="ch12.html">模型导出：merge、量化、推理服务</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：Trainer 继承链与文件地图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">LLaMA-Factory</a>
+  <span class="sep">›</span>
+  第 9 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 09</div>
+  <h1>多模态：LLaVA / Qwen2-VL / Qwen3-VL 微调</h1>
+  <div class="meta"><span>📌 本章基于 src/llamafactory/data/mm_plugin.py 与 examples/train_lora/qwen3vl_*.yaml · commit 01398eb18dd4 。</span></div>
+</div>
+
+<h2>9.1 多模态模型在 LLaMA-Factory 里的统一处理</h2>
+
+<p>无论 LLaVA / Qwen-VL / Qwen2-VL / Qwen3-VL / InternVL / MiniCPM-V / GLM-4V，LLaMA-Factory 都用一个统一的"多模态插件"机制：</p>
+
+<div class="mermaid">
+flowchart LR
+  Raw["原始数据<br/>(text + images + videos)"] --> MMP["mm_plugin<br/>(每个模型一个 plugin)"]
+  MMP --> Embed["把 image/video token 拼进文本序列"]
+  Embed --> Tpl[template]
+  Tpl --> Tok["tokenizer + processor"]
+  Tok --> Trn["训练 loop（和文本完全相同）"]
+</div>
+
+<p>简单说：<strong>多模态被转成"含特殊 token 的文本序列"，剩下的流程和文本 SFT 一模一样</strong>。这就是为什么第 4 章那一份 6-args 配置体系完全能扩展到多模态。</p>
+
+<h2>9.2 一份多模态 YAML 长什么样</h2>
+
+<p>仓库自带 <code>examples/train_lora/qwen3vl_lora_sft.yaml</code>：</p>
+
+<pre><code>### model
+model_name_or_path: Qwen/Qwen3-VL-4B-Instruct
+image_max_pixels: 262144           # ★ 多模态特有：单图最大像素
+video_max_pixels: 16384            # ★ 多模态特有：单帧最大像素
+trust_remote_code: true
+
+### method
+stage: sft
+do_train: true
+finetuning_type: lora
+lora_rank: 8
+lora_target: all
+
+### dataset
+dataset: mllm_demo,identity,alpaca_en_demo    # ★ mllm_demo 是图文数据
+                                              # video: mllm_video_demo
+template: qwen3_vl_nothink                     # ★ template 必须是 _vl_ 版
+cutoff_len: 2048
+max_samples: 1000
+preprocessing_num_workers: 16
+dataloader_num_workers: 4
+...</code></pre>
+
+<p>和文本 SFT YAML 比对，多模态要改的就 4 个字段：</p>
+
+<table>
+  <thead><tr><th style="width:240px">字段</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>model_name_or_path</code></td>    <td>换成多模态基座（Qwen3-VL / LLaVA-1.5 / InternVL2 等）</td></tr>
+    <tr><td><code>image_max_pixels</code></td>      <td>限制每张图最大像素（避免 OOM）</td></tr>
+    <tr><td><code>video_max_pixels</code></td>      <td>限制每帧最大像素</td></tr>
+    <tr><td><code>template</code></td>             <td>必须是该模型的 vl 版（如 <code>qwen3_vl_nothink</code>、<code>llava</code>、<code>internvl2</code>）</td></tr>
+    <tr><td><code>dataset</code></td>              <td>多模态数据集</td></tr>
+  </tbody>
+</table>
+
+<h2>9.3 多模态数据格式</h2>
+
+<p>LLaMA-Factory 多模态走 <strong>sharegpt 格式 + <code>images</code> / <code>videos</code> 列</strong>。仓库 <code>data/mllm_demo.json</code> 是参考。一条样本长这样：</p>
+
+<pre><code>{
+  "messages": [
+    {
+      "role": "user",
+      "content": "&lt;image&gt;描述这张图片"
+    },
+    {
+      "role": "assistant",
+      "content": "这是一只猫，坐在窗台上看着窗外。"
+    }
+  ],
+  "images": ["data/images/cat.jpg"]
+}</code></pre>
+
+<p>在 <code>data/dataset_info.json</code> 中要这样注册：</p>
+
+<pre><code>{
+  "mllm_demo": {
+    "file_name": "mllm_demo.json",
+    "formatting": "sharegpt",
+    "columns": {
+      "messages": "messages",
+      "images":   "images"
+    }
+  }
+}</code></pre>
+
+<table>
+  <thead><tr><th style="width:160px">字段</th><th>占位符</th><th>对应列</th></tr></thead>
+  <tbody>
+    <tr><td>图片</td>  <td><code>&lt;image&gt;</code></td>   <td><code>images: [path, ...]</code></td></tr>
+    <tr><td>视频</td>  <td><code>&lt;video&gt;</code></td>   <td><code>videos: [path, ...]</code></td></tr>
+    <tr><td>音频</td>  <td><code>&lt;audio&gt;</code></td>   <td><code>audios: [path, ...]</code></td></tr>
+  </tbody>
+</table>
+
+<p>占位符必须出现在 <code>content</code> 里，<strong>个数和列表元素数对齐</strong>。一条样本里有 2 张图，那 <code>content</code> 必须出现 2 个 <code>&lt;image&gt;</code>。</p>
+
+<h2>9.4 mm_plugin：每个模型一个适配器</h2>
+
+<p><code>src/llamafactory/data/mm_plugin.py</code> 维护一组 Plugin，每个对应一种多模态架构。它们负责：</p>
+
+<ol>
+  <li>读取图像 / 视频文件（PIL / decord）；</li>
+  <li>调模型自己的 <code>image_processor</code> / <code>video_processor</code>；</li>
+  <li>把处理后的 visual feature 用<strong>正确数量</strong>的 placeholder token 占位到序列里；</li>
+  <li>训练时把 visual feature 替换回去。</li>
+</ol>
+
+<table>
+  <thead><tr><th style="width:200px">Plugin（命名风格）</th><th>支持模型</th></tr></thead>
+  <tbody>
+    <tr><td><code>LlavaPlugin</code></td>          <td>LLaVA-1.5 / 1.6</td></tr>
+    <tr><td><code>Qwen2VLPlugin</code></td>        <td>Qwen2-VL</td></tr>
+    <tr><td><code>Qwen3VLPlugin</code></td>        <td>Qwen3-VL（支持图 + 视频）</td></tr>
+    <tr><td><code>InternVLPlugin</code></td>       <td>InternVL2 / InternVL2.5</td></tr>
+    <tr><td><code>MiniCPMVPlugin</code></td>       <td>MiniCPM-V / MiniCPM-O</td></tr>
+    <tr><td><code>VideoLlavaPlugin</code></td>     <td>Video-LLaVA</td></tr>
+    <tr><td><code>PaliGemmaPlugin</code></td>      <td>PaliGemma / PaliGemma2</td></tr>
+  </tbody>
+</table>
+
+<p>遇到没列出的多模态新模型，通常是因为 LLaMA-Factory 还没适配。<strong>给项目提 PR 加一个 Plugin 是常见贡献方式</strong>。</p>
+
+<h2>9.5 多模态训练的特别注意</h2>
+
+<h3>显存分布</h3>
+<p>多模态训练显存 ≈ 文本部分 + visual encoder + 处理后的 visual feature。<code>image_max_pixels</code> 越大，第二项越大：</p>
+
+<table>
+  <thead><tr><th>image_max_pixels</th><th>边长（正方）</th><th>每张图的 visual token 数（Qwen2-VL 默认 patch=14）</th></tr></thead>
+  <tbody>
+    <tr><td>4096 (默认低)</td>    <td>≈ 64×64</td>     <td>~16</td></tr>
+    <tr><td>65536</td>            <td>≈ 256×256</td>   <td>~256</td></tr>
+    <tr><td>262144（demo 默认）</td><td>≈ 512×512</td>   <td>~1024</td></tr>
+    <tr><td>1048576</td>          <td>≈ 1024×1024</td> <td>~4096</td></tr>
+  </tbody>
+</table>
+
+<p>训练时如果一张样本含一张 1024×1024 大图 + 2048 文本 token，<strong>序列实际长度约 6000 token</strong>。<code>cutoff_len</code> 必须够大。</p>
+
+<h3>vision tower 是否参与训练</h3>
+
+<p>默认情况下 LLaMA-Factory<strong>冻结 visual encoder</strong>，只训语言侧 LoRA + projector。如果要训 vision tower：</p>
+
+<pre><code>finetuning_type: lora
+lora_target: all                  # 默认只覆盖 language 部分
+freeze_vision_tower: false        # 把 vision tower 放开
+freeze_multi_modal_projector: false  # connector 也放开</code></pre>
+
+<p>这种全开训练通常需要 ≥ 80 GB 显存。</p>
+
+<h3>视频训练</h3>
+
+<p>视频 = 多帧图像。LLaMA-Factory 在 <code>mm_plugin</code> 里做帧采样（默认稀疏均匀采样），<code>video_max_pixels</code> 限制每帧分辨率。常见 YAML 加一行：</p>
+
+<pre><code>video_fps: 1.0                    # 每秒采 1 帧
+video_max_pixels: 16384           # 每帧 ≈ 128×128
+video_min_pixels: 256</code></pre>
+
+<h2>9.6 多模态 + DPO / RM</h2>
+
+<p>LLaMA-Factory 多模态也可以走偏好对齐：</p>
+
+<pre><code>stage: dpo
+finetuning_type: lora
+template: qwen3_vl_nothink
+dataset: dpo_mllm_demo           # 同样格式 + chosen/rejected + images
+pref_loss: sigmoid</code></pre>
+
+<p><code>data/dpo_mllm_demo.json</code> 演示了 schema：</p>
+
+<pre><code>{
+  "conversations": [
+    {"from": "human", "value": "&lt;image&gt;评价这张图的构图"},
+    {"from": "gpt", "value": "..."}
+  ],
+  "chosen": {"from": "gpt", "value": "好回复"},
+  "rejected": {"from": "gpt", "value": "差回复"},
+  "images": ["..."]
+}</code></pre>
+
+<h2>9.7 多模态推理</h2>
+
+<pre><code>llamafactory-cli chat \
+  model_name_or_path=Qwen/Qwen3-VL-4B-Instruct \
+  adapter_name_or_path=saves/qwen3-vl-4b/lora/sft \
+  template=qwen3_vl_nothink</code></pre>
+
+<p>在 chat CLI 中用 <code>&lt;image&gt;path/to/img.png</code> 这种语法直接附图：</p>
+
+<pre><code>User: &lt;image&gt;/tmp/cat.jpg 请描述这张图
+Assistant: 一只橘色的猫坐在窗台上...</code></pre>
+
+<h2>9.8 常见踩坑</h2>
+
+<table>
+  <thead><tr><th style="width:240px">现象</th><th>原因</th><th>怎么修</th></tr></thead>
+  <tbody>
+    <tr><td>图未参与训练（loss 异常正常）</td>      <td><code>template</code> 写成非 vl 版</td>      <td>改用 <code>qwen3_vl_nothink</code> 等正确 vl template</td></tr>
+    <tr><td><code>RuntimeError: shape mismatch</code></td><td>占位符数 ≠ images 列长度</td>        <td>逐条数据集校验，必要时跑预处理脚本剔脏数据</td></tr>
+    <tr><td>显存爆 + 单条样本贼大</td>              <td>样本图过大</td>                              <td>调小 <code>image_max_pixels</code></td></tr>
+    <tr><td>训完模型看到图全输出"我看不见图"</td>    <td>train_on_prompt=true 把 visual tag 当训练目标</td><td>恢复默认 <code>train_on_prompt: false</code></td></tr>
+    <tr><td>视频读不进</td>                          <td>未装 decord</td>                              <td><code>pip install decord</code>；或导出 mp4 → 帧图片</td></tr>
+  </tbody>
+</table>
+
+<h2>9.9 <code>CompositeModel</code>：每个 VLM 在源码里"长什么样"</h2>
+
+<p>多模态模型形态千差万别，LLaMA-Factory 在 <code>src/llamafactory/model/model_utils/visual.py:39</code> 的 <code>CompositeModel</code> dataclass 用统一 schema 描述：</p>
+
+<pre><code># visual.py:39
+@dataclass
+class CompositeModel:
+    projector_keys: list[str]        # 多模态 projector 路径，如 ["multi_modal_projector"]
+    vision_model_keys: list[str]     # 视觉塔路径，默认会被 freeze
+    language_model_keys: list[str]   # 文本侧路径，用于选择性 freeze
+    lora_conflict_keys: list[str]    # 与 LoRA 不兼容的模块名</code></pre>
+
+<p>仓库里已经注册了若干 VLM 族（同文件后续）：</p>
+
+<table>
+  <thead><tr><th style="width:200px">VLM 模型族</th><th>projector_keys</th><th>vision_model_keys</th><th>特别处理</th></tr></thead>
+  <tbody>
+    <tr><td>LLaVA（line 302）</td>                <td><code>["multi_modal_projector"]</code></td>             <td>默认</td>                              <td>—</td></tr>
+    <tr><td>Qwen2-VL / Qwen3-VL（line 2073–2085）</td><td><code>["visual.merger"]</code></td>                  <td><code>["visual"]</code></td>          <td>video 支持</td></tr>
+    <tr><td>InternVL3（line 274）</td>             <td>默认</td>                                               <td>默认</td>                              <td>—</td></tr>
+    <tr><td>Gemma-3N（line 231）</td>              <td>默认 + audio_tower</td>                                 <td>默认</td>                              <td><code>lora_conflict_keys</code> 含 timm_model</td></tr>
+    <tr><td>LLaVA-Next / LLaVA-OneVision</td>     <td>默认</td>                                               <td>默认</td>                              <td>—</td></tr>
+    <tr><td>Qwen2.5-Omni / Qwen3-Omni</td>         <td><code>["model.embed_vision", "model.embed_audio"]</code></td><td>同上</td>                       <td><code>load_model</code> 会取 <code>.thinker</code> 子模型（loader.py:173）</td></tr>
+  </tbody>
+</table>
+
+<p>"我想训 Qwen3-VL 时只动 LM、冻 vision tower 和 projector"——这是<strong>默认行为</strong>（<code>freeze_vision_tower: true</code> + <code>freeze_multi_modal_projector: true</code> 默认 True）。要联训 projector，加一行 <code>freeze_multi_modal_projector: false</code>；要训 vision tower，再加 <code>freeze_vision_tower: false</code>。三者解耦。</p>
+
+<h2>9.10 <code>mm_plugin</code>：多模态数据预处理插件</h2>
+
+<p>每个 VLM 族的 image / video / audio 怎么 resize、怎么变 token、怎么拼到 prompt 里——逻辑都在 <code>src/llamafactory/data/mm_plugin.py</code> 的 plugin 类里，按模型族分实现。每个 plugin 实现这几个方法：</p>
+
+<table>
+  <thead><tr><th style="width:280px">方法</th><th>做什么</th></tr></thead>
+  <tbody>
+    <tr><td><code>process_messages(messages, images, videos, audios, processor)</code></td><td>把 <code>&lt;image&gt;</code> 占位符换成模型期望的 token 序列（数量由图大小决定）</td></tr>
+    <tr><td><code>process_token_ids(input_ids, labels, ...)</code></td><td>token 化后，把 image token 区段对应的 label 设为 -100（不计 loss）</td></tr>
+    <tr><td><code>get_mm_inputs(images, videos, audios, ...)</code></td>      <td>用 processor 真正预处理 PIL.Image / video / audio → tensor</td></tr>
+  </tbody>
+</table>
+
+<p>典型 plugin 命名：<code>Qwen2vlPlugin</code> / <code>Qwen2omniPlugin</code> / <code>InternvlPlugin</code> / <code>LlavaPlugin</code> / <code>LlavaNextPlugin</code> / <code>Gemma3Plugin</code> / <code>PaliGemmaPlugin</code> 等。template 注册时通过 <code>mm_plugin=...</code> 参数关联。"加一个新 VLM 支持"流程：</p>
+
+<ol>
+  <li>写一个 <code>MyVlmPlugin(BasePlugin)</code> 子类；</li>
+  <li>在 <code>visual.py</code> 注册一个 <code>CompositeModel</code>，标 projector / vision keys；</li>
+  <li>在 <code>data/template.py</code> 注册 template，传入新 plugin；</li>
+  <li>在 <code>data/dataset_info.json</code> 允许 columns 映射 <code>images / videos / audios</code> 字段。</li>
+</ol>
+
+<h2>9.11 关键 processor 字段（YAML 入口）</h2>
+
+<p>多模态 processor 的运行时行为，通过 <code>patcher.py:290–305</code> 从 <code>ModelArguments</code> 抽出来塞给 HF processor：</p>
+
+<table>
+  <thead><tr><th style="width:230px">YAML 字段</th><th>含义</th><th>典型值</th></tr></thead>
+  <tbody>
+    <tr><td><code>image_max_pixels</code></td>     <td>单图最大像素</td>                  <td><code>768*768</code></td></tr>
+    <tr><td><code>image_min_pixels</code></td>     <td>单图最小像素（防止图过小）</td>    <td><code>56*56</code></td></tr>
+    <tr><td><code>crop_to_patches</code></td>      <td>是否切成 patch（InternVL 系）</td><td>视模型</td></tr>
+    <tr><td><code>video_max_pixels</code></td>     <td>每帧最大像素</td>                  <td><code>128*128</code></td></tr>
+    <tr><td><code>video_fps</code></td>            <td>视频抽帧率</td>                    <td>2.0</td></tr>
+    <tr><td><code>video_maxlen</code></td>         <td>视频最长帧数</td>                  <td>16 / 32 / 64</td></tr>
+    <tr><td><code>audio_sampling_rate</code></td>  <td>音频采样率</td>                    <td>16000</td></tr>
+  </tbody>
+</table>
+
+<p>调显存最直接的两个旋钮：<code>image_max_pixels</code> 和 <code>video_maxlen</code>。前者控单图 token 数（Qwen2-VL 用 28×28 patch，<code>768*768</code> 约 729 个 visual token）；后者控视频总帧数。</p>
+
+<h2>9.12 projector 的 dtype 转换</h2>
+
+<p>QLoRA 跑 VLM 时偶尔 NaN，多半是 projector 输出 dtype 不一致。<code>visual.py:139–159</code> 的 <code>autocast_projector_dtype()</code> 给所有 projector 注册了一个 post-hook，<strong>把输出强转到 <code>compute_dtype</code></strong>。这是仓库自动加的，但你需要知道它存在——自定义 VLM plugin 时要把新的 projector 路径加进 <code>projector_keys</code>，否则 dtype 链就断了。</p>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch08.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">PPO 与 GRPO：RLHF 全流程</div>
+  </a>
+  <a class="next" href="ch10.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">加速集成：DeepSpeed / FSDP / Unsloth / FlashAttention</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 5 章 · Hydra 配置系统 · NeMo</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">NeMo</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装：Docker 是首选</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手</a></li>
+    <li><a data-num="04" href="ch04.html">NeMo Megatron 与 Megatron-Core</a></li>
+    <li class="current"><a data-num="05" href="ch05.html">Hydra 配置系统</a></li>
+    <li><a data-num="06" href="ch06.html">数据准备</a></li>
+    <li><a data-num="07" href="ch07.html">PEFT in NeMo</a></li>
+    <li><a data-num="08" href="ch08.html">NeMo Aligner</a></li>
+    <li><a data-num="09" href="ch09.html">多模态</a></li>
+    <li><a data-num="10" href="ch10.html">TensorRT-LLM 集成</a></li>
+    <li><a data-num="11" href="ch11.html">调试与调优</a></li>
+    <li><a data-num="12" href="ch12.html">Checkpoint 转换</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">NeMo</a><span class="sep">›</span>第 5 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 05</div>
+  <h1>Hydra 配置系统：YAML / override / interpolation</h1>
+  <div class="meta"><span>📌 commit <code>2ea3e0f</code></span><span>1.x 时代的灵魂，2.x 仍可用</span></div>
+</div>
+
+<p class="lead">NeMo 1.x 全部用 Hydra + YAML 驱动训练，2.x 改成 Python recipe，但 YAML 路径仍然完整保留。本章讲三件事：YAML 结构、命令行 override、配置组合。</p>
+
+<h2 class="section"><span class="secnum">5.1</span>Hydra 是什么</h2>
+
+<p>Hydra 是 Meta 开源的配置框架，三个核心特性：</p>
+
+<ul>
+  <li><strong>YAML 分层</strong>：可以引用其他文件，组成树状配置；</li>
+  <li><strong>命令行 override</strong>：<code>python train.py model.hidden_size=2048</code>，不用改 YAML；</li>
+  <li><strong>config group</strong>：<code>+model=llama3 +trainer=multi_gpu</code> 一行切换整组配置。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">5.2</span>NeMo 的 YAML 结构</h2>
+
+<p>典型 GPT 预训练 YAML（NeMo 1.x 风格，在 <code>examples/nlp/language_modeling/conf/</code>）：</p>
+
+<pre><code># megatron_gpt_config.yaml
+name: megatron_gpt
+restore_from_path: null
+
+trainer:
+  devices: 8
+  num_nodes: 1
+  accelerator: gpu
+  precision: bf16
+  max_steps: 100000
+  log_every_n_steps: 10
+  val_check_interval: 2000
+
+model:
+  micro_batch_size: 4
+  global_batch_size: 128
+  tensor_model_parallel_size: 2
+  pipeline_model_parallel_size: 1
+  encoder_seq_length: 4096
+  num_layers: 24
+  hidden_size: 2048
+  ffn_hidden_size: 8192
+  num_attention_heads: 16
+  init_method_std: 0.014
+  use_flash_attention: True
+  normalization: rmsnorm
+
+  data:
+    data_prefix:
+      - 0.7
+      - /data/pile/pile_text_document
+      - 0.3
+      - /data/code/code_text_document
+    splits_string: 998,1,1
+    seq_length: 4096
+
+  optim:
+    name: distributed_fused_adam
+    lr: 1e-4
+    weight_decay: 0.1
+    betas: [0.9, 0.95]</code></pre>
+
+<h2 class="section"><span class="secnum">5.3</span>命令行 override</h2>
+
+<pre><code># 简单 override
+python megatron_gpt_pretraining.py \
+    --config-path conf --config-name megatron_gpt_config \
+    model.hidden_size=4096 \
+    trainer.max_steps=200000
+
+# 添加新字段
+python ... +model.new_field=hello
+
+# 删除字段
+python ... ~model.optim.weight_decay
+
+# list override（注意双 [[ ]]）
+python ... model.data.data_prefix='[0.5, /a, 0.5, /b]'</code></pre>
+
+<h2 class="section"><span class="secnum">5.4</span>config group：组合不同配方</h2>
+
+<p>NeMo 把"模型架构 / 优化器 / 数据"拆成不同子目录，用 group 引用：</p>
+
+<pre><code>conf/
+├── megatron_gpt_config.yaml         # 主配置
+├── model/
+│   ├── llama3_8b.yaml
+│   ├── llama3_70b.yaml
+│   └── mixtral_8x7b.yaml
+└── optim/
+    ├── adam.yaml
+    └── adamw.yaml</code></pre>
+
+<pre><code># 命令行切换 model group
+python train.py +model=llama3_8b +optim=adamw
+
+# 主 YAML 里写
+defaults:
+  - model: llama3_8b
+  - optim: adamw
+  - _self_</code></pre>
+
+<h2 class="section"><span class="secnum">5.5</span>interpolation：引用其他字段</h2>
+
+<pre><code>model:
+  hidden_size: 4096
+  ffn_hidden_size: ${eval:${model.hidden_size} * 4}    # = 16384
+  num_attention_heads: 32
+  kv_channels: ${eval:${model.hidden_size} / ${model.num_attention_heads}}  # = 128
+
+trainer:
+  precision: bf16
+  log_dir: /logs/${name}/${oc.env:USER}
+  resume_from: ${trainer.log_dir}/last.ckpt</code></pre>
+
+<p><code>${...}</code> 是字段引用，<code>${eval:...}</code> 是数学求值，<code>${oc.env:VAR}</code> 是环境变量。</p>
+
+<h2 class="section"><span class="secnum">5.6</span>NeMo 2.x 怎么对接 Hydra</h2>
+
+<p>2.x 默认用 Python recipe。如果项目坚持用 YAML，仍可调用：</p>
+
+<pre><code>from nemo.collections.llm.recipes import gpt3_5b
+from hydra import compose, initialize
+
+with initialize(config_path="conf"):
+    cfg = compose(config_name="megatron_gpt_config",
+                  overrides=["model.hidden_size=2048"])
+
+# 把 OmegaConf 转成 recipe 等价
+recipe = gpt3_5b.pretrain_recipe_from_cfg(cfg)</code></pre>
+
+<p>大多数 NeMo 2.x 项目<strong>不用 Hydra</strong>，直接 Python 函数 + dataclass。</p>
+
+<h2 class="section"><span class="secnum">5.7</span>这章你需要带走的</h2>
+<ul>
+  <li>Hydra = YAML + 命令行 override + config group + interpolation；</li>
+  <li>典型 NeMo 1.x YAML 分四块：name / trainer / model / model.data + optim；</li>
+  <li>override 语法：<code>field=value</code>、加号添加、波浪号删除；</li>
+  <li>NeMo 2.x 默认走 Python recipe，但旧 YAML 项目仍能跑。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch04.html"><div class="direction">← 上一章</div><div class="title">NeMo Megatron 与 Megatron-Core</div></a>
+  <a class="next" href="ch06.html"><div class="direction">下一章 →</div><div class="title">数据准备</div></a>
+</div>
+</main></div></body></html>

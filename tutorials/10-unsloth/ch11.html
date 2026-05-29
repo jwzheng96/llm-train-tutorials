@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 11 章 · 常见错误 · Unsloth</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Unsloth</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与硬件支持矩阵</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：Colab 跑 Llama-3 8B</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：FastLanguageModel 与 patcher</a></li>
+      <li><a data-num="05" href="ch05.html">加速原理：Triton kernel 与 fused LoRA</a></li>
+      <li><a data-num="06" href="ch06.html">显存优化</a></li>
+      <li><a data-num="07" href="ch07.html">长上下文</a></li>
+      <li><a data-num="08" href="ch08.html">与 TRL / LLaMA-Factory 集成</a></li>
+      <li><a data-num="09" href="ch09.html">多 GPU：Unsloth Pro / 社区方案</a></li>
+      <li><a data-num="10" href="ch10.html">实战：4090 训中文对话模型</a></li>
+      <li class="current"><a data-num="11" href="ch11.html">常见错误</a></li>
+      <li><a data-num="12" href="ch12.html">模型导出与 GGUF</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：Triton kernel</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">Unsloth</a>
+  <span class="sep">›</span>
+  第 11 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 11</div>
+  <h1>常见错误：动态编译失败、kernel 兼容性</h1>
+  <div class="meta">
+    <span>📌 commit <code>1cf145c070ea</code></span>
+    <span>按"装 / 训 / 推" 三阶段分类</span>
+  </div>
+</div>
+
+<p class="lead">
+  Unsloth 通过 monkey patch + Triton JIT 编译来加速，意味着错误类型也跟普通框架不同。
+  本章按"安装 / 训练 / 推理 / 导出" 四阶段列出最常见的错误，给一份"看到这种现象 → 怎么修"的对照表。
+</p>
+
+<h2 class="section"><span class="secnum">11.1</span>调试金线</h2>
+
+<p>Unsloth 出错的优先排查顺序：</p>
+
+<ol>
+  <li><strong>看启动 log 顶部的 Unsloth banner</strong>：Transformers / PyTorch / CUDA / Triton 版本是否在支持范围；</li>
+  <li><strong>看 patcher report</strong>：哪些 kernel 是 TRITON、哪些是 PYTORCH（fallback）；</li>
+  <li><strong>是否能在官方 Colab notebook 上复现</strong>：能 → 环境问题；不能 → 数据 / 代码问题；</li>
+  <li><strong>git log 找最近的版本变化</strong>：Unsloth 高频迭代，可能上周还能跑的代码这周 break；</li>
+  <li>实在不行 → Unsloth Discord #help 频道，社区响应非常快。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">11.2</span>安装阶段错误</h2>
+
+<table>
+  <thead>
+    <tr><th style="width:300px">现象</th><th>原因</th><th>修复</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>ImportError: cannot import name 'XXX' from 'transformers'</code></td>
+      <td>transformers 升级后破坏 Unsloth patch</td>
+      <td>降级到 Unsloth README 推荐版本；或升级 Unsloth 到最新</td>
+    </tr>
+    <tr>
+      <td><code>ModuleNotFoundError: No module named 'unsloth_zoo'</code></td>
+      <td>缺依赖库</td>
+      <td><code>pip install unsloth-zoo</code></td>
+    </tr>
+    <tr>
+      <td>Windows 上 Triton import 错误</td>
+      <td>装了 <code>triton</code> 而不是 <code>triton-windows</code></td>
+      <td><code>pip uninstall triton && pip install triton-windows</code></td>
+    </tr>
+    <tr>
+      <td><code>RuntimeError: CUDA driver too old</code></td>
+      <td>driver 比 PyTorch 编译版本低</td>
+      <td>更新 NVIDIA driver</td>
+    </tr>
+    <tr>
+      <td><code>bitsandbytes: GPU not detected</code></td>
+      <td>bitsandbytes 是 CPU-only 版</td>
+      <td><code>pip install -U bitsandbytes</code>；Windows 用 jllllll whl</td>
+    </tr>
+    <tr>
+      <td><code>flash-attn</code> 编译失败</td>
+      <td>没限并行</td>
+      <td><code>MAX_JOBS=4 pip install flash-attn --no-build-isolation</code>；或不装，Unsloth 有 fallback</td>
+    </tr>
+    <tr>
+      <td>install.sh 卡在某一步</td>
+      <td>网络问题 / 镜像源</td>
+      <td>设 <code>HF_ENDPOINT=https://hf-mirror.com</code></td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.3</span>训练阶段错误</h2>
+
+<h3>OOM</h3>
+
+<table>
+  <thead><tr><th>现象</th><th>原因</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr>
+      <td>加载模型时就 OOM</td>
+      <td>模型不是 4bit / 太大</td>
+      <td>用 <code>unsloth/*-bnb-4bit</code> 预量化版</td>
+    </tr>
+    <tr>
+      <td>训练第 1 步 OOM</td>
+      <td>batch / seq / r 太大</td>
+      <td>第 6 章 11 条优化路径</td>
+    </tr>
+    <tr>
+      <td>训了几百步后 OOM</td>
+      <td>遇到长样本</td>
+      <td><code>SFTTrainer</code> 加 <code>max_seq_length</code> 卡住；或开 <code>packing=True</code></td>
+    </tr>
+    <tr>
+      <td>验证 / eval 时 OOM</td>
+      <td>eval 时 batch / 长度不一样</td>
+      <td>降 <code>per_device_eval_batch_size</code>；或干脆关掉 eval</td>
+    </tr>
+  </tbody>
+</table>
+
+<h3>Triton 编译错误</h3>
+
+<table>
+  <thead><tr><th>现象</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr>
+      <td><code>RuntimeError: Triton compilation failed</code></td>
+      <td>Triton 版本和 PyTorch / CUDA 不兼容；试 <code>pip install triton==3.0.0</code></td>
+    </tr>
+    <tr>
+      <td>训练第 1 步特别慢（几分钟）</td>
+      <td>正常，Triton kernel 首次 JIT 编译；之后会快</td>
+    </tr>
+    <tr>
+      <td><code>OutOfResources: Out of registers</code></td>
+      <td>block size 太大；多半是 hidden_size 异常；试降 LoRA r 或换 base 模型</td>
+    </tr>
+    <tr>
+      <td>不同 GPU 上结果不一致</td>
+      <td>SM 架构不同，Triton kernel 自动选不同 block size</td>
+    </tr>
+  </tbody>
+</table>
+
+<h3>数值 / NaN</h3>
+
+<table>
+  <thead><tr><th>现象</th><th>原因</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr>
+      <td>第 1 步就 loss=nan</td>
+      <td>数据格式坏 / template 错</td>
+      <td>检查样本；用 <code>tokenizer.apply_chat_template</code> 重新拼</td>
+    </tr>
+    <tr>
+      <td>fp16 下 NaN</td>
+      <td>数值溢出</td>
+      <td>用 <code>bf16=True</code>（Ampere+ 默认）</td>
+    </tr>
+    <tr>
+      <td>训到一半 NaN</td>
+      <td>lr 太大 / 数据 outlier</td>
+      <td>降 lr；查 outlier</td>
+    </tr>
+    <tr>
+      <td>loss 一直 = 0</td>
+      <td>train_on_responses_only 配错</td>
+      <td>核对 instruction_part / response_part 字符串</td>
+    </tr>
+  </tbody>
+</table>
+
+<h3>速度异常</h3>
+
+<table>
+  <thead><tr><th>现象</th><th>原因</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr>
+      <td>速度没比 HF + PEFT 快</td>
+      <td>patch 没生效</td>
+      <td>看启动 log "patcher report"，是否有 <code>= TRITON</code></td>
+    </tr>
+    <tr>
+      <td>训了几百步速度突然变慢</td>
+      <td>遇到长 seq batch，激活搬运慢</td>
+      <td>开 packing 让长度均匀</td>
+    </tr>
+    <tr>
+      <td>GPU 利用率低（&lt; 80%）</td>
+      <td>dataloader 太慢</td>
+      <td>升 <code>dataloader_num_workers</code></td>
+    </tr>
+    <tr>
+      <td>chat_template 不一致导致 loss 下降异常</td>
+      <td>训练用一个模板、推理用另一个</td>
+      <td>训练和推理都用 <code>get_chat_template(...)</code></td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.4</span>推理阶段错误</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>原因</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr>
+      <td>训完模型推理时全是乱码</td>
+      <td>没切 <code>for_inference</code> 模式</td>
+      <td><code>FastLanguageModel.for_inference(model)</code></td>
+    </tr>
+    <tr>
+      <td>推理速度非常慢</td>
+      <td>同上 + 没开 use_cache</td>
+      <td><code>model.generate(..., use_cache=True)</code></td>
+    </tr>
+    <tr>
+      <td>chat 输出夹特殊 token（<code>&lt;|eot_id|&gt;</code> 等）</td>
+      <td>generate 没设 stop tokens</td>
+      <td>用 <code>tokenizer.apply_chat_template(..., add_generation_prompt=True)</code> 拼输入</td>
+    </tr>
+    <tr>
+      <td>生成结果重复啰嗦</td>
+      <td>temperature=0 + greedy</td>
+      <td>temperature 升到 0.7-0.9；加 repetition_penalty=1.1</td>
+    </tr>
+    <tr>
+      <td>从 LoRA 适配器加载后推理乱码</td>
+      <td>没 patch 基座模型</td>
+      <td>用 <code>FastLanguageModel.from_pretrained()</code> 加载 base，然后 <code>model.load_adapter()</code></td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.5</span>导出 / 量化阶段错误</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>原因</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr>
+      <td><code>save_pretrained_merged</code> OOM</td>
+      <td>合并 LoRA 时显存爆</td>
+      <td>用 <code>save_method="merged_4bit"</code>；或 <code>device_map="cpu"</code></td>
+    </tr>
+    <tr>
+      <td><code>save_pretrained_gguf</code> 报 llama.cpp 编译错</td>
+      <td>llama.cpp 没装好</td>
+      <td>Unsloth 会自动 clone llama.cpp 并编译；如果失败手动 git clone + make</td>
+    </tr>
+    <tr>
+      <td>GGUF 转换后推理乱码</td>
+      <td>chat_template 没正确写到 Modelfile</td>
+      <td>在 Modelfile 显式写 TEMPLATE，参考第 10 章</td>
+    </tr>
+    <tr>
+      <td>合并后模型比基座大很多</td>
+      <td>没 merge，只是叠加</td>
+      <td>用 <code>save_method="merged_16bit"</code></td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.6</span>chat template 相关坑（最高频）</h2>
+
+<p>Unsloth 用户 50% 的"训完模型不对劲"都是 chat template 问题。三条原则：</p>
+
+<ol>
+  <li><strong>训练 / 推理 / 导出全部用同一个 template</strong>；</li>
+  <li>用 <code>get_chat_template(tokenizer, chat_template="...")</code> 统一管理；</li>
+  <li>导出 Ollama / vLLM 时<strong>显式</strong>把 template 写到 Modelfile / generation_config。</li>
+</ol>
+
+<p>常见错配：</p>
+
+<table>
+  <thead><tr><th>训练用</th><th>推理用</th><th>结果</th></tr></thead>
+  <tbody>
+    <tr><td>llama-3</td>           <td>chatml</td>        <td>模型不知道何时停，啰嗦</td></tr>
+    <tr><td>alpaca</td>            <td>llama-3</td>       <td>system prompt 失效</td></tr>
+    <tr><td>自定义</td>            <td>tokenizer 默认</td><td>整个对话格式错位</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.7</span>"为什么 Unsloth 没起作用" 自检</h2>
+
+<p>如果跑完发现速度 / 显存和 HF + PEFT 一样，按这个清单查：</p>
+
+<ol>
+  <li><code>print(unsloth.__version__)</code> 是否 ≥ 2026.5；</li>
+  <li>启动 log 顶部是否有 <code>==((====))==&nbsp; Unsloth 2026.x: Fast Llama patching</code>；</li>
+  <li>是否有 <code>RMSNorm = TRITON</code> / <code>LoRA = TRITON</code> 这类字样；</li>
+  <li>是否用了 <code>FastLanguageModel</code>，而不是直接 <code>AutoModelForCausalLM</code>；</li>
+  <li>是否用了 <code>FastLanguageModel.get_peft_model</code>，而不是直接 <code>peft.get_peft_model</code>；</li>
+  <li><code>use_gradient_checkpointing</code> 是否设为字符串 <code>"unsloth"</code> 而不是 <code>True</code>；</li>
+  <li>设 <code>UNSLOTH_DEBUG=1</code>，看 fallback 提示。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">11.8</span>提 issue 的最小清单</h2>
+
+<ol>
+  <li>Unsloth / unsloth-zoo / transformers / PyTorch / CUDA / Triton 版本；</li>
+  <li>GPU 型号；</li>
+  <li>启动 log 的完整 banner + patcher report；</li>
+  <li>能否在官方 Colab 上复现？</li>
+  <li>能否在 max_steps=2 + 最小样本上复现？</li>
+  <li>完整 Python stack trace。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">11.9</span>心法</h2>
+
+<div class="callout tip">
+  <span class="label">三句话</span>
+  <p>1. <strong>Unsloth 出错时，先看启动 log 的 patcher report</strong>，确认 TRITON 全开；</p>
+  <p>2. <strong>chat_template 训推一致</strong>，省 50% 的"训完不对劲"问题；</p>
+  <p>3. <strong>不要手动升级 transformers</strong>，跟着 Unsloth pin 走。</p>
+</div>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch10.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">实战：4090 训中文对话模型</div>
+  </a>
+  <a class="next" href="ch12.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">模型导出与 GGUF</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

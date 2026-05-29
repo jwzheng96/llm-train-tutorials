@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 5 章 · HybridFlow 架构详解 · verl</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({
+  startOnLoad: true,
+  theme: 'neutral',
+  themeVariables: {
+    fontFamily: '-apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", sans-serif',
+    fontSize: '14px',
+    primaryColor: '#fbfaf6',
+    primaryTextColor: '#2a2723',
+    primaryBorderColor: '#8b1538',
+    lineColor: '#4d4a44',
+    secondaryColor: '#f3f1e8',
+    tertiaryColor: '#e9e6d9',
+    background: '#fbfaf6',
+    mainBkg: '#fbfaf6',
+    secondBkg: '#f3f1e8',
+    tertiaryTextColor: '#2a2723',
+    nodeBorder: '#c2bea9',
+    clusterBkg: '#f6f4eb',
+    clusterBorder: '#d6d3c4',
+    titleColor: '#8b1538',
+    edgeLabelBackground: '#fbfaf6',
+    textColor: '#2a2723'
+  },
+  flowchart: { htmlLabels: true, curve: 'basis' }
+});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">verl</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：单机 GRPO 例子</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：Controller / WorkerGro…</a></li>
+      <li class="current"><a data-num="05" href="ch05.html">HybridFlow 架构详解</a></li>
+      <li><a data-num="06" href="ch06.html">训练后端：FSDP / Megatron 两条路</a></li>
+      <li><a data-num="07" href="ch07.html">采样后端：vLLM / SGLang / Tensor…</a></li>
+      <li><a data-num="08" href="ch08.html">配置系统：Hydra YAML</a></li>
+      <li><a data-num="09" href="ch09.html">算法：PPO / GRPO / DAPO 及变体</a></li>
+      <li><a data-num="10" href="ch10.html">自定义算法与 reward</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与性能调优</a></li>
+      <li><a data-num="12" href="ch12.html">案例：长思考链 GRPO（R1 风格）</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：调用栈与文件地图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">verl</a>
+  <span class="sep">›</span>
+  第 5 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 05</div>
+  <h1>HybridFlow 架构详解</h1>
+  <div class="meta"><span>📌 本章基于 HybridFlow 论文（ arXiv:2409.19256 ）+ verl/single_controller/ 、 verl/workers/ 、 verl/trainer/ppo/ray_trainer.py 源码 · commit 9c38b8bb1876 。</span></div>
+</div>
+
+<h2>5.1 HybridFlow 想解决的问题</h2>
+
+<p>之前的 RLHF 框架（DeepSpeed-Chat、OpenRLHF）有两个共同痛点：</p>
+
+<ol>
+  <li><strong>算法和系统耦合</strong>。算法工程师改 PPO loss，往往要懂 Ray Actor / DeepSpeed engine 才能改；</li>
+  <li><strong>计算与采样切换时显存浪费</strong>。训练时 actor 用 fp32 master、采样时 actor 转 fp16 + KV cache，两套权重并存。</li>
+</ol>
+
+<p>HybridFlow 给出的两件武器：</p>
+
+<table>
+  <thead><tr><th style="width:200px">武器</th><th>对应代码</th></tr></thead>
+  <tbody>
+    <tr><td><strong>Hybrid Controller</strong></td>     <td>controller / WorkerGroup 抽象（第 4 章已讲）</td></tr>
+    <tr><td><strong>3D-HybridEngine</strong></td>       <td>actor / rollout 共置 + 自动 weight resharding</td></tr>
+  </tbody>
+</table>
+
+<h2>5.2 Hybrid Controller：算法和系统解耦</h2>
+
+<p>这是 verl 区别于 OpenRLHF 的最大设计差异：</p>
+
+<table>
+  <thead><tr><th style="width:200px">维度</th><th>OpenRLHF</th><th>verl HybridFlow</th></tr></thead>
+  <tbody>
+    <tr><td>控制流</td>      <td>每个角色（actor/critic/rollout）各自跑 Ray Actor，互发消息</td><td>单进程 controller 调度</td></tr>
+    <tr><td>算法代码</td>     <td>看起来像 Ray actor 间消息流</td>                              <td>看起来像单机顺序代码</td></tr>
+    <tr><td>典型 PPO 主循环</td><td>多文件 / 多 Actor 协同</td>                                <td>单个 <code>RayPPOTrainer.fit()</code></td></tr>
+    <tr><td>添加新算法</td>   <td>要懂 Ray</td>                                                <td>只动 controller 单一文件</td></tr>
+  </tbody>
+</table>
+
+<p>实际看 <code>verl/trainer/ppo/ray_trainer.py · RayPPOTrainer.fit()</code>，PPO 主循环就是<strong>一个 for 循环 + 几个 RPC 调用</strong>。这就是 hybrid controller 的承诺。</p>
+
+<h2>5.3 3D-HybridEngine：actor / rollout 同卡共存</h2>
+
+<p>普通 RLHF 框架：</p>
+
+<p>$$
+\text{actor 占显存} = P_\text{train}\ (\text{含 fp32 master, m, v})
+\qquad
+\text{rollout 占显存} = P_\text{infer}\ (\text{含 fp16 + KV cache})
+$$</p>
+
+<p>如果 actor 和 rollout 各占一片卡，总显存 = $P_\text{train} + P_\text{infer}$。verl 选择把它们<strong>放在同一片卡上分时复用</strong>：</p>
+
+<div class="mermaid">
+sequenceDiagram
+  participant GPU as GPU 0-7
+  Note over GPU: 训练阶段
+  GPU->>GPU: FSDP/Megatron actor<br/>(fp32 master + bf16)
+  Note over GPU: ★ Resharding ★
+  GPU->>GPU: 卸载 optimizer state<br/>把 actor 权重 → vLLM 内存布局
+  Note over GPU: Rollout 阶段
+  GPU->>GPU: vLLM engine 跑 generate()
+  Note over GPU: ★ Resharding 回去 ★
+  GPU->>GPU: vLLM KV cache 释放<br/>恢复训练 actor
+  Note over GPU: 训练阶段
+  GPU->>GPU: 训练 micro batch
+</div>
+
+<p>关键技术挑战："训练的 actor 权重布局" ≠ "vLLM 推理的权重布局"，必须做<strong>权重 resharding</strong>。</p>
+
+<h2>5.4 权重 resharding 的"3D"</h2>
+
+<p>所谓 3D：</p>
+
+<table>
+  <thead><tr><th style="width:140px">维度</th><th>训练侧</th><th>推理侧</th></tr></thead>
+  <tbody>
+    <tr><td>Tensor Parallel</td>     <td>Megatron-Core 风格 TP</td>           <td>vLLM 自家 TP</td></tr>
+    <tr><td>Pipeline Parallel</td>   <td>Megatron PP</td>                    <td>vLLM 不分 stage</td></tr>
+    <tr><td>Data Parallel</td>       <td>FSDP / Megatron DP</td>             <td>每个 DP rank 独立 generate</td></tr>
+  </tbody>
+</table>
+
+<p>每次训练 → rollout 切换，必须做<strong>三维布局变换</strong>，把分片的训练权重凑成 vLLM 期望的格式。verl 的 <code>verl/workers/sharding_manager/</code> 就在干这件事。</p>
+
+<h2>5.5 完整数据流（GRPO 单步）</h2>
+
+<div class="mermaid">
+sequenceDiagram
+  participant C as Controller
+  participant A as Actor (training)
+  participant R as Rollout (vLLM)
+  participant Ref as Reference
+  participant Rwd as Reward
+  C->>A: 1. 切到推理模式（resharding）
+  A-->>R: weight resharding 完成
+  C->>R: 2. generate_sequences(prompts)
+  R-->>C: rollouts（responses）
+  C->>R: 3. 释放 KV cache
+  R-->>A: weight 回到训练布局
+  C->>Ref: 4. compute_log_prob(rollouts)
+  Ref-->>C: ref_logp
+  C->>Rwd: 5. compute_reward(rollouts)
+  Rwd-->>C: rewards
+  C->>C: 6. compute advantages (GRPO 组内归一)
+  loop ppo_epochs
+    C->>A: 7. update_actor(rollouts, advantages)
+  end
+</div>
+
+<p>整套流程对应 <code>RayPPOTrainer.fit()</code> 里的一个 for 循环。<strong>这就是 HybridFlow 的"看起来像单机"的代码体验</strong>。</p>
+
+<h2>5.6 ResourcePool 的放置策略</h2>
+
+<p>verl 支持三种放置：</p>
+
+<table>
+  <thead><tr><th style="width:170px">放置</th><th>谁和谁共置</th><th>典型场景</th></tr></thead>
+  <tbody>
+    <tr><td><strong>Colocated</strong>（默认）</td><td>actor + rollout 同卡</td>            <td>显存允许的常规训练</td></tr>
+    <tr><td><strong>Disaggregated</strong></td>    <td>actor 一片卡，rollout 另一片</td>     <td>大模型 + 高吞吐 rollout</td></tr>
+    <tr><td><strong>Hybrid</strong></td>           <td>部分共置部分分离</td>                  <td>专家路由 / 中等规模</td></tr>
+  </tbody>
+</table>
+
+<p>在 YAML 里通过 ResourcePool 配置实现：</p>
+
+<pre><code>actor_rollout_ref:
+  hybrid_engine: true        # colocated
+# 或
+actor_rollout_ref:
+  hybrid_engine: false       # disaggregated
+  rollout:
+    n_gpus_per_node: 4
+  actor:
+    n_gpus_per_node: 4</code></pre>
+
+<h2>5.7 异步采样（fully_async）</h2>
+
+<p>同步路径：rollout 完后才能训。<code>verl/experimental/fully_async_policy/</code> 实验性支持<strong>异步</strong>——rollout 持续跑、actor 间断更新，吞吐显著提升但要容忍 stale data。</p>
+
+<p>开启方式：</p>
+
+<pre><code>actor_rollout_ref.rollout.mode=async</code></pre>
+
+<p>新手不用碰，了解概念即可。</p>
+
+<h2>5.8 HybridFlow 与 OpenRLHF 的具体性能差异</h2>
+
+<table>
+  <thead><tr><th>对比项</th><th>OpenRLHF</th><th>verl</th></tr></thead>
+  <tbody>
+    <tr><td>actor / rollout 是否共置</td>      <td>默认分离</td>                <td>默认共置（hybrid engine）</td></tr>
+    <tr><td>显存峰值</td>                       <td>$P_\text{train} + P_\text{infer}$</td><td>$\max(P_\text{train}, P_\text{infer})$</td></tr>
+    <tr><td>训练 → rollout 切换开销</td>         <td>0（不切，靠 weight sync）</td><td>有 resharding，但通过 streaming 隐藏</td></tr>
+    <tr><td>训练后端</td>                       <td>DeepSpeed</td>              <td>FSDP / Megatron</td></tr>
+    <tr><td>采样后端</td>                       <td>vLLM</td>                   <td>vLLM / SGLang / TensorRT-LLM</td></tr>
+  </tbody>
+</table>
+
+<p>在同样硬件上，verl 通常显存使用更少，但单步训练 wall time 不一定更短（resharding 有成本）。</p>
+
+<h2>5.9 学术贡献与生态</h2>
+
+<table>
+  <thead><tr><th style="width:200px">论文 / 项目</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><a href="https://arxiv.org/abs/2409.19256">HybridFlow (EuroSys'25)</a></td><td>核心方法论文</td></tr>
+    <tr><td><a href="https://github.com/verl-project/verl-recipe">verl-recipe</a></td><td>各种业界 R1 / DAPO recipe 集合（已 submodule）</td></tr>
+    <tr><td><a href="https://github.com/verl-project/verl-omni">verl-omni</a></td>      <td>扩散与全模态后训练</td></tr>
+    <tr><td><a href="https://github.com/verl-project/vexact">vexact</a></td>            <td>零失配的 HF rollout 后端</td></tr>
+    <tr><td>Mind Lab + Megatron-bridge 训练万亿模型</td><td>2025/12 实战案例</td></tr>
+  </tbody>
+</table>
+
+<h2>5.10 <code>update_weights()</code>：训推权重同步真路径</h2>
+
+<p>5.3 那张时序图里的 "★ Resharding ★" 在源码里对应 <code>ActorRolloutRefWorker.update_weights()</code>（<code>verl/workers/engine_workers.py:659</code> 起）。它是 hybrid engine 的核心，<strong>每次 rollout 前都会被 controller 调一次</strong>。</p>
+
+<p>方法签名（简化）：</p>
+
+<pre><code>@register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
+def update_weights(self, global_steps: int):
+    if self.config.weight_sync.mode == "naive":
+        self._update_weights_naive(global_steps)
+    else:
+        self._update_weights_via_checkpoint_engine(global_steps)</code></pre>
+
+<p>两种 mode 的差异：</p>
+
+<table>
+  <thead><tr><th style="width:200px">mode</th><th>典型用在</th><th>路径</th></tr></thead>
+  <tbody>
+    <tr><td><strong><code>naive</code></strong></td>             <td>actor / rollout 同卡（默认）</td>                       <td>actor.engine → DTensor all-gather → 同进程内推给 vLLM/SGLang server adapter</td></tr>
+    <tr><td><strong><code>async / checkpoint</code></strong></td><td>actor / rollout 异机分离</td>                          <td>actor.engine → checkpoint engine（NCCL/Mooncake/NIXL）→ 跨节点送到 rollout</td></tr>
+  </tbody>
+</table>
+
+<p>naive 模式的 5 步流程（engine_workers.py:689–734）：</p>
+
+<ol>
+  <li><code>rollout.resume(tags=["weights"])</code>（line 699）—— 让 vLLM/SGLang server 从 sleep 醒回来，给"weights"留位置；</li>
+  <li><code>actor.engine.get_per_tensor_param()</code>（line 703–704）—— 一个生成器，逐张量 yield <code>(name, tensor)</code>。FSDP 这里做 DTensor all-gather，Megatron 做 PP broadcast；</li>
+  <li><code>rollout.update_weights(per_tensor_param, peft_config=..., global_steps=...)</code>（line 721）—— 流式推给 server adapter；</li>
+  <li>（可选）actor.engine offload 到 CPU 释放 GPU（<code>param_offload=True</code> 时）；</li>
+  <li><code>rollout.resume(tags=["kv_cache"])</code>（line 734）—— 让 server 再申请 KV cache 准备 generate。</li>
+</ol>
+
+<p><code>blocking=False</code> 这一点很关键：controller 发起 <code>update_weights</code> 后立刻拿到 future，可以并行做别的（比如启动数据 prefetch、统计 timer），等到真正调 <code>generate_sequences()</code> 时再 await。</p>
+
+<h2>5.11 <code>sleep_level</code> 与 <code>resume(tags)</code> 的语义</h2>
+
+<p>读 rollout 配置时经常碰到 <code>sleep_level: 1</code> / <code>sleep_level: 2</code>，意思常被误解：</p>
+
+<table>
+  <thead><tr><th style="width:140px">sleep_level</th><th>release 时释放什么</th><th>resume 时要"装回"什么</th><th>典型场景</th></tr></thead>
+  <tbody>
+    <tr><td>0</td>     <td>什么都不放</td>                        <td>—</td>                      <td>不开 hybrid engine</td></tr>
+    <tr><td>1</td>     <td>只释放 KV cache，<strong>base 权重留 GPU</strong></td><td>只 resume KV cache</td>   <td>LoRA 训练（base 不变，只换 adapter）</td></tr>
+    <tr><td>2</td>     <td>KV cache + 权重都释放（全 sleep）</td>   <td>weights + KV cache 都 resume</td><td>全参 RL（默认）</td></tr>
+  </tbody>
+</table>
+
+<p><code>resume(tags=...)</code> 是带标签的——只 wake up 指定 tag。所以才会看到 <code>resume(tags=["weights"])</code> + 后面 <code>resume(tags=["kv_cache"])</code> 这种<strong>分两步唤醒</strong>的写法：第一步先腾出权重位置准备接 update，第二步再申请 KV 准备 generate。两步之间，旧 KV 已经被释放，让 update_weights 拷贝有最大可用空间。</p>
+
+<p>对应源码：vLLM 这边是 <code>ServerAdapter._execute_method("wake_up", tags=[...])</code>（vllm_rollout.py:150–162）；SGLang 这边是 HTTP 调 <code>/release_memory_occupation</code> 与 <code>/resume_memory_occupation</code>（sglang_rollout.py:270 起）。</p>
+
+<h2>5.12 <code>get_per_tensor_param()</code>：训练侧的权重提取</h2>
+
+<p>这是 hybrid engine "魔法" 的真实施工方。<code>verl/workers/engine/base.py:150</code> 的 <code>BaseEngine</code> 定义：</p>
+
+<pre><code>def get_per_tensor_param(self) -&gt; Generator[Tuple[str, Tensor], None, None]:
+    """yield (name, tensor) one by one; 各后端各自实现 all-gather / broadcast"""</code></pre>
+
+<p>FSDP 实现要点：</p>
+
+<ul>
+  <li>对每个 FSDP-wrapped 参数调 <code>summon_full_params()</code> context 让 DTensor 在 rank 0 拼齐；</li>
+  <li>结合"layered summon"——大模型不能一次性 gather 全部参数，按 layer 分组，每组 yield 完之后释放；</li>
+  <li><code>base_sync_done</code> flag 跟踪"base 权重是否已经同步过"——LoRA 路径下，base 同步一次后续只增量推 adapter。</li>
+</ul>
+
+<p>Megatron 实现要点：</p>
+
+<ul>
+  <li>每个 PP stage 只持有自己的 layer 参数；先 PP broadcast 让所有 PP rank 都拿到本 stage 之外的权重；</li>
+  <li>broadcast 完后 rollout 拓扑只需要 DP，TP 部分由 vLLM/SGLang 自己重切；</li>
+  <li>用完立刻释放非本 stage 的参数，避免显存翻倍。</li>
+</ul>
+
+<h2>5.13 实验性：<code>fully_async_policy</code></h2>
+
+<p>5.7 已经提到 fully_async，这里展开它的真实数据流（<code>verl/experimental/fully_async_policy/</code>）：</p>
+
+<div class="mermaid">
+flowchart LR
+  RolloutCluster["Rollout cluster<br/>(独立 GPU 池)"]
+  TrainCluster["Train cluster<br/>(独立 GPU 池)"]
+  TQ["TransferQueue<br/>(experimental/transfer_queue/)"]
+  Buf["ReplayBuffer"]
+  RolloutCluster -->|trajectory stream| TQ
+  TQ -->|sample mini-batch| Buf
+  Buf -->|train step| TrainCluster
+  TrainCluster -->|NCCL param broadcast| RolloutCluster
+</div>
+
+<p>三条与默认 hybrid 路径的关键差异：</p>
+
+<ol>
+  <li><strong>rollout 和 train 不共卡</strong>——分两套 ResourcePool；</li>
+  <li><strong>trajectory 流式产出</strong>——rollout 持续往 TransferQueue 推，train 持续从 ReplayBuffer 拉；</li>
+  <li><strong>权重同步走 NCCL 直接 broadcast 到 rollout 进程</strong>——不经过 checkpoint engine，延迟比 disaggregated 模式低；</li>
+  <li>可设 <code>staleness_threshold</code> 控制 train 用多旧的 rollout 数据。</li>
+</ol>
+
+<p>README 公布的 benchmark：128 卡 Qwen2.5-7B DAPO，相对 colocate sync 提速 <strong>2.35×（FSDP）/ 2.67×（Megatron）</strong>。代价是 rollout 数据有 1-2 步延迟，对收敛影响很小但调参更难。</p>
+
+<h2>5.14 实验性：<code>one_step_off_policy</code></h2>
+
+<p>fully_async 太激进时还有个温和版：<code>verl/experimental/one_step_off_policy/</code>。它把训练和 rollout 的并行度限制为<strong>一步</strong>——train 用上一步的 rollout，rollout 跑下一步的，永不会更落后。</p>
+
+<table>
+  <thead><tr><th style="width:260px">特性</th><th>fully_async</th><th>one_step_off_policy</th></tr></thead>
+  <tbody>
+    <tr><td>rollout 延迟</td>            <td>可达数十步</td>          <td>固定 1 步</td></tr>
+    <tr><td>权重同步</td>                  <td>NCCL streaming</td>     <td>NCCL broadcast，一步一次</td></tr>
+    <tr><td>资源占用</td>                  <td>两套 GPU 池</td>         <td>两套 GPU 池，但自动 partition</td></tr>
+    <tr><td>实测加速（Qwen2.5-Math-7B DAPO）</td><td>—</td>            <td>+23-40%（Megatron 65.7 vs colocate 60.5 AIME 准确率）</td></tr>
+  </tbody>
+</table>
+
+<p>实战推荐顺序：colocate sync → one_step_off_policy → fully_async。前者最稳，后者最快但需要更细的资源分配能力。</p>
+
+<h2>5.15 <code>verl-omni</code> / <code>vexact</code> 概要</h2>
+
+<p>2026 上半年 verl 衍生出几个独立仓，本书不展开但需要知道存在：</p>
+
+<table>
+  <thead><tr><th style="width:200px">仓库</th><th>定位</th><th>什么时候用</th></tr></thead>
+  <tbody>
+    <tr><td><code>verl-project/verl-omni</code></td>     <td>扩散 + 文本 + 图像 + 音频统一 RL 后训练</td>           <td>多模态 RL 项目</td></tr>
+    <tr><td><code>verl-project/vexact</code></td>        <td>"零失配" rollout 后端：batch-invariant kernel，HF 直接做 rollout</td><td>调试时排除 rollout / training 数值差异</td></tr>
+    <tr><td><code>verl-project/verl-recipe</code></td>   <td>业界 R1 / DAPO / RetTool 等完整 recipe 集合</td>         <td>查复现脚本、看怎么搭长 CoT</td></tr>
+  </tbody>
+</table>
+
+<p>vexact 的核心 idea：训练侧 forward 和 rollout 侧 forward 数值上差异（即"训练 logits ≠ rollout logits"）是 PPO 不收敛的常见根因——vexact 用同一份 HF transformer 实现两侧 forward，<strong>逐 token logits 完全一致</strong>，让 importance ratio 永远 ≈ 1。代价是吞吐不如 vLLM/SGLang。建议把它<strong>当作"金标"</strong>，怀疑训推不一致时切过去对比一次。
+
+<h2>5.16 这章给你留下什么</h2>
+
+<ul>
+  <li>理解 HybridFlow 的"hybrid" 双关：hybrid controller + hybrid engine；</li>
+  <li>知道为什么 verl 显存更省（actor / rollout 共置）；</li>
+  <li>知道权重 resharding 是什么、为什么需要；</li>
+  <li>知道 colocated / disaggregated / hybrid 三种放置如何选；</li>
+  <li>读 <code>RayPPOTrainer.fit()</code> 时不会迷失方向。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch04.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">核心概念：Controller / WorkerGroup / ResourcePool</div>
+  </a>
+  <a class="next" href="ch06.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">训练后端：FSDP / Megatron 两条路</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

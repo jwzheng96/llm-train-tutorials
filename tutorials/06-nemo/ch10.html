@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 10 章 · TensorRT-LLM 集成 · NeMo</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">NeMo</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装：Docker 是首选</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手</a></li>
+    <li><a data-num="04" href="ch04.html">NeMo Megatron 与 Megatron-Core</a></li>
+    <li><a data-num="05" href="ch05.html">Hydra 配置系统</a></li>
+    <li><a data-num="06" href="ch06.html">数据准备</a></li>
+    <li><a data-num="07" href="ch07.html">PEFT in NeMo</a></li>
+    <li><a data-num="08" href="ch08.html">NeMo Aligner</a></li>
+    <li><a data-num="09" href="ch09.html">多模态</a></li>
+    <li class="current"><a data-num="10" href="ch10.html">TensorRT-LLM 集成</a></li>
+    <li><a data-num="11" href="ch11.html">调试与调优</a></li>
+    <li><a data-num="12" href="ch12.html">Checkpoint 转换</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">NeMo</a><span class="sep">›</span>第 10 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 10</div>
+  <h1>TensorRT-LLM 集成：训完直接出 engine</h1>
+  <div class="meta"><span>📌 commit <code>2ea3e0f</code></span><span>NeMo → TRT-LLM → Triton 部署链路</span></div>
+</div>
+
+<p class="lead">NVIDIA 训练栈的最后一步是把 NeMo .nemo 模型转成 TensorRT-LLM engine，再喂给 Triton 推理服务器。本章把这条链路串起来。</p>
+
+<h2 class="section"><span class="secnum">10.1</span>整体流程</h2>
+
+<pre><code>NeMo .nemo  ──▶  HF checkpoint  ──▶  TRT-LLM engine  ──▶  Triton server
+   (训练)         (中间格式)          (优化的 .engine)     (HTTP API)</code></pre>
+
+<h2 class="section"><span class="secnum">10.2</span>nemo → HF</h2>
+
+<p>看 ch12 详细讲，这里给一个简版：</p>
+
+<pre><code>python scripts/checkpoint_converters/convert_llama_nemo_to_hf.py \
+    --input_name_or_path ./llama3_8b.nemo \
+    --output_path ./llama3_8b_hf</code></pre>
+
+<h2 class="section"><span class="secnum">10.3</span>HF → TRT-LLM</h2>
+
+<pre><code># 在 TensorRT-LLM 仓库内
+python examples/llama/convert_checkpoint.py \
+    --model_dir ./llama3_8b_hf \
+    --output_dir ./trt_ckpt \
+    --dtype bfloat16 \
+    --tp_size 2
+
+# 编译 engine
+trtllm-build \
+    --checkpoint_dir ./trt_ckpt \
+    --output_dir ./trt_engine \
+    --gemm_plugin bfloat16 \
+    --max_input_len 4096 --max_output_len 1024 \
+    --max_batch_size 32 \
+    --paged_kv_cache enable \
+    --use_paged_context_fmha enable</code></pre>
+
+<p>编译一次约 5-10 分钟，产出 <code>./trt_engine/*.engine</code>。</p>
+
+<h2 class="section"><span class="secnum">10.4</span>量化选项</h2>
+
+<table>
+  <thead><tr><th>方案</th><th>位宽</th><th>典型加速</th><th>命令</th></tr></thead>
+  <tbody>
+    <tr><td>bf16</td><td>16</td><td>1.0× baseline</td><td>默认</td></tr>
+    <tr><td>FP8</td><td>8</td><td>1.8-2.2×</td><td><code>--quant_ckpt_path ... --use_fp8</code>（H100/H200）</td></tr>
+    <tr><td>INT8 SmoothQuant</td><td>8</td><td>1.5-1.8×</td><td><code>--smoothquant 0.5</code></td></tr>
+    <tr><td>INT4 AWQ</td><td>4</td><td>2.5-3.5×</td><td>先 AWQ 量化，再 build</td></tr>
+    <tr><td>INT4 GPTQ</td><td>4</td><td>2.5-3.5×</td><td>先 GPTQ 量化，再 build</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">10.5</span>跑起 Triton</h2>
+
+<pre><code>tritonserver --model-repository=./model_repository
+
+# model_repository 结构
+model_repository/
+├── llama3-8b/
+│   ├── 1/
+│   │   └── trt_engine/*.engine
+│   └── config.pbtxt</code></pre>
+
+<p>测试：</p>
+
+<pre><code>curl -X POST http://localhost:8000/v2/models/llama3-8b/generate \
+    -d '{"text_input":"你好","max_tokens":50}'</code></pre>
+
+<h2 class="section"><span class="secnum">10.6</span>性能对比</h2>
+
+<p>Llama-3-8B、A100-80GB、batch=32、prompt=512、output=128：</p>
+
+<table>
+  <thead><tr><th>方案</th><th>tokens/s</th><th>latency p50</th></tr></thead>
+  <tbody>
+    <tr><td>HF transformers (bf16)</td><td>~3,500</td><td>~85 ms</td></tr>
+    <tr><td>vLLM (bf16)</td><td>~12,000</td><td>~32 ms</td></tr>
+    <tr><td>TRT-LLM (bf16)</td><td>~14,000</td><td>~28 ms</td></tr>
+    <tr><td>TRT-LLM (FP8, H100)</td><td>~26,000</td><td>~16 ms</td></tr>
+    <tr><td>TRT-LLM (INT4 AWQ)</td><td>~32,000</td><td>~12 ms</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">10.7</span>NIM：NVIDIA 一体化部署</h2>
+
+<p>2024+ NVIDIA 推出 NIM（NVIDIA Inference Microservices），把 TRT-LLM + Triton + 优化全包，开箱即用 Docker：</p>
+
+<pre><code>docker run --gpus all -p 8000:8000 nvcr.io/nim/meta/llama-3-8b-instruct:1.0.0</code></pre>
+
+<p>对自家 finetune 模型不适用，但对开源公开模型是最快上线方式。</p>
+
+<h2 class="section"><span class="secnum">10.8</span>常见错误</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>convert_checkpoint 报 shape mismatch</td><td>tp_size 不对；要和后续 build 一致</td></tr>
+    <tr><td>build 时 OOM</td><td>降 max_batch_size；分 build_config 优化器</td></tr>
+    <tr><td>跑起来精度变差</td><td>FP8 / INT8 都有精度损失；先 bf16 验证，再量化</td></tr>
+    <tr><td>Triton 启动 model 加载失败</td><td>config.pbtxt 里的 backend / parameters 没对</td></tr>
+    <tr><td>多卡 TP 不行</td><td>TRT-LLM 要 NCCL；查 NCCL 环境</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">10.9</span>这章你需要带走的</h2>
+<ul>
+  <li>NeMo → HF → TRT-LLM → Triton 是 NVIDIA 一站式链路；</li>
+  <li>TRT-LLM 比 vLLM 略快、比 transformers 快 4-8×；</li>
+  <li>FP8（H100）和 INT4 AWQ 是主要量化方式，能再 2× 加速；</li>
+  <li>开箱即用的公开模型部署用 NIM Docker，自家 finetune 走完整链路。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch09.html"><div class="direction">← 上一章</div><div class="title">多模态</div></a>
+  <a class="next" href="ch11.html"><div class="direction">下一章 →</div><div class="title">调试与调优</div></a>
+</div>
+</main></div></body></html>

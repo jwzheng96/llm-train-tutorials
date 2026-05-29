@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 12 章 · 导出与 Inference · Axolotl</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Axolotl</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装：Docker / Modal / 本地</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 QLoRA</a></li>
+    <li><a data-num="04" href="ch04.html">配置文件结构</a></li>
+    <li><a data-num="05" href="ch05.html">数据集格式与 type</a></li>
+    <li><a data-num="06" href="ch06.html">训练算法</a></li>
+    <li><a data-num="07" href="ch07.html">PEFT 与量化</a></li>
+    <li><a data-num="08" href="ch08.html">DeepSpeed / FSDP</a></li>
+    <li><a data-num="09" href="ch09.html">自定义 prompt 模板</a></li>
+    <li><a data-num="10" href="ch10.html">实战 Hermes 风格对话</a></li>
+    <li><a data-num="11" href="ch11.html">常见错误与社区资源</a></li>
+    <li class="current"><a data-num="12" href="ch12.html">模型导出与 Inference</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">Axolotl</a><span class="sep">›</span>第 12 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 12</div>
+  <h1>模型导出与 Inference</h1>
+  <div class="meta"><span>📌 commit <code>ab1a0d8</code></span><span>合并 LoRA、量化、上 Hub、跑 vLLM</span></div>
+</div>
+
+<p class="lead">训完只是开始，还要合 LoRA、量化、上 Hub、起推理服务。本章把这条链路串起来。</p>
+
+<h2 class="section"><span class="secnum">12.1</span>合并 LoRA</h2>
+
+<pre><code>axolotl merge-lora my_qlora.yml \
+    --lora_model_dir ./out \
+    --output_dir ./merged
+
+# 或 Python
+from axolotl.cli.merge_lora import do_cli
+do_cli(config="my_qlora.yml", lora_model_dir="./out", output_dir="./merged")</code></pre>
+
+<p>注意 QLoRA 4bit base 不能 in-place merge，Axolotl 自动 dequantize 回 bf16 再 merge。</p>
+
+<h2 class="section"><span class="secnum">12.2</span>本地推理（axolotl inference）</h2>
+
+<pre><code>axolotl inference my_qlora.yml --lora_model_dir ./out
+
+# 加载合并后的
+axolotl inference my_qlora.yml --base_model ./merged</code></pre>
+
+<p>会启动一个简单 REPL，可以聊几句验证。</p>
+
+<h2 class="section"><span class="secnum">12.3</span>vLLM 部署</h2>
+
+<pre><code># 推荐先合并再部署
+vllm serve ./merged \
+    --port 8000 \
+    --tensor-parallel-size 2 \
+    --max-model-len 4096 \
+    --gpu-memory-utilization 0.85
+
+# 也能不合并，挂 LoRA
+vllm serve meta-llama/Meta-Llama-3-8B \
+    --enable-lora \
+    --lora-modules my=./out</code></pre>
+
+<h2 class="section"><span class="secnum">12.4</span>量化导出</h2>
+
+<p>Axolotl 没自带量化命令，但合并后可以用任何量化工具：</p>
+
+<h3>AWQ</h3>
+
+<pre><code>pip install autoawq
+python -c "
+from awq import AutoAWQForCausalLM
+from transformers import AutoTokenizer
+model = AutoAWQForCausalLM.from_pretrained('./merged')
+tok = AutoTokenizer.from_pretrained('./merged')
+quant_config = {'zero_point':True,'q_group_size':128,'w_bit':4,'version':'GEMM'}
+model.quantize(tok, quant_config=quant_config)
+model.save_quantized('./awq')
+tok.save_pretrained('./awq')
+"</code></pre>
+
+<h3>GPTQ</h3>
+
+<pre><code>pip install auto-gptq
+python -c "
+from auto_gptq import AutoGPTQForCausalLM, BaseQuantizeConfig
+from transformers import AutoTokenizer
+qcfg = BaseQuantizeConfig(bits=4, group_size=128, desc_act=False)
+model = AutoGPTQForCausalLM.from_pretrained('./merged', qcfg)
+# calibration ...
+model.quantize(calib_dataset)
+model.save_quantized('./gptq')
+"</code></pre>
+
+<h3>GGUF (llama.cpp)</h3>
+
+<pre><code># 转 GGUF
+python llama.cpp/convert_hf_to_gguf.py ./merged --outtype bf16 -o ./model.gguf
+
+# 量化
+./llama.cpp/llama-quantize ./model.gguf ./model-q4_k_m.gguf q4_k_m</code></pre>
+
+<h2 class="section"><span class="secnum">12.5</span>推上 HF Hub</h2>
+
+<pre><code># 用 huggingface-cli
+huggingface-cli upload your-name/your-model ./merged
+
+# 或 Axolotl 自带 push_to_hub
+hub_model_id: your-name/your-model
+hub_strategy: every_save</code></pre>
+
+<p>YAML 加 <code>hub_model_id</code> 字段后，训练结束自动 push。</p>
+
+<h2 class="section"><span class="secnum">12.6</span>批量评估</h2>
+
+<pre><code># lm-eval-harness
+lm_eval --model hf \
+    --model_args pretrained=./merged \
+    --tasks mmlu,truthfulqa,hellaswag \
+    --batch_size 8 --device cuda
+
+# 跑 IFEval
+lm_eval --model hf --model_args pretrained=./merged \
+    --tasks ifeval
+
+# MT-Bench / AlpacaEval（需要 GPT-4 评分）</code></pre>
+
+<h2 class="section"><span class="secnum">12.7</span>部署建议</h2>
+
+<table>
+  <thead><tr><th>场景</th><th>推荐</th></tr></thead>
+  <tbody>
+    <tr><td>生产 / 高吞吐</td><td>vLLM / TensorRT-LLM</td></tr>
+    <tr><td>低延迟单请求</td><td>vLLM</td></tr>
+    <tr><td>本地 / 移动设备</td><td>llama.cpp (GGUF)</td></tr>
+    <tr><td>HF 一键演示</td><td>HF Inference Endpoints</td></tr>
+    <tr><td>云端按量</td><td>Modal / Replicate</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">12.8</span>v2026 新增的 4 个导出 / 部署命令</h2>
+
+<p>Axolotl 在 2026 之后把"训完之后的事"也做成 CLI 一等公民：</p>
+
+<table>
+  <thead><tr><th style="width:280px">命令</th><th>位置</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>axolotl merge_sharded_fsdp_weights</code></td>      <td><code>cli/main.py:245–274</code></td>   <td>FSDP 切片 checkpoint 合并成单文件 HF model</td></tr>
+    <tr><td><code>axolotl vllm_serve config.yml</code></td>            <td><code>cli/main.py:321–324</code></td>  <td>读 YAML 起 vLLM server（GRPO / EBFT rollout 用）</td></tr>
+    <tr><td><code>axolotl quantize config.yml</code></td>              <td><code>cli/main.py:331–334</code></td>  <td>量化导出（GGUF / AWQ / GPTQ）一站式</td></tr>
+    <tr><td><code>axolotl delinearize_llama4 model out</code></td>     <td><code>cli/main.py:340–343</code></td>  <td>Llama 4 专用：把 linearized 表征还原</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">12.9</span><code>quantize</code> 子命令：一站式量化导出</h2>
+
+<p>不用单独装 llama.cpp / autoawq。<code>axolotl quantize</code> 透传到底层工具链：</p>
+
+<pre><code># quantize.yml
+base_model: ./out/merged
+output_dir: ./quantized
+
+quantize:
+  method: awq                     # awq / gptq / gguf
+  bits: 4
+  group_size: 128
+  zero_point: true
+  dataset: c4_demo                # 校准集
+  n_samples: 128
+  seqlen: 2048</code></pre>
+
+<p>跑：<code>axolotl quantize quantize.yml</code>。产出：</p>
+
+<ul>
+  <li>AWQ → <code>quantized/model.safetensors</code>，vLLM 直接加载；</li>
+  <li>GPTQ → 同上，autoGPTQ format；</li>
+  <li>GGUF → <code>model.q4_k_m.gguf</code>，Ollama / llama.cpp 装 + 直接用。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">12.10</span>训完一键推 HF Hub</h2>
+
+<p>YAML 加两行字段，训完自动 push：</p>
+
+<pre><code>hub_model_id: your-user/your-model-name
+hub_strategy: every_save       # every_save / end / checkpoint
+hub_private_repo: true</code></pre>
+
+<p>结合 <code>HF_TOKEN</code> 环境变量，<strong>训练完成时模型已经在 hub 上</strong>。配合 <code>axolotl quantize</code> 还能多 push 一份量化版本。</p>
+
+<h2 class="section"><span class="secnum">12.11</span>这章你需要带走的</h2>
+<ul>
+  <li>合并 LoRA：<code>axolotl merge-lora</code>；</li>
+  <li>QLoRA 自动 dequantize 再 merge；</li>
+  <li>4bit 量化主流 AWQ / GPTQ；移动端用 GGUF；</li>
+  <li>训练 YAML 加 hub_model_id 字段可自动 push；</li>
+  <li>生产部署首选 vLLM。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch11.html"><div class="direction">← 上一章</div><div class="title">常见错误与社区资源</div></a>
+  <a class="next" href="ch13.html"><div class="direction">下一章 →</div><div class="title">源码导读</div></a>
+</div>
+</main></div></body></html>

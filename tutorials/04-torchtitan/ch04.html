@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 4 章 · DTensor / DeviceMesh / ParallelStyle · TorchTitan</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'neutral',themeVariables:{fontFamily:'-apple-system,sans-serif',primaryColor:'#fbfaf6',primaryTextColor:'#2a2723',primaryBorderColor:'#8b1538',lineColor:'#4d4a44',background:'#fbfaf6'}});
+</script>
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">TorchTitan</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 Llama-3 8B</a></li>
+    <li class="current"><a data-num="04" href="ch04.html">DTensor / DeviceMesh / ParallelStyle</a></li>
+    <li><a data-num="05" href="ch05.html">FSDP2 vs FSDP1</a></li>
+    <li><a data-num="06" href="ch06.html">TP/PP 原生实现</a></li>
+    <li><a data-num="07" href="ch07.html">配置：toml + Arg</a></li>
+    <li><a data-num="08" href="ch08.html">train.py 拆解</a></li>
+    <li><a data-num="09" href="ch09.html">性能优化</a></li>
+    <li><a data-num="10" href="ch10.html">Checkpoint dcp/HF</a></li>
+    <li><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">自定义架构</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读 + 路线图</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">TorchTitan</a><span class="sep">›</span>第 4 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 04</div>
+  <h1>核心抽象：DTensor / DeviceMesh / ParallelStyle</h1>
+  <div class="meta"><span>📌 commit <code>af33f76</code></span><span>PyTorch 原生分布式三件套</span></div>
+</div>
+
+<p class="lead">TorchTitan 不引入新概念，而是依赖 PyTorch 2.x 引入的三个原生抽象：<strong>DeviceMesh</strong>（拓扑）、<strong>DTensor</strong>（分布式张量）、<strong>ParallelStyle</strong>（切分策略）。理解这三个就懂了 TorchTitan 的全部分布式。</p>
+
+<h2 class="section"><span class="secnum">4.1</span>DeviceMesh</h2>
+
+<p>DeviceMesh 是 PyTorch 对"多 GPU 拓扑"的抽象。可以是 1D / 2D / 3D 网格。</p>
+
+<pre><code>from torch.distributed.device_mesh import init_device_mesh
+
+# 1D mesh：8 张 GPU 作 DP
+mesh_1d = init_device_mesh("cuda", (8,))
+mesh_1d["dp"]
+
+# 2D mesh：8 GPU = 4 DP × 2 TP
+mesh_2d = init_device_mesh("cuda", (4, 2), mesh_dim_names=("dp", "tp"))
+mesh_2d["dp"]    # DP 通信组
+mesh_2d["tp"]    # TP 通信组
+
+# 3D mesh：DP × PP × TP
+mesh_3d = init_device_mesh("cuda", (2, 2, 2), mesh_dim_names=("dp", "pp", "tp"))</code></pre>
+
+<p>TorchTitan 用 4D mesh：<code>(dp_replicate, dp_shard, cp, tp, pp)</code>。</p>
+
+<h2 class="section"><span class="secnum">4.2</span>DTensor</h2>
+
+<p>DTensor = "切到 mesh 上的 tensor"。每个 DTensor 包含：</p>
+<ul>
+  <li><strong>local tensor</strong>：当前 rank 持有的那份；</li>
+  <li><strong>placement</strong>：在 mesh 各维上的切法（Shard / Replicate / Partial）。</li>
+</ul>
+
+<pre><code>from torch.distributed.tensor import DTensor, Replicate, Shard, Partial
+
+# Replicate：每张卡都有完整副本
+dt_rep = DTensor.from_local(tensor, mesh, [Replicate()])
+
+# Shard(0)：沿第 0 维切，每张卡有 1/N
+dt_shard = DTensor.from_local(tensor, mesh, [Shard(0)])
+
+# Partial(sum)：每张卡持部分和，待 reduce
+dt_partial = DTensor.from_local(tensor, mesh, [Partial("sum")])</code></pre>
+
+<h2 class="section"><span class="secnum">4.3</span>三种 placement 物理含义</h2>
+
+<table>
+  <thead><tr><th>placement</th><th>每张卡持有</th><th>典型用途</th></tr></thead>
+  <tbody>
+    <tr><td>Replicate()</td><td>完整副本</td><td>DDP 的 weight、bias</td></tr>
+    <tr><td>Shard(dim)</td><td>沿 dim 切的 1/N</td><td>FSDP 的 weight、TP 的 ColumnLinear weight</td></tr>
+    <tr><td>Partial(reduce_op)</td><td>未规约的部分结果</td><td>TP allreduce 之前的中间态</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">4.4</span>DTensor 算子自动通信</h2>
+
+<p>关键特性：<strong>DTensor 上做 op 会自动插通信</strong>。例：</p>
+
+<pre><code># A: Shard(0) on TP mesh
+# B: Replicate on TP mesh
+y = A @ B
+# DTensor 自动判断：
+#   - A 已经按 row 切了
+#   - 结果应该按 row 切（仍是 Shard(0)）
+#   - 不需要通信
+# 但如果 A: Shard(1), B: Replicate
+# y = A @ B 会自动插入 all-reduce</code></pre>
+
+<p>看 <code>torch/distributed/tensor/_ops/</code>，几乎所有常用 op 都有 DTensor 实现。</p>
+
+<h2 class="section"><span class="secnum">4.5</span>ParallelStyle：把 nn.Linear 切成 DTensor</h2>
+
+<p>PyTorch 提供几个 <code>ParallelStyle</code>，用 <code>parallelize_module()</code> 应用：</p>
+
+<pre><code>from torch.distributed.tensor.parallel import (
+    parallelize_module,
+    ColwiseParallel,        # 列切
+    RowwiseParallel,        # 行切
+    SequenceParallel,       # 序列切
+    PrepareModuleInput,
+    PrepareModuleOutput,
+)
+
+# 给 attention 加 TP
+attn_plan = {
+    "wq": ColwiseParallel(),
+    "wk": ColwiseParallel(),
+    "wv": ColwiseParallel(),
+    "wo": RowwiseParallel(),
+}
+parallelize_module(model.attention, mesh["tp"], attn_plan)</code></pre>
+
+<p>这等价于 Megatron / ColossalAI 的"按 layer 替换 ParallelLinear"，但<strong>不用换 Linear 类</strong>——只是给原 nn.Linear 的 weight 重新 layout 成 DTensor。</p>
+
+<h2 class="section"><span class="secnum">4.6</span>TorchTitan 怎么用三件套</h2>
+
+<p>看 <code>torchtitan/distributed/parallelize_llama.py</code>（简化）：</p>
+
+<pre><code>def parallelize_llama(model, mesh, parallel_dims, job_config):
+    # 1) 应用 TP
+    if parallel_dims.tp_enabled:
+        apply_tp(model, mesh["tp"])
+
+    # 2) 应用 PP
+    if parallel_dims.pp_enabled:
+        model = apply_pp(model, mesh["pp"])
+
+    # 3) 应用 CP
+    if parallel_dims.cp_enabled:
+        apply_cp(model, mesh["cp"])
+
+    # 4) 应用 FSDP2
+    if parallel_dims.dp_shard_enabled:
+        apply_fsdp(model, mesh["dp_shard"])
+
+    return model</code></pre>
+
+<p>整个流程<strong>没有自定义并行类</strong>，全是 PyTorch 原生 API + DTensor。</p>
+
+<h2 class="section"><span class="secnum">4.7</span>跟其他框架对比</h2>
+
+<table>
+  <thead><tr><th></th><th>Megatron-LM</th><th>ColossalAI</th><th>TorchTitan</th></tr></thead>
+  <tbody>
+    <tr><td>分布式抽象</td><td>自家 ParallelLinear</td><td>Booster + Plugin</td><td>DTensor + ParallelStyle</td></tr>
+    <tr><td>是否依赖 PyTorch 新版</td><td>不</td><td>不</td><td>★ 高度依赖</td></tr>
+    <tr><td>跟 PyTorch 主分支同步</td><td>慢</td><td>慢</td><td>★ 快（同公司）</td></tr>
+    <tr><td>抽象层数</td><td>多</td><td>多</td><td>少</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">4.8</span>这章你需要带走的</h2>
+<ul>
+  <li>TorchTitan 全部分布式建立在 <strong>DeviceMesh + DTensor + ParallelStyle</strong> 三件套上；</li>
+  <li>DeviceMesh 是 N 维拓扑，DTensor 是切到 mesh 上的张量，ParallelStyle 决定切法；</li>
+  <li>DTensor op 自动插通信，<strong>这是 TorchTitan 不用造新轮子的根本原因</strong>；</li>
+  <li>三件套全在 <code>torch.distributed.tensor</code>，PyTorch 2.4+ 起稳定。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch03.html"><div class="direction">← 上一章</div><div class="title">快速上手 Llama-3 8B</div></a>
+  <a class="next" href="ch05.html"><div class="direction">下一章 →</div><div class="title">FSDP2 vs FSDP1</div></a>
+</div>
+</main></div></body></html>

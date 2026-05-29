@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 12 章 · 完整实战链路 · TRL</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'neutral',themeVariables:{fontFamily:'-apple-system,sans-serif',primaryColor:'#fbfaf6',primaryTextColor:'#2a2723',primaryBorderColor:'#8b1538',lineColor:'#4d4a44',background:'#fbfaf6'}});
+</script>
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">TRL</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 SFTTrainer</a></li>
+    <li><a data-num="04" href="ch04.html">三模型角色</a></li>
+    <li><a data-num="05" href="ch05.html">SFTTrainer 全字段</a></li>
+    <li><a data-num="06" href="ch06.html">DPO 与变体</a></li>
+    <li><a data-num="07" href="ch07.html">GRPOTrainer</a></li>
+    <li><a data-num="08" href="ch08.html">PPOTrainer</a></li>
+    <li><a data-num="09" href="ch09.html">RewardTrainer</a></li>
+    <li><a data-num="10" href="ch10.html">vLLM 集成</a></li>
+    <li><a data-num="11" href="ch11.html">调试与踩坑</a></li>
+    <li class="current"><a data-num="12" href="ch12.html">完整实战链路</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">TRL</a><span class="sep">›</span>第 12 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 12</div>
+  <h1>完整实战：从 base 模型到对齐模型</h1>
+  <div class="meta"><span>📌 commit <code>8221a9f</code></span><span>SFT → DPO 三天跑完一个对齐模型</span></div>
+</div>
+
+<p class="lead">本章把前 11 章的 TRL 用法拼成一条完整工作流，目标是用 Qwen2.5-7B 训出一个能用的对齐 chat 模型。给出实际命令、时间预算、关键 checkpoint。</p>
+
+<h2 class="section"><span class="secnum">12.1</span>三阶段全景</h2>
+
+<div class="mermaid">
+flowchart LR
+  Base[Qwen2.5-7B base] -->|2 day SFT| SFT[SFT 模型]
+  SFT -->|0.5 day RM| RM[Reward Model]
+  SFT -->|0.5 day DPO| DPO[DPO 模型]
+  RM -->|可选 1 day GRPO| GRPO[GRPO 模型]
+  DPO -->|可选 1 day GRPO| GRPO
+</div>
+
+<p>路径 A（实用主义）：SFT → DPO。两天搞定，效果通常够用。<br>
+路径 B（追极致）：SFT → RM → GRPO 或 PPO。四天，能拿到 R1 风格推理能力。</p>
+
+<h2 class="section"><span class="secnum">12.2</span>阶段 1：SFT</h2>
+
+<h3>数据</h3>
+<pre><code># 选 Capybara（5k）+ tulu-3-sft-mixture（一部分）
+from datasets import load_dataset, concatenate_datasets
+
+ds1 = load_dataset("trl-lib/Capybara", split="train")
+ds2 = load_dataset("allenai/tulu-3-sft-mixture", split="train[:50000]")
+sft_ds = concatenate_datasets([ds1, ds2]).shuffle(seed=42)</code></pre>
+
+<h3>训练</h3>
+<pre><code>accelerate launch examples/scripts/sft.py \
+    --model_name_or_path Qwen/Qwen2.5-7B \
+    --dataset_name trl-lib/Capybara \
+    --output_dir ./sft_out \
+    --per_device_train_batch_size 2 \
+    --gradient_accumulation_steps 16 \
+    --num_train_epochs 2 \
+    --learning_rate 2e-4 \
+    --max_length 4096 \
+    --packing \
+    --assistant_only_loss \
+    --bf16 \
+    --attn_implementation flash_attention_2 \
+    --gradient_checkpointing \
+    --use_peft --lora_r 16 --lora_alpha 32 \
+    --logging_steps 10 --save_strategy epoch</code></pre>
+
+<p>预算（8×A100-80GB）：~30k samples × 2 epoch ≈ 18 小时。</p>
+
+<h2 class="section"><span class="secnum">12.3</span>阶段 2：DPO</h2>
+
+<pre><code>accelerate launch examples/scripts/dpo.py \
+    --model_name_or_path ./sft_out/final \
+    --dataset_name trl-lib/ultrafeedback_binarized \
+    --output_dir ./dpo_out \
+    --per_device_train_batch_size 1 \
+    --gradient_accumulation_steps 8 \
+    --num_train_epochs 1 \
+    --learning_rate 5e-6 \
+    --beta 0.1 \
+    --max_length 2048 \
+    --bf16 \
+    --gradient_checkpointing \
+    --use_peft --lora_r 16</code></pre>
+
+<p>预算：60k 偏好对 × 1 epoch ≈ 8 小时（8×A100）。</p>
+
+<h3>评估</h3>
+
+<pre><code># 训完用 MT-Bench / AlpacaEval / IFEval 跑一遍
+git clone https://github.com/EleutherAI/lm-evaluation-harness
+lm_eval --model hf --model_args pretrained=./dpo_out/final --tasks alpaca_eval --batch_size 8</code></pre>
+
+<h2 class="section"><span class="secnum">12.4</span>阶段 3（可选）：GRPO 训推理能力</h2>
+
+<p>想做"会推理"的版本（R1 风格）：</p>
+
+<pre><code>accelerate launch examples/scripts/grpo.py \
+    --model_name_or_path ./sft_out/final \
+    --dataset_name openai/gsm8k --dataset_config_name main \
+    --output_dir ./grpo_out \
+    --per_device_train_batch_size 1 \
+    --num_generations 8 \
+    --max_prompt_length 512 --max_completion_length 1024 \
+    --learning_rate 1e-6 \
+    --beta 0.04 \
+    --bf16 \
+    --use_vllm --vllm_mode colocate \
+    --use_peft --lora_r 16 \
+    --num_train_epochs 1</code></pre>
+
+<p>预算：~5k prompt × G=8 ≈ 18 小时（8×A100）。</p>
+
+<h2 class="section"><span class="secnum">12.5</span>合并 LoRA、导出 HF 格式</h2>
+
+<pre><code>from peft import PeftModel
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+base = AutoModelForCausalLM.from_pretrained("Qwen/Qwen2.5-7B", torch_dtype="bfloat16")
+model = PeftModel.from_pretrained(base, "./dpo_out/final")
+model = model.merge_and_unload()
+model.save_pretrained("./qwen2.5-7b-dpo-merged")
+AutoTokenizer.from_pretrained("./dpo_out/final").save_pretrained("./qwen2.5-7b-dpo-merged")</code></pre>
+
+<p>推上 HF Hub：</p>
+
+<pre><code>huggingface-cli upload your-name/qwen2.5-7b-dpo-aligned ./qwen2.5-7b-dpo-merged</code></pre>
+
+<h2 class="section"><span class="secnum">12.6</span>部署</h2>
+
+<pre><code># vLLM 部署
+vllm serve ./qwen2.5-7b-dpo-merged --tensor-parallel-size 2 --port 8000
+
+# 测试
+curl http://localhost:8000/v1/chat/completions \
+    -H "Content-Type: application/json" \
+    -d '{"model": "qwen2.5-7b-dpo-merged",
+         "messages": [{"role":"user","content":"Hello"}]}'</code></pre>
+
+<h2 class="section"><span class="secnum">12.7</span>整条 pipeline 的时间 / 成本</h2>
+
+<table>
+  <thead><tr><th>阶段</th><th>耗时</th><th>云成本（8×A100 按 $20/h）</th></tr></thead>
+  <tbody>
+    <tr><td>SFT</td><td>~18 h</td><td>$360</td></tr>
+    <tr><td>DPO</td><td>~8 h</td><td>$160</td></tr>
+    <tr><td>GRPO（可选）</td><td>~18 h</td><td>$360</td></tr>
+    <tr><td>合并 + 部署</td><td>~1 h</td><td>$20</td></tr>
+    <tr><td><strong>路径 A 总</strong></td><td>~27 h</td><td><strong>$540</strong></td></tr>
+    <tr><td><strong>路径 B 总</strong></td><td>~45 h</td><td><strong>$900</strong></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">12.8</span>第四条路径：Online DPO（SFT → 在线偏好）</h2>
+
+<p>2024-08 之后 TRL 加了 online preference 系（<code>trl/experimental/online_dpo/</code>）。它的 niche：<strong>不需要预先收集 chosen/rejected 数据</strong>，训练时实时让 reward 模型打分生成偏好对。</p>
+
+<pre><code>from trl.experimental.online_dpo import OnlineDPOTrainer, OnlineDPOConfig
+
+cfg = OnlineDPOConfig(
+    output_dir="./online_dpo_out",
+    beta=0.1,
+    learning_rate=5e-7,
+    use_vllm=True,                    # ★ rollout 用 vLLM
+    vllm_mode="colocate",
+    num_generations=2,                 # 每条 prompt 采 2 个回复，RM 选 chosen/rejected
+)
+
+trainer = OnlineDPOTrainer(
+    model=model,
+    reward_model=rm,                   # ★ 用 RM 实时打分而不是离线 chosen/rejected
+    args=cfg,
+    train_dataset=ds,                  # 只有 prompt 列
+)
+trainer.train()</code></pre>
+
+<p>同族还有 <code>NashMDTrainer</code>（博弈论 nash equilibrium）和 <code>XPOTrainer</code>（exploration policy optimization），都继承 <code>OnlineDPOTrainer</code>，差别只在 chosen/rejected 选法上。</p>
+
+<h2 class="section"><span class="secnum">12.9</span>第五条路径：RLOO（GRPO 之外的"无 critic RL"）</h2>
+
+<p><code>RLOOTrainer</code>（<code>trl/trainer/rloo_trainer.py:105</code>）是 GRPO 之外的另一条 critic-less RL 路径，2024 论文 2402.14740 的实现：</p>
+
+<table>
+  <thead><tr><th style="width:200px">维度</th><th>GRPO</th><th>RLOO</th></tr></thead>
+  <tbody>
+    <tr><td>baseline 估计</td>           <td>group 内 z-score</td>                        <td>leave-one-out（baseline = 其他 N-1 个的 reward 均值）</td></tr>
+    <tr><td>无偏 vs 有偏</td>             <td>有偏（z-score 归一）</td>                    <td>无偏</td></tr>
+    <tr><td>变种数量</td>                 <td>多（pass@k / Dr.GRPO / GFPO / ...）</td>     <td>少（设计简单）</td></tr>
+    <tr><td>实战收敛</td>                 <td>更稳，主流</td>                              <td>更快但波动大</td></tr>
+    <tr><td>vLLM 支持</td>                <td>✅</td>                                     <td>✅</td></tr>
+  </tbody>
+</table>
+
+<p>"该选哪个？"实战经验：先 GRPO；如果不收敛 / 太慢，尝试 RLOO；如果还想再快但接受波动，看 GFPO（<code>trl/experimental/gfpo/</code>）。</p>
+
+<h2 class="section"><span class="secnum">12.10</span>多 reward 加权的实战 recipe</h2>
+
+<p>ch07.4 提了"format reward + correctness reward"组合。完整 R1 风格 recipe：</p>
+
+<pre><code>def format_reward(completions, **kw):
+    """要求 &lt;think&gt;思考&lt;/think&gt;&lt;answer&gt;答案&lt;/answer&gt;"""
+    return [1.0 if ("&lt;think&gt;" in c[0]["content"] and "&lt;answer&gt;" in c[0]["content"]) else 0.0
+            for c in completions]
+
+def length_reward(completions, **kw):
+    """惩罚太长的 think 块"""
+    return [max(0, 1 - len(c[0]["content"]) / 4096.0) for c in completions]
+
+from trl.rewards import accuracy_reward
+
+cfg = GRPOConfig(
+    output_dir="./r1_repro",
+    reward_weights=[1.0, 0.2, 0.1],    # ★ 三个 reward 的权重
+    num_generations=8,
+    beta=0.001,                          # R1 论文用很小的 KL
+    use_vllm=True, vllm_mode="colocate",
+)
+
+trainer = GRPOTrainer(
+    model=base_model,
+    reward_funcs=[accuracy_reward, format_reward, length_reward],
+    args=cfg,
+    train_dataset=ds,
+)
+trainer.train()</code></pre>
+
+<p>三个 reward 的角色：</p>
+
+<ul>
+  <li><strong>accuracy（1.0）</strong>：主导，最终答案是否正确；</li>
+  <li><strong>format（0.2）</strong>：辅助，鼓励用 think/answer 标签结构思考；</li>
+  <li><strong>length（0.1）</strong>：惩罚，避免无限输出 think 内容。</li>
+</ul>
+
+<p>这是 Open-R1（2025-01）公开的几个关键配方之一。</p>
+
+<h2 class="section"><span class="secnum">12.11</span>这章你需要带走的</h2>
+<ul>
+  <li>实用路径：SFT (LoRA) → DPO (LoRA)，2 天 + ~$540；</li>
+  <li>推理增强路径：再加一阶段 GRPO，多 1 天 + ~$360；</li>
+  <li>TRL 提供 <code>examples/scripts/</code> 已经把所有 trainer 包装成 CLI；</li>
+  <li>训完 merge LoRA 推 HF Hub，用 vLLM 部署。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch11.html"><div class="direction">← 上一章</div><div class="title">调试与踩坑</div></a>
+  <a class="next" href="ch13.html"><div class="direction">下一章 →</div><div class="title">源码导读</div></a>
+</div>
+</main></div></body></html>

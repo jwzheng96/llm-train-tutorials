@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 13 章 · 源码导读与社区生态 · ColossalAI</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">ColossalAI</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手:单卡到 8 卡</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念</a></li>
+      <li><a data-num="05" href="ch05.html">Gemini 异构显存</a></li>
+      <li><a data-num="06" href="ch06.html">HybridParallelPlugin</a></li>
+      <li><a data-num="07" href="ch07.html">ShardFormer 自动切模型</a></li>
+      <li><a data-num="08" href="ch08.html">实战:Colossal-LLaMA 中文增强</a></li>
+      <li><a data-num="09" href="ch09.html">实战:ColossalChat RLHF</a></li>
+      <li><a data-num="10" href="ch10.html">性能优化</a></li>
+      <li><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+      <li><a data-num="12" href="ch12.html">Checkpoint 与 HF 互转</a></li>
+      <li class="current"><a data-num="13" href="ch13.html">源码导读与生态</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">ColossalAI</a>
+  <span class="sep">›</span>
+  第 13 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 13</div>
+  <h1>源码导读与社区生态</h1>
+  <div class="meta">
+    <span>📌 commit <code>4f9953be335e</code></span>
+    <span>读懂 50 万行 / 找问题落点 / 跟生态</span>
+  </div>
+</div>
+
+<p class="lead">
+  ColossalAI 主仓约 50 万行代码，初学者很容易迷路。本章给一份"应该先读什么"的路线图，
+  外加项目周边生态（论文、相关项目、社区入口）。
+</p>
+
+<h2 class="section"><span class="secnum">13.1</span>仓库目录全景</h2>
+
+<pre><code>ColossalAI/                       https://github.com/hpcaitech/ColossalAI
+├── colossalai/                   ★ 核心库（你 import 的全在这）
+│   ├── booster/                  ★ Booster + 7 个 plugin
+│   │   ├── booster.py
+│   │   ├── mixed_precision/
+│   │   └── plugin/
+│   ├── shardformer/              ★ 自动切模型
+│   │   ├── layer/                ColumnParallelLinear / RowParallelLinear / RingAttention
+│   │   ├── modeling/              定制 forward
+│   │   ├── policies/              30+ 模型 policy
+│   │   └── shard/                 ModelSharder + ShardConfig
+│   ├── zero/                     ★ ZeRO + Gemini
+│   │   ├── low_level/              ZeRO-1/2 实现
+│   │   └── gemini/                 ZeRO-3 + offload
+│   ├── pipeline/                 ★ PP schedule
+│   │   ├── schedule/              1f1b / interleaved / zbv
+│   │   ├── p2p.py
+│   │   ├── stage_manager.py
+│   │   └── weight_grad_store.py
+│   ├── nn/                       ★ Layer / Optimizer / Loss
+│   │   ├── layer/
+│   │   ├── optimizer/              HybridAdam, FusedAdam, CPUAdam
+│   │   └── lr_scheduler/
+│   ├── moe/                      MoE 实现（expert_parallel, ep group）
+│   ├── inference/                推理引擎
+│   ├── checkpoint_io/            ★ 各种 ckpt 策略
+│   ├── tensor/                   d_tensor 抽象
+│   ├── cluster/                  ProcessGroupMesh
+│   ├── lazy/                     LazyTensor（延迟初始化）
+│   ├── kernel/                   C++/CUDA kernel binding
+│   └── ...
+├── applications/                 ★ 完整应用
+│   ├── Colossal-LLaMA/
+│   ├── ColossalChat/
+│   ├── ColossalEval/
+│   ├── ColossalMoE/
+│   └── ColossalQA/
+├── extensions/                   独立可装的 C++ kernel
+├── op_builder/                   编译扩展的脚手架
+├── examples/                     基础例子
+├── tests/                        测试（也是非常好的"小例子"来源）
+└── docs/                         官方文档</code></pre>
+
+<h2 class="section"><span class="secnum">13.2</span>建议的阅读顺序</h2>
+
+<p>按"由浅入深 + 跟你用得到的对齐"的顺序：</p>
+
+<table>
+  <thead><tr><th style="width:60px">优先级</th><th>文件</th><th>读什么</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td><code>colossalai/booster/booster.py</code></td>            <td>顶层 API</td></tr>
+    <tr><td>2</td><td><code>colossalai/booster/plugin/plugin_base.py</code></td><td>plugin 抽象</td></tr>
+    <tr><td>3</td><td><code>colossalai/booster/plugin/low_level_zero_plugin.py</code></td><td>最简单的 plugin</td></tr>
+    <tr><td>4</td><td><code>colossalai/zero/low_level/low_level_optim.py</code></td><td>ZeRO 实现</td></tr>
+    <tr><td>5</td><td><code>colossalai/booster/plugin/gemini_plugin.py</code></td><td>Gemini plugin</td></tr>
+    <tr><td>6</td><td><code>colossalai/zero/gemini/gemini_ddp.py</code></td>     <td>GeminiDDP</td></tr>
+    <tr><td>7</td><td><code>colossalai/zero/gemini/chunk/manager.py</code></td>  <td>ChunkManager</td></tr>
+    <tr><td>8</td><td><code>colossalai/shardformer/shard/sharder.py</code></td>  <td>ShardFormer 入口</td></tr>
+    <tr><td>9</td><td><code>colossalai/shardformer/policies/llama.py</code></td><td>LLaMA policy（最具代表性）</td></tr>
+    <tr><td>10</td><td><code>colossalai/booster/plugin/hybrid_parallel_plugin.py</code></td><td>3D 并行集大成者</td></tr>
+    <tr><td>11</td><td><code>colossalai/pipeline/schedule/one_f_one_b.py</code></td><td>PP 调度</td></tr>
+    <tr><td>12</td><td><code>applications/ColossalChat/coati/trainer/ppo.py</code></td><td>真实应用</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.3</span>关键 commit 时间线</h2>
+
+<table>
+  <thead><tr><th>时间</th><th>关键变更</th></tr></thead>
+  <tbody>
+    <tr><td>2021-10</td><td>v0.0.1：项目首次开源</td></tr>
+    <tr><td>2022-04</td><td>Gemini 模块上线</td></tr>
+    <tr><td>2022-11</td><td>引入 Booster 顶层抽象（重大重构）</td></tr>
+    <tr><td>2023-03</td><td>ColossalChat：首版 RLHF 复刻</td></tr>
+    <tr><td>2023-09</td><td>ShardFormer 上线</td></tr>
+    <tr><td>2023-10</td><td>HybridParallelPlugin 上线</td></tr>
+    <tr><td>2024-03</td><td>Colossal-LLaMA-2 中文增强 + grok-1 训练</td></tr>
+    <tr><td>2024-08</td><td>Zero-Bubble Pipeline 集成</td></tr>
+    <tr><td>2024-10</td><td>MoeHybridParallelPlugin + Mixtral / DeepSeek 支持</td></tr>
+    <tr><td>2024-12</td><td>v0.5.0 + Llama-3 / Qwen2 全栈支持</td></tr>
+    <tr><td>2025-Q1</td><td>FP8 训练支持 + Ring Attention</td></tr>
+  </tbody>
+</table>
+
+<p>看这条时间线就能感受出："Booster + Plugin + ShardFormer" 是项目的命脉，所有大变动都围绕它。</p>
+
+<h2 class="section"><span class="secnum">13.4</span>关联论文</h2>
+
+<table>
+  <thead><tr><th>论文</th><th>对应实现</th></tr></thead>
+  <tbody>
+    <tr><td>Megatron-LM (Shoeybi 2019)</td>                         <td>shardformer 列/行并行</td></tr>
+    <tr><td>GPipe (Huang 2019) / 1F1B (Narayanan 2021)</td>        <td>pipeline/schedule/</td></tr>
+    <tr><td>ZeRO (Rajbhandari 2020) + ZeRO-Offload (Ren 2021)</td>  <td>zero/low_level/</td></tr>
+    <tr><td>PatrickStar (Fang 2022)</td>                            <td>Gemini 灵感来源</td></tr>
+    <tr><td>Flash Attention (Dao 2022)</td>                          <td>shardformer/layer/attn.py</td></tr>
+    <tr><td>Sequence Parallelism (Korthikanti 2022)</td>             <td>SP "split_gather" mode</td></tr>
+    <tr><td>Ring Attention (Liu 2023)</td>                            <td>SP "ring_attn" mode</td></tr>
+    <tr><td>Zero Bubble Pipeline (Qi 2024)</td>                       <td>pipeline/schedule/zero_bubble_pp.py</td></tr>
+    <tr><td>DeepSpeed-Ulysses (Jacobs 2023)</td>                      <td>SP "all_to_all" mode</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.5</span>同生态相关项目</h2>
+
+<table>
+  <thead><tr><th>项目</th><th>定位</th><th>跟 ColossalAI 的关系</th></tr></thead>
+  <tbody>
+    <tr><td>EnergonAI</td>      <td>推理引擎</td>    <td>同公司，针对推理优化</td></tr>
+    <tr><td>OpenDiT</td>        <td>DiT 加速</td>    <td>同公司，多模态方向</td></tr>
+    <tr><td>OpenSora</td>       <td>开源 Sora</td>    <td>底层用 ColossalAI</td></tr>
+    <tr><td>FastFold</td>       <td>AlphaFold 加速</td><td>底层用 ColossalAI</td></tr>
+    <tr><td>ColossalQA</td>     <td>RAG 框架</td>    <td>子 application</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.6</span>跟竞品的差异（再回顾）</h2>
+
+<table>
+  <thead><tr><th></th><th>ColossalAI</th><th>DeepSpeed</th><th>Megatron-LM</th><th>TorchTitan</th></tr></thead>
+  <tbody>
+    <tr><td>顶层 API</td>     <td>Booster + Plugin</td>   <td>deepspeed.initialize()</td><td>命令行参数</td>          <td>原生 PyTorch</td></tr>
+    <tr><td>ZeRO-3</td>         <td>Gemini（chunk 化）</td><td>原版</td>                  <td>不支持</td>             <td>FSDP-2</td></tr>
+    <tr><td>3D 并行</td>        <td>HybridParallelPlugin</td><td>需配合 Megatron</td>      <td>原生</td>               <td>原生</td></tr>
+    <tr><td>HF 模型自动 TP</td> <td>ShardFormer ★</td>     <td>不支持</td>               <td>需要重写</td>           <td>需要重写</td></tr>
+    <tr><td>RLHF 配套</td>      <td>ColossalChat ★</td>   <td>无</td>                    <td>无</td>                 <td>无</td></tr>
+    <tr><td>中文社区</td>        <td>★★★★ 国内最强</td>     <td>★★</td>                   <td>★★</td>                <td>★</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.7</span>社区入口</h2>
+
+<ul>
+  <li><strong>GitHub</strong>: <code>https://github.com/hpcaitech/ColossalAI</code>（41k+ ⭐）</li>
+  <li><strong>官方文档</strong>: <code>https://colossalai.org/</code>（中英双语）</li>
+  <li><strong>论坛</strong>: GitHub Discussions（响应快）</li>
+  <li><strong>Slack / Discord</strong>: 项目主页有 invite</li>
+  <li><strong>知乎专栏</strong>: 搜 "潞晨科技 / Colossal"</li>
+  <li><strong>商业版</strong>: Colossal-AI Platform（云服务）</li>
+</ul>
+
+<h2 class="section"><span class="secnum">13.8</span>提 issue / PR 的礼仪</h2>
+
+<ol>
+  <li>提 issue 前先在 Discussions / Discord 搜索；</li>
+  <li>提 bug 时附 <strong>最小复现 + 完整 stack + colossalai/torch/cuda 版本</strong>；</li>
+  <li>提 PR 必须过 <code>pre-commit</code> + 自动 CI；</li>
+  <li>新模型 policy 请加测试到 <code>tests/test_shardformer/test_model/test_shard_xxx.py</code>；</li>
+  <li>大改动建议先提 design issue 讨论。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">13.9</span>给读者的下一步</h2>
+
+<p>读完这本书后建议你按以下顺序继续：</p>
+
+<ol>
+  <li><strong>跑通官方 examples</strong>：从 <code>examples/language/llama/</code> 开始；</li>
+  <li><strong>把第 3-9 章的代码自己抄一遍</strong>，重点是切换 plugin 跑同一个任务；</li>
+  <li><strong>读源码</strong>：按本章 13.2 的优先级；</li>
+  <li><strong>定制 policy</strong>：给一个 ColossalAI 还没支持的模型写 policy；</li>
+  <li><strong>读 ColossalChat 的 PPO trainer</strong>：把 RLHF 看清楚；</li>
+  <li><strong>对比 Megatron 和 DeepSpeed</strong>（本系列其他书）：理解三大框架的设计差异。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">13.10</span>真实子目录速查（v2026）</h2>
+
+<pre><code>colossalai/
+├── booster/                          ★ 顶层 API
+│   ├── booster.py:33                 Booster class
+│   └── plugin/                        ★ 9 个 plugin
+│       ├── gemini_plugin.py
+│       ├── hybrid_parallel_plugin.py
+│       ├── low_level_zero_plugin.py
+│       ├── torch_ddp_plugin.py / torch_fsdp_plugin.py
+│       └── moe_hybrid_parallel_plugin.py
+│
+├── shardformer/                      ★ HF 模型自动切片
+│   ├── policies/                      25 个 model policy
+│   └── modeling/                       LLaMA / Mistral / Mixtral / DeepSeek-V3 / Qwen2-3 / ChatGLM2 / ...
+│
+├── zero/                             ★ ZeRO + Gemini
+│   ├── gemini/
+│   │   ├── gemini_mgr.py:13           GeminiManager
+│   │   ├── gemini_ddp.py:31           GeminiDDP（ZeRO-3 风）
+│   │   ├── chunk/manager.py            ChunkManager
+│   │   └── memory_tracer/              MemStats
+│   └── low_level/                      LowLevel ZeRO-1
+│
+├── pipeline/
+│   ├── p2p.py
+│   ├── stage_manager.py                PipelineStageManager
+│   └── schedule/
+│       ├── one_f_one_b.py              1F1B
+│       ├── interleaved_pp.py            interleaved
+│       ├── zero_bubble_pp.py            ★ Zero Bubble（业界领先）
+│       ├── v_schedule.py                ★ V-Schedule
+│       └── generate.py                  推理用
+│
+├── tensor/                           TP + D-Tensor
+├── kernel/                           CUDA / Triton 算子
+├── inference/                        ★ 52 个文件，自家 TP 推理
+├── moe/                              MoE 算子
+├── quantization/                     fp8.py / fp8_hook.py / bnb.py
+├── checkpoint_io/                    ★ async checkpoint
+├── auto_parallel/                    自动并行（FX 图分析）
+├── cluster/ / accelerator/ / nn/ / fx/ / lazy/ / interface/ / legacy/
+│
+applications/
+├── ColossalChat/                     ★ RLHF：SFT/RM/PPO/DPO/GRPO/KTO/ORPO
+└── ColossalQA / ColossalEval / ColossalMoE
+</code></pre>
+
+<h2 class="section"><span class="secnum">13.11</span>2025–2026 新东西</h2>
+
+<table>
+  <thead><tr><th style="width:160px">时间</th><th>更新</th></tr></thead>
+  <tbody>
+    <tr><td>2026-Q1</td>  <td>DeepSeek-V3 / R1 训练支持（MLA + 多 expert routing）</td></tr>
+    <tr><td>2025-Q4</td>  <td>FP8 hook-based 训练（<code>quantization/fp8_hook.py</code>，挂在 LowLevelZeroPlugin）</td></tr>
+    <tr><td>2025-Q3</td>  <td>Zero-Bubble Pipeline Schedule（<code>pipeline/schedule/zero_bubble_pp.py</code>）</td></tr>
+    <tr><td>2025-Q2</td>  <td>MoeHybridParallelPlugin + MoECheckpointIO</td></tr>
+    <tr><td>2025-Q1</td>  <td>Async checkpoint（<code>checkpoint_io/utils.py:async_save_state_dict_shards</code> + pinned memory）</td></tr>
+    <tr><td>2024-Q4</td>  <td>Qwen2/Qwen3、Mixtral、Command 等 policy 加入 ShardFormer</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.12</span>结语</h2>
+
+<p>
+  ColossalAI 是当前国产 LLM 训练框架里完成度最高、API 设计最优雅的项目之一。它把 Megatron 的高性能、
+  DeepSpeed 的卸载能力、PyTorch FSDP 的易用性放到一个 Plugin 系统里，
+  让"换并行策略"变得像换主题一样轻巧。
+</p>
+
+<p>
+  本书把它的核心抽象、性能开关、实战 pipeline、踩坑清单都过了一遍。
+  接下来真正的功夫在源码里——希望你能用得顺手。
+</p>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch12.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">Checkpoint 与 HF 互转</div>
+  </a>
+  <a class="next" href="../../index.html">
+    <div class="direction">回 →</div>
+    <div class="title">总目录</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

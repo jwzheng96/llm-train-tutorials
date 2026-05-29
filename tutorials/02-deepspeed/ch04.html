@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 4 章 · DeepSpeedEngine 与初始化 · DeepSpeed</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({
+  startOnLoad: true,
+  theme: 'neutral',
+  themeVariables: {
+    fontFamily: '-apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", sans-serif',
+    fontSize: '14px',
+    primaryColor: '#fbfaf6',
+    primaryTextColor: '#2a2723',
+    primaryBorderColor: '#8b1538',
+    lineColor: '#4d4a44',
+    secondaryColor: '#f3f1e8',
+    tertiaryColor: '#e9e6d9',
+    background: '#fbfaf6',
+    mainBkg: '#fbfaf6',
+    secondBkg: '#f3f1e8',
+    tertiaryTextColor: '#2a2723',
+    nodeBorder: '#c2bea9',
+    clusterBkg: '#f6f4eb',
+    clusterBorder: '#d6d3c4',
+    titleColor: '#8b1538',
+    edgeLabelBackground: '#fbfaf6',
+    textColor: '#2a2723'
+  },
+  flowchart: { htmlLabels: true, curve: 'basis' }
+});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">DeepSpeed</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与版本矩阵</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：第一次跑通 DeepSpeed</a></li>
+      <li class="current"><a data-num="04" href="ch04.html">核心概念：DeepSpeedEngine 与初始化流程</a></li>
+      <li><a data-num="05" href="ch05.html">ZeRO 三阶段拆解：到底分了什么、什么时候 all-…</a></li>
+      <li><a data-num="06" href="ch06.html">Offload：CPU / NVMe 卸载的代价与收益</a></li>
+      <li><a data-num="07" href="ch07.html">DeepSpeed config 全字段词典</a></li>
+      <li><a data-num="08" href="ch08.html">与 HuggingFace Trainer 集成的源码…</a></li>
+      <li><a data-num="09" href="ch09.html">Pipeline 引擎 / 3D 并行 / MoE</a></li>
+      <li><a data-num="10" href="ch10.html">DeepSpeed-Inference 与 DeepS…</a></li>
+      <li><a data-num="11" href="ch11.html">性能调优：bucket size / overlap …</a></li>
+      <li><a data-num="12" href="ch12.html">常见错误与解决：cpu_adam、stage 3 ha…</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：从 deepspeed.initialize…</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">DeepSpeed</a>
+  <span class="sep">›</span>
+  第 4 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 04</div>
+  <h1>核心概念：DeepSpeedEngine 与初始化流程</h1>
+  <div class="meta"><span>📌 源码引用基于 deepspeed/__init__.py 、 deepspeed/runtime/engine.py 、 deepspeed/runtime/config.py · commit 510ebe58e4e4 。</span></div>
+</div>
+
+<h2>4.1 三个核心抽象</h2>
+
+<p>无论你怎么用 DeepSpeed，最后都绕不开这三个对象：</p>
+
+<table>
+  <thead><tr><th style="width:230px">对象</th><th>类（文件）</th><th>角色</th></tr></thead>
+  <tbody>
+    <tr><td><code>DeepSpeedConfig</code></td>      <td><code>runtime/config.py</code></td>           <td>JSON → Python 的统一表示，做合法性校验</td></tr>
+    <tr><td><code>DeepSpeedEngine</code></td>      <td><code>runtime/engine.py</code></td>           <td>包住原 model，提供 <code>.backward / .step</code></td></tr>
+    <tr><td><code>DeepSpeedZeroOptimizer*</code></td><td><code>runtime/zero/stage_1_and_2.py</code>、<code>stage3.py</code></td><td>真正负责"按 stage 切参数 / 梯度"</td></tr>
+  </tbody>
+</table>
+
+<p>本章把这三个东西讲透，下一章再深入 ZeRO 数学细节。</p>
+
+<h2>4.2 <code>deepspeed.initialize()</code> 的签名</h2>
+
+<p>从 <code>deepspeed/__init__.py</code> 看，签名是这样的（精简）：</p>
+
+<pre><code>def initialize(args=None,
+               model: torch.nn.Module = None,
+               optimizer=None,
+               model_parameters=None,
+               training_data=None,
+               lr_scheduler=None,
+               distributed_port=29500,
+               mpu=None,
+               dist_init_required=None,
+               collate_fn=None,
+               config=None,
+               mesh_param=None,
+               config_params=None):</code></pre>
+
+<p>实际项目里用得最多的几个参数：</p>
+
+<table>
+  <thead><tr><th style="width:200px">参数</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>model</code></td>             <td>你自己写的 <code>nn.Module</code>，<strong>未经任何 wrapper</strong>（不要套 DDP）</td></tr>
+    <tr><td><code>model_parameters</code></td> <td>要优化的参数 iterable，常写 <code>filter(lambda p: p.requires_grad, model.parameters())</code></td></tr>
+    <tr><td><code>optimizer</code></td>        <td>可选；不传则由 JSON 的 <code>optimizer</code> 字段创建</td></tr>
+    <tr><td><code>lr_scheduler</code></td>     <td>可选；不传则由 JSON 的 <code>scheduler</code> 字段创建</td></tr>
+    <tr><td><code>training_data</code></td>    <td>可选；传了会自动加 DistributedSampler</td></tr>
+    <tr><td><code>config</code></td>           <td>字符串路径或 dict；和 <code>args.deepspeed_config</code> 二选一</td></tr>
+    <tr><td><code>mpu</code></td>              <td>模型并行 utility（Megatron 风格的 parallel_state）</td></tr>
+  </tbody>
+</table>
+
+<h2>4.3 调用 <code>initialize()</code> 后内部发生了什么</h2>
+
+<div class="mermaid">
+flowchart TB
+  Call["deepspeed.initialize(model, ...)"]
+  Call --> A["DeepSpeedConfig(json) 解析 + 校验<br/>(runtime/config.py)"]
+  A --> B["init_process_group (NCCL)<br/>由 dist_init_required 控制"]
+  B --> Z3init{"是否 ZeRO-3 init<br/>context 已开？"}
+  Z3init -- 是 --> Shut["zero.partition_parameters.shutdown_init_context()"]
+  Z3init -- 否 --> Wrap{"RLHF / 推理模式？"}
+  Shut --> Wrap
+  Wrap -- RLHF --> HE["DeepSpeedHybridEngine<br/>(__init__.py:202)"]
+  Wrap -- 普通训练 --> DE["DeepSpeedEngine<br/>(runtime/engine.py:208)"]
+  DE --> CFGs["5 个 _configure_* 阶段<br/>(见 4.10)"]
+  CFGs --> C{"zero_optimization.stage 是哪个？"}
+  C -- 0/1/2 --> S12["DeepSpeedZeroOptimizer<br/>(stage_1_and_2.py:126)"]
+  C -- 3 --> S3["DeepSpeedZeRoOffload + Stage3<br/>(stage3.py:136 + parameter_offload.py:112)"]
+  S12 --> Hooks["注册 module forward / backward hook<br/>(engine.py:2308–2380)"]
+  S3 --> Hooks
+  Hooks --> Restore["zero.partition_parameters.restore_init_context()"]
+  Restore --> Ret[(model_engine, optimizer,<br/>train_loader, lr_scheduler)]
+</div>
+
+<p>关键点：</p>
+
+<ul>
+  <li><strong>Process group 初始化</strong>由 DS 接管，不需要你自己写 <code>torch.distributed.init_process_group</code>；</li>
+  <li>JSON 解析失败会立刻抛 <code>pydantic.ValidationError</code>，提示哪一行字段类型不对；</li>
+  <li>注册的 hook 是 DeepSpeed 接管反向、梯度同步、参数搬运的入口。</li>
+</ul>
+
+<h2>4.4 <code>DeepSpeedEngine</code> 上你需要知道的方法</h2>
+
+<table>
+  <thead><tr><th style="width:230px">方法</th><th>等价于</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>engine(x)</code></td>                  <td><code>model(x)</code></td>            <td>前向；engine 是 <code>nn.Module</code> 子类</td></tr>
+    <tr><td><code>engine.backward(loss)</code></td>      <td><code>loss.backward()</code></td>     <td>触发 ZeRO 的 grad partition / all-reduce</td></tr>
+    <tr><td><code>engine.step()</code></td>              <td>optimizer.step + zero_grad</td>        <td>真正更新参数（按 accumulation 累够才动）</td></tr>
+    <tr><td><code>engine.save_checkpoint(dir)</code></td><td>—</td>                                <td>保存所有 rank 的 shard</td></tr>
+    <tr><td><code>engine.load_checkpoint(dir)</code></td><td>—</td>                                <td>恢复，自动处理 shard 拼装</td></tr>
+    <tr><td><code>engine.train()/eval()</code></td>      <td>同 PyTorch</td>                        <td>切训练 / 推理模式</td></tr>
+    <tr><td><code>engine.module</code></td>              <td><strong>访问原 model</strong></td>     <td>保存 HF 格式时需要</td></tr>
+    <tr><td><code>engine.device</code></td>              <td>—</td>                                  <td>你这张卡的 device，建议直接用</td></tr>
+    <tr><td><code>engine.local_rank / global_rank</code></td><td>—</td>                              <td>直接拿 rank 信息</td></tr>
+    <tr><td><code>engine.gradient_accumulation_steps()</code></td><td>—</td>                          <td>动态读取当前累积步数</td></tr>
+  </tbody>
+</table>
+
+<h2>4.5 <code>DeepSpeedConfig</code>：JSON → Python 的桥</h2>
+
+<p><code>runtime/config.py</code> 用 pydantic 把 JSON 各字段映射成 Python class。它在做几件事：</p>
+
+<ol>
+  <li><strong>类型校验</strong>：<code>stage</code> 必须是 0/1/2/3，<code>bf16.enabled</code> 必须是 bool；</li>
+  <li><strong>互斥检查</strong>：<code>fp16.enabled</code> 和 <code>bf16.enabled</code> 不能同时 true；</li>
+  <li><strong>"auto" 解析</strong>：把 <code>"auto"</code> 替换成调用方提供的值（HF Trainer 用这个机制注入 batch size 等）；</li>
+  <li><strong>互相约束</strong>：<code>zero_optimization.stage=3 + offload_optimizer.device=nvme</code> 时检查 <code>aio</code> op 是否编译好。</li>
+</ol>
+
+<h2>4.6 启动器：<code>deepspeed</code> 命令做了什么</h2>
+
+<p>当你写 <code>deepspeed --num_gpus 4 train.py ...</code> 时，<code>deepspeed/launcher/runner.py</code> 会做：</p>
+
+<table>
+  <thead><tr><th style="width:50px">步</th><th>动作</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td>解析 <code>--num_gpus / --hostfile / --include / --exclude</code></td></tr>
+    <tr><td>2</td><td>对每台机器，<code>ssh</code> 上去执行 <code>launcher/launch.py</code>（多机时）</td></tr>
+    <tr><td>3</td><td><code>launch.py</code> 用 <code>torch.distributed.run</code> 风格拉起 N 个 python 子进程</td></tr>
+    <tr><td>4</td><td>每个子进程注入 <code>LOCAL_RANK / RANK / WORLD_SIZE / MASTER_ADDR / MASTER_PORT</code></td></tr>
+    <tr><td>5</td><td>你的脚本里 <code>deepspeed.initialize()</code> 用这些环境变量 init_process_group</td></tr>
+  </tbody>
+</table>
+
+<p>常见 launcher 参数：</p>
+
+<pre><code>deepspeed \
+    --num_gpus 8 \                  # 单机用多少卡
+    --num_nodes 2 \                 # 多机用几台
+    --hostfile hostfile \           # 节点列表
+    --master_port 29500 \           # 主节点 NCCL 端口
+    --include "worker-0:0,1,2,3" \  # 只用这台机的 0-3 卡
+    --no_local_rank \               # 不向子进程传 --local_rank
+    train.py --deepspeed --deepspeed_config ds_config.json</code></pre>
+
+<p>多机训练的难点几乎都在 <code>--hostfile</code>、ssh 免密、防火墙——脚本本身不用动。</p>
+
+<h2>4.7 三种 rank：local / global / data parallel</h2>
+
+<p>DeepSpeed 比 PyTorch 多了一些概念：</p>
+
+<table>
+  <thead><tr><th style="width:170px">名字</th><th>含义</th><th>从哪取</th></tr></thead>
+  <tbody>
+    <tr><td><code>local_rank</code></td>        <td>本机内编号，0..gpus_per_node-1</td>         <td><code>engine.local_rank</code></td></tr>
+    <tr><td><code>global_rank</code></td>       <td>整个集群编号，0..WORLD_SIZE-1</td>           <td><code>engine.global_rank</code></td></tr>
+    <tr><td><code>data_parallel_world_size</code></td><td>DP 维度的大小</td>                     <td><code>engine.dp_world_size</code></td></tr>
+  </tbody>
+</table>
+
+<p>当 ZeRO 单独使用时 <code>dp_world_size == WORLD_SIZE</code>；当和 Megatron 模型并行混用时（详见第 9 章）就不等。</p>
+
+<h2>4.8 一份等效"PyTorch-style 心智模型"</h2>
+
+<p>新手刚切到 DeepSpeed 经常困惑"我以前那套写法去哪了"。可以这样建立映射：</p>
+
+<table>
+  <thead><tr><th style="width:280px">原 PyTorch 概念</th><th>DeepSpeed 等价物</th></tr></thead>
+  <tbody>
+    <tr><td><code>DistributedDataParallel(model)</code></td>      <td><code>engine = deepspeed.initialize(model=...)</code></td></tr>
+    <tr><td><code>optimizer.step()</code></td>                    <td><code>engine.step()</code></td></tr>
+    <tr><td><code>optimizer.zero_grad()</code></td>               <td>自动包含在 <code>engine.step()</code></td></tr>
+    <tr><td><code>autocast() + GradScaler</code></td>             <td><code>"bf16" / "fp16"</code> 配置段</td></tr>
+    <tr><td><code>torch.save(model.state_dict(), path)</code></td><td><code>engine.save_checkpoint(dir)</code></td></tr>
+    <tr><td><code>model.load_state_dict(torch.load(path))</code></td><td><code>engine.load_checkpoint(dir)</code></td></tr>
+    <tr><td>动态 batch size 调整</td>                              <td>JSON 的 <code>gradient_accumulation_steps</code></td></tr>
+    <tr><td>梯度裁剪 <code>clip_grad_norm_()</code></td>            <td>JSON 的 <code>gradient_clipping</code></td></tr>
+  </tbody>
+</table>
+
+<h2>4.9 这章给你留下的应该是什么</h2>
+
+<ul>
+  <li>知道 <code>DeepSpeedEngine</code> = "你模型的封装 + ZeRO 优化器 + 通信 hook"；</li>
+  <li>能从 <code>engine.module</code> 拿到原模型；</li>
+  <li>知道 <code>backward / step</code> 一定要用 engine 的方法；</li>
+  <li>会区分 <code>local_rank</code>、<code>global_rank</code>、<code>dp_world_size</code>；</li>
+  <li>看 launcher 命令时知道每个 flag 的角色。</li>
+</ul>
+
+<h2>4.10 <code>DeepSpeedEngine.__init__</code> 的真实构造顺序</h2>
+
+<p>翻开 <code>runtime/engine.py</code>，<code>DeepSpeedEngine</code> 的类定义在第 208 行附近，构造函数大约 100 行，内部把工作切成了 5 个 <code>_configure_*</code> 阶段，调用顺序是固定的（弄清这个顺序，调试 NaN / OOM / hang 时就知道在哪里下断点）：</p>
+
+<table>
+  <thead><tr><th style="width:50px">序</th><th>helper</th><th>行号</th><th>这一步在做什么</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td><code>_configure_with_arguments(args, mpu)</code></td><td>~278</td><td>把 args 里的 <code>local_rank / deepspeed_config</code> 解到 self；处理 mpu（Megatron 风格的 model parallel utility）；选 accelerator（CUDA / ROCm / Habana / XPU）</td></tr>
+    <tr><td>2</td><td><code>_configure_distributed_model()</code></td><td>~305</td><td>把原 model <code>to(self.device)</code>；如果开了 ZeRO-3 init context，在这里把参数留在 NOT_AVAILABLE 状态；处理 BF16 cast；初始化 mpu 通信组</td></tr>
+    <tr><td>3</td><td><code>_configure_optimizer(client_optimizer, model_parameters)</code></td><td>~365</td><td>若用户传了 optimizer 就包装；否则根据 JSON <code>"optimizer"</code> 段构造（CPUAdam / FusedAdam / Muon / Lion / Lamb / OneBitAdam）</td></tr>
+    <tr><td>4</td><td><code>_configure_zero_optimizer(optimizer)</code></td><td>~370</td><td>按 <code>stage</code> 包成 <code>DeepSpeedZeroOptimizer</code> 或 <code>DeepSpeedZeroOptimizer_Stage3</code>；如果 stage 0 就跳过</td></tr>
+    <tr><td>5</td><td><code>_configure_bf16_optimizer(optimizer)</code></td><td>~372</td><td>BF16 时把 optimizer 再包一层 <code>BF16_Optimizer</code>，维护 fp32 master weight</td></tr>
+  </tbody>
+</table>
+
+<p>顺序意义：<strong>BF16 wrapper 在 ZeRO wrapper 外面</strong>。loss scale / dtype cast 发生在 ZeRO 切分之前看到的张量上。如果你看到一段 stack trace 里出现 <code>BF16_Optimizer.step → DeepSpeedZeroOptimizer.step</code> 的嵌套，就是这个顺序在体现。</p>
+
+<h2>4.11 Engine 注册的 hook 总表</h2>
+
+<p>DeepSpeed 在初始化时给原 model 挂了若干 hook，<strong>这是它能"无感"接管 forward / backward / save 的核心</strong>。手写训练循环时调错方法（例如直接 <code>loss.backward()</code>）就会跳过这些 hook，导致 ZeRO-3 hang 或梯度对不齐。</p>
+
+<table>
+  <thead><tr><th style="width:300px">hook</th><th style="width:130px">注册位置</th><th>作用</th></tr></thead>
+  <tbody>
+    <tr><td>module forward pre-hook (<code>_module_forward_pre_hook</code>)</td>      <td>engine.py:~2308</td><td>每次 forward 进入 root module 时打 timer、做一次 ZeRO-3 trace 校验</td></tr>
+    <tr><td>module forward post-hook (<code>_module_forward_post_hook</code>)</td>    <td>engine.py:~2309</td><td>退出 root module 时打 timer；ZeRO-3 释放本步用过且不再用的参数</td></tr>
+    <tr><td>output backward hook (<code>register_output_backward_hooks</code>)</td>    <td>engine.py:~2380</td><td>在 forward 返回的 loss tensor 上挂；它的回调就是 <code>_backward_prologue_per_tensor</code>（执行 GAS 缩放）</td></tr>
+    <tr><td>TP 一致性检查 hook</td>                                                    <td>engine.py:~566</td><td>仅 AutoTP 时；检测各 TP rank 输入是否一致</td></tr>
+    <tr><td><code>ZeROOrderedDict.__getitem__</code> 拦截</td>                          <td>partition_parameters.py:57–68</td><td>访问 <code>module._parameters[name]</code> 时若状态 NOT_AVAILABLE 自动 all-gather（细节见 ch05.12）</td></tr>
+    <tr><td><code>register_external_parameter()</code> 入口</td>                        <td>partition_parameters.py:142–192</td><td>跨 module 用同一个参数（如 tied embedding）时由用户/Trainer 调用，告诉 Coordinator 此参数会被"外部"消费</td></tr>
+  </tbody>
+</table>
+
+<h2>4.12 <code>backward()</code> 的真实路径</h2>
+
+<p>当你写 <code>engine.backward(loss)</code> 时，<code>engine.py</code> 第 2615 行附近的代码做了这些（按时间顺序）：</p>
+
+<ol>
+  <li>置位 <code>self._running_engine_backward = True</code>（标记自己进入"DS 内部反向"，避免一些 hook 重入）；</li>
+  <li>调 <code>self.optimizer.scale_if_loss(loss)</code>（ZeRO 路径上会做 loss scale，BF16 时不缩；FP16 时按当前 dynamic loss scale 乘进去）；</li>
+  <li>真正调 <code>loss.backward(**backward_kwargs)</code>；触发的 backward 路径上，每一层的 hook 是 4.11 注册的那些；</li>
+  <li>调 <code>self._backward_epilogue()</code>：刷 ZeRO bucket、reduce-scatter 梯度、释放参数（stage 3）；</li>
+  <li>返回 <code>gas_scaled_loss</code>（按梯度累积步数除回去后的 loss，方便你打日志）。</li>
+</ol>
+
+<p><strong>注意</strong>：<code>_scale_wrt_gas</code> 标记控制要不要再按 <code>gradient_accumulation_steps</code> 除一次。HF Trainer 会传 <code>scale_wrt_gas=False</code>（因为 Trainer 自己已经按 GAS 缩了 loss），自己写循环时默认是 True。两边都缩就是常见的"loss 莫名变小到 1/4"bug 来源。</p>
+
+<h2>4.13 梯度累积边界判定</h2>
+
+<p>DeepSpeed 用一个看起来奇怪、其实很合理的公式判定 "这次 step 是不是真要更新参数"（<code>engine.py:~2679</code>）：</p>
+
+<pre><code>self._is_gradient_accumulation_boundary = (
+    (self.micro_steps + 1) % self.gradient_accumulation_steps() == 0
+)</code></pre>
+
+<p>关键点：</p>
+
+<ul>
+  <li><strong>是 <code>micro_steps + 1</code> 而不是 <code>micro_steps</code></strong>：因为 <code>micro_steps</code> 在<strong>本次 backward 之后</strong>才会自增；要在 backward 之前看到"这次累完了没有"，必须 +1；</li>
+  <li>"非边界"的 <code>step()</code> 调用只做梯度累积，不真正更新参数也不更新 lr_scheduler；</li>
+  <li><code>engine._step_applied</code> 反映上一次 <code>step()</code> 是否真的更新过参数——日志里需要"只在真更新的步打 lr"时，用它判 boolean。</li>
+</ul>
+
+<h2>4.14 RLHF 场景下的 <code>DeepSpeedHybridEngine</code></h2>
+
+<p>读 <code>deepspeed/__init__.py</code> 第 202 行附近会看到一个分支：</p>
+
+<pre><code>if config.hybrid_engine.enabled:
+    engine = DeepSpeedHybridEngine(args=args, model=model, ...)
+else:
+    engine = DeepSpeedEngine(args=args, model=model, ...)</code></pre>
+
+<p><code>DeepSpeedHybridEngine</code> 是给 DeepSpeed-Chat 这类 RLHF 训练用的——它内部维护两套权重视图：</p>
+
+<ul>
+  <li><strong>训练视图</strong>：ZeRO 切分态，按 stage 反向；</li>
+  <li><strong>生成视图</strong>：合并 + fused inference kernel，actor 做 rollout 时切到这里跑得快。</li>
+</ul>
+
+<p>切换由 <code>engine.eval()/train()</code> 触发。开关字段是 <code>ds_config.json</code> 里的 <code>"hybrid_engine": { "enabled": true, "inference_tp_size": ..., "release_inference_cache": ... }</code>。如果你不做 RLHF，不需要关心这条分支；但看 issue 时偶尔会看到"Hybrid Engine"这个词，知道是这个意思就够了。</p>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch03.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">快速上手：第一次跑通 DeepSpeed</div>
+  </a>
+  <a class="next" href="ch05.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">ZeRO 三阶段拆解：到底分了什么、什么时候 all-gather</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

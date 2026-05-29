@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 13 章 · 源码导读 · ms-swift</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">ms-swift</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 swift sft</a></li>
+    <li><a data-num="04" href="ch04.html">ModelType / Template / Dataset</a></li>
+    <li><a data-num="05" href="ch05.html">命令行参数地图</a></li>
+    <li><a data-num="06" href="ch06.html">训练算法</a></li>
+    <li><a data-num="07" href="ch07.html">PEFT 全谱</a></li>
+    <li><a data-num="08" href="ch08.html">多模态</a></li>
+    <li><a data-num="09" href="ch09.html">Megatron 与多机</a></li>
+    <li><a data-num="10" href="ch10.html">推理与量化</a></li>
+    <li><a data-num="11" href="ch11.html">常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">阿里云 DSW / PAI 部署</a></li>
+    <li class="current"><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">ms-swift</a><span class="sep">›</span>第 13 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 13</div>
+  <h1>源码导读：swift CLI 调度链</h1>
+  <div class="meta"><span>📌 commit <code>b58b1bd</code></span><span>读懂 swift sft → SftArguments → SftPipeline → Trainer</span></div>
+</div>
+
+<p class="lead">ms-swift 核心代码量约 8 万行，结构清晰。本章给一份阅读路线，重点是 CLI → Arguments → Pipeline → Trainer 这条调度链。</p>
+
+<h2 class="section"><span class="secnum">13.1</span>仓库结构</h2>
+
+<pre><code>swift/                              https://github.com/modelscope/ms-swift（v4，2026-03 之后扁平化）
+├── swift/
+│   ├── cli/                            ★ 命令入口 12 个子命令
+│   │   ├── main.py                     ROUTE_MAPPING dispatch
+│   │   └── sft.py / pt.py / rlhf.py / infer.py / export.py / deploy.py / ...
+│   ├── arguments/                      ★ Arguments dataclass（v3 时叫 swift/llm/argument/）
+│   │   ├── sft_args.py                 SftArguments
+│   │   ├── rlhf_args.py                 RLHFArguments（含 GRPO/PPO/teacher/reward 4 mixin）
+│   │   ├── infer_args.py / export_args.py / eval_args.py / deploy_args.py
+│   │   ├── tuner_args.py / pretrain_args.py / sampling_args.py
+│   │   └── base_args/
+│   ├── pipelines/                     ★ SwiftPipeline 编排（v3 时叫 swift/llm/train/）
+│   │   ├── train/                     sft_main / pretrain_main / rlhf_main / SwiftSft
+│   │   ├── infer/                     infer_main / deploy_main / rollout_main
+│   │   ├── eval/                      eval_main（EvalScope）
+│   │   ├── export/                     export_main / merge_lora / quantize_model
+│   │   ├── sampling/                   sampling_main / distill_sampler
+│   │   └── app/                       app_main / build_ui（Gradio）
+│   ├── trainers/                       ★ HF Trainer 子类
+│   │   ├── trainer.py / seq2seq_trainer.py / embedding_trainer.py / reranker_trainer.py
+│   │   ├── mixin.py                    SwiftMixin（templates / SP / plugins）
+│   │   └── trainer_factory.py          TrainerFactory（按 task_type / rlhf_type 选）
+│   ├── rlhf_trainers/                 ★ 9 算法各一文件（v4 新拆出）
+│   │   ├── dpo_trainer.py / grpo_trainer.py / ppo_trainer.py / kto_trainer.py
+│   │   ├── cpo_trainer.py / orpo_trainer.py / rm_trainer.py / gkd_trainer.py
+│   │   ├── rlhf_mixin.py               RLHFTrainerMixin 共享逻辑
+│   │   └── rollout_mixin.py / vllm_client.py
+│   ├── tuners/                         11 个 swift 自家 tuner
+│   │   ├── base.py                     SwiftModel
+│   │   ├── lora.py / lora_layers.py    swift 自家 LoRA
+│   │   ├── peft.py                     PEFT 兼容（默认 backend）
+│   │   ├── reft.py / restuning.py / side.py / longlora/ / scetuning/ / neftune.py / llamapro.py / adapter.py / prompt.py / part.py
+│   │   └── mapping.py                  SWIFT_MAPPING
+│   ├── tuner_plugin/                   插件式 tuner（lora_llm / ia3 / dummy）
+│   ├── model/                          ★ 200+ 模型注册
+│   │   ├── constant.py                 ModelType 枚举
+│   │   ├── register.py                 register_model() + get_model_tokenizer()
+│   │   ├── model_meta.py / model_arch.py / patcher.py
+│   │   └── model/                      30+ 模型族独立文件（qwen.py / llama.py / ...）
+│   ├── template/                       ★ 256 个 template 注册
+│   │   ├── base.py                     Template（2274 行）
+│   │   ├── register.py                 register_template()
+│   │   ├── template_meta.py
+│   │   ├── vision_utils.py             多模态预处理
+│   │   ├── grounding.py                bbox / 关键点
+│   │   └── templates/                  34 个 .py（含 vl/ 子目录）
+│   ├── dataset/                        DATASET_MAPPING（150+）
+│   │   ├── register.py + data/dataset_info.json
+│   │   ├── loader.py / preprocessor.py / packing.py
+│   │   ├── indexed_dataset.py          流式
+│   │   └── media.py                    图像 / 视频 / 音频
+│   ├── infer_engine/                   ★ 5 个推理引擎
+│   │   ├── infer_engine.py             AutoInferEngine dispatcher
+│   │   ├── vllm_engine.py / sglang_engine.py / lmdeploy_engine.py / transformers_engine.py
+│   │   └── grpo_vllm_engine.py
+│   ├── rewards/                        ORM / AsyncORM / PRM
+│   ├── rollout/                        GRPO multi-turn rollout
+│   ├── megatron/                        mcore-bridge 集成（init.py / convert.py / model/）
+│   ├── sequence_parallel/               Ulysses + ZigZag Ring + NPU
+│   ├── ray/ + ray_utils/                MegatronRayPipeline + worker_group
+│   ├── ui/                              Gradio Web UI 7 个 tab
+│   ├── agent_template/                  20+ agent 模板
+│   ├── pipelines/ + agent_template/     已列上方
+│   ├── optimizers/                      Muon / LION / Apollo 等插件
+│   ├── callbacks/                       训练回调
+│   ├── loss/ + loss_scale/             loss_map 插件
+│   ├── metrics/                          metric 插件
+│   ├── config/ + hub/                   ModelScope hub 集成
+│   └── utils/
+├── examples/                            30+ 训练 / 推理 / 部署样例
+│   ├── train/                          full / qlora / grpo / rlhf / agent / multimodal / packing / ...
+│   ├── infer/                           transformers / vllm / sglang / lmdeploy
+│   ├── deploy/                          agent / embedding / reranker / reward_model / ...
+│   ├── megatron/                       dense / moe / lora / grpo / rlhf / fp8 / mcore_bridge
+│   ├── sampler/                         sample / distill
+│   ├── ascend/                          华为昇腾 NPU
+│   └── models/                          按模型族分类的范例
+├── docs/                                中英双语，BestPractices / Customization / Megatron-SWIFT 分类
+└── tests/                               80+ 测试</code></pre>
+
+<h2 class="section"><span class="secnum">13.2</span>调度链：swift sft 怎么跑起来</h2>
+
+<pre><code>用户 → swift sft --model ... --dataset ...
+   │
+   └── swift/cli/main.py：分发到 sft 子命令
+           │
+           └── swift/cli/sft.py：解析参数为 SftArguments
+                   │
+                   └── swift/llm/train/sft.py：SftPipeline
+                           │
+                           ├── 加载 model + tokenizer
+                           │       └── swift/llm/model/register.py（按 model_type 查 register）
+                           ├── 加载 template
+                           │       └── swift/llm/template/register.py
+                           ├── 加载 dataset + preprocess
+                           │       └── swift/llm/dataset/
+                           ├── 套 PEFT（如果 train_type=lora）
+                           │       └── swift/tuners/lora.py
+                           ├── 构造 Trainer
+                           │       └── swift/trainers/trainers.py:Trainer
+                           └── trainer.train()</code></pre>
+
+<h2 class="section"><span class="secnum">13.3</span>建议阅读顺序</h2>
+
+<table>
+  <thead><tr><th>#</th><th>文件</th><th>读什么</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td><code>swift/cli/main.py</code></td><td>CLI 分发</td></tr>
+    <tr><td>2</td><td><code>swift/llm/argument/train_args.py::SftArguments</code></td><td>训练参数全字段</td></tr>
+    <tr><td>3</td><td><code>swift/llm/train/sft.py::SftPipeline</code></td><td>主流程</td></tr>
+    <tr><td>4</td><td><code>swift/llm/model/register.py</code></td><td>ModelType 系统</td></tr>
+    <tr><td>5</td><td><code>swift/llm/model/model/qwen.py</code></td><td>典型模型注册</td></tr>
+    <tr><td>6</td><td><code>swift/llm/template/register.py</code></td><td>Template 系统</td></tr>
+    <tr><td>7</td><td><code>swift/llm/dataset/preprocessor/core.py</code></td><td>数据格式自动识别</td></tr>
+    <tr><td>8</td><td><code>swift/tuners/lora.py</code></td><td>LoRA 接入</td></tr>
+    <tr><td>9</td><td><code>swift/tuners/galore.py</code></td><td>GaLore 实现</td></tr>
+    <tr><td>10</td><td><code>swift/trainers/trainers.py</code></td><td>Trainer 包装</td></tr>
+    <tr><td>11</td><td><code>swift/llm/infer/infer_engine/pt_engine.py</code></td><td>PT 推理引擎</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.4</span>关键 commit 时间线</h2>
+
+<table>
+  <thead><tr><th>时间</th><th>变更</th></tr></thead>
+  <tbody>
+    <tr><td>2023-08</td><td>v1.0：首版 LoRA 微调框架</td></tr>
+    <tr><td>2023-11</td><td>多模型支持（Qwen / Llama / Baichuan）</td></tr>
+    <tr><td>2024-02</td><td>多模态 (Qwen-VL / Yi-VL)</td></tr>
+    <tr><td>2024-05</td><td>DPO / KTO / ORPO 支持</td></tr>
+    <tr><td>2024-08</td><td>v2.0：架构重构，Pipeline 风格</td></tr>
+    <tr><td>2024-11</td><td>GRPO + R1 风格训练</td></tr>
+    <tr><td>2025-02</td><td>v3.0：Megatron 后端集成</td></tr>
+    <tr><td>2025-Q2</td><td>多模态 GRPO + 视觉 R1</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.5</span>对照其他框架</h2>
+
+<table>
+  <thead><tr><th></th><th>ms-swift</th><th>LLaMA-Factory</th><th>Axolotl</th><th>NeMo</th></tr></thead>
+  <tbody>
+    <tr><td>UI</td><td>CLI + Web UI</td><td>WebUI 强</td><td>YAML</td><td>recipe</td></tr>
+    <tr><td>模型数</td><td>200+</td><td>100+</td><td>50+</td><td>少</td></tr>
+    <tr><td>多模态</td><td>★★★★★</td><td>★★★</td><td>★★</td><td>★★★★★</td></tr>
+    <tr><td>RLHF</td><td>★★★★（含 GRPO + Megatron）</td><td>★★★</td><td>★★★</td><td>★★★★★</td></tr>
+    <tr><td>大模型多机</td><td>★★★★（Megatron）</td><td>★★★</td><td>★★★</td><td>★★★★★</td></tr>
+    <tr><td>中文社区</td><td>★★★★★</td><td>★★★★★</td><td>★★</td><td>★★</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.6</span>社区入口</h2>
+<ul>
+  <li>GitHub: <code>https://github.com/modelscope/ms-swift</code>（14k+ ⭐）</li>
+  <li>魔搭社区: <code>https://www.modelscope.cn</code></li>
+  <li>钉钉群、社区论坛</li>
+  <li>官方文档（中文）: <code>https://swift.readthedocs.io/zh-cn/latest/</code></li>
+</ul>
+
+<h2 class="section"><span class="secnum">13.7</span>v4 真实调用栈（替换 13.2 简化版）</h2>
+
+<pre><code>用户 → swift sft my.yaml --override
+   │
+   ├── swift/cli/main.py
+   │       └── ROUTE_MAPPING[sft] → swift.cli.sft.main()
+   │            └── YAML 加载 + CLI override（line 38–71）
+   │            └── 自动 torchrun 包装（line 86–102）
+   ├── swift/cli/sft.py
+   │       └── from swift.pipelines import sft_main → sft_main(args)
+   ├── swift/pipelines/train/sft.py
+   │       └── SwiftSft(SwiftPipeline).run()
+   │            ├── swift/model/register.py:get_model_tokenizer
+   │            │   └── ModelType lookup → ModelMeta → load HF model
+   │            ├── swift/template/register.py:get_template_meta
+   │            │   └── Template (含多模态 / grounding / packing 元数据)
+   │            ├── swift/dataset/loader.py:get_dataset
+   │            │   └── DATASET_MAPPING + AutoPreprocessor
+   │            ├── swift/tuners/peft.py（默认）or swift/tuners/*.py
+   │            │   └── PeftModel / SwiftModel wrap
+   │            └── swift/trainers/trainer_factory.py:TrainerFactory
+   │                 └── task_type/rlhf_type 选 Trainer
+   ├── swift/trainers/seq2seq_trainer.py
+   │       └── Seq2SeqTrainer(SwiftMixin, DataLoaderMixin, HfSeq2SeqTrainer).train()
+   │            └── 调 HF Trainer.train() 但 forward / loss / collator 都被 SwiftMixin patch
+   └── checkpoint 保存到 output_dir/v0-xxx/</code></pre>
+
+<h2 class="section"><span class="secnum">13.8</span><code>examples/</code> 30+ 子目录速查</h2>
+
+<table>
+  <thead><tr><th style="width:200px">examples/ 子目录</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>train/full/</code></td>            <td>全参 SFT / Pretrain</td></tr>
+    <tr><td><code>train/qlora/</code></td>            <td>QLoRA 4/8 bit</td></tr>
+    <tr><td><code>train/grpo/</code></td>             <td>GRPO + DAPO / GSPO / SAPO / CISPO / RLOO / REINFORCE++</td></tr>
+    <tr><td><code>train/rlhf/</code></td>             <td>DPO / KTO / RM / CPO / SimPO / ORPO / PPO / GKD</td></tr>
+    <tr><td><code>train/agent/</code></td>             <td>ReAct / 工具调用</td></tr>
+    <tr><td><code>train/embedding/</code> / <code>reranker/</code></td><td>嵌入 / 重排序模型微调</td></tr>
+    <tr><td><code>train/multimodal/</code></td>        <td>VLM 含多模态 RLHF</td></tr>
+    <tr><td><code>train/packing/</code></td>           <td>动态 packing</td></tr>
+    <tr><td><code>train/sequence_parallel/</code></td><td>Ulysses / ZigZag Ring</td></tr>
+    <tr><td><code>train/tuners/</code></td>             <td>Adapter / LISA / DoRA / LoRA+ / LongLoRA / LoRA-GA / RS-LoRA</td></tr>
+    <tr><td><code>train/liger/</code></td>             <td>Liger Kernel 加速</td></tr>
+    <tr><td><code>train/think_model/</code></td>       <td>R1 风格思考链</td></tr>
+    <tr><td><code>train/flash_attention_3/</code></td>  <td>FA3 集成</td></tr>
+    <tr><td><code>train/multi-gpu/</code> / <code>multi-node/</code></td><td>DDP / DeepSpeed 多机</td></tr>
+    <tr><td><code>infer/</code></td>                    <td>4 后端推理示例</td></tr>
+    <tr><td><code>deploy/</code></td>                    <td>OpenAI 兼容 API（agent / embedding / reranker / lora 多场景）</td></tr>
+    <tr><td><code>eval/</code></td>                      <td>LLM / VLM 评测，train_eval / quantize</td></tr>
+    <tr><td><code>megatron/</code></td>                   <td>Megatron 全套（dense / moe / lora / grpo / rlhf / fp8 / mcore_bridge）</td></tr>
+    <tr><td><code>sampler/</code></td>                    <td>采样 + API 蒸馏</td></tr>
+    <tr><td><code>models/</code></td>                     <td>30+ 模型族特化样例（Qwen3-VL / GLM-4.6V / DeepSeek-OCR / InternVL3 / Llama4 / MiniCPM-V / Ovis2 / GPT-OSS 等）</td></tr>
+    <tr><td><code>ascend/</code></td>                      <td>华为昇腾 NPU 训练</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.9</span>跟着测试读 API</h2>
+
+<table>
+  <thead><tr><th style="width:340px">测试文件</th><th>覆盖</th></tr></thead>
+  <tbody>
+    <tr><td><code>tests/general/test_model.py</code></td>      <td>ModelType 注册、加载</td></tr>
+    <tr><td><code>tests/general/test_template.py</code></td>    <td>template 解析 + multimodal</td></tr>
+    <tr><td><code>tests/general/test_dataset.py</code></td>     <td>DATASET_MAPPING / preprocessor</td></tr>
+    <tr><td><code>tests/train/test_sft.py</code></td>           <td>SFT 端到端</td></tr>
+    <tr><td><code>tests/train/test_rlhf.py</code></td>          <td>9 个 RLHF 算法</td></tr>
+    <tr><td><code>tests/train/test_grpo.py</code></td>          <td>GRPO + 变体</td></tr>
+    <tr><td><code>tests/train/test_grounding.py</code></td>     <td>VLM grounding</td></tr>
+    <tr><td><code>tests/train/test_packing.py</code></td>       <td>动态 packing</td></tr>
+    <tr><td><code>tests/megatron/</code></td>                    <td>Megatron 各路径（train / grpo / rlhf / lora / fp8 / export）</td></tr>
+    <tr><td><code>tests/infer/test_sglang.py</code></td>         <td>SGLang 后端</td></tr>
+    <tr><td><code>tests/deploy/test_agent.py</code></td>         <td>agent 推理 / 工具调用</td></tr>
+    <tr><td><code>tests/export/test_quant.py</code></td>         <td>AWQ / GPTQ / FP8 量化</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.10</span>这章你需要带走的</h2>
+<ul>
+  <li>ms-swift 核心调度链：<strong>CLI → Arguments → Pipeline → Trainer</strong>；</li>
+  <li>200+ 模型靠 register pattern 维护；</li>
+  <li>读源码先看 <code>swift/llm/train/sft.py</code> 主流程；</li>
+  <li>对中文用户而言，ms-swift 是 LLaMA-Factory 之外另一个事实标准。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch12.html"><div class="direction">← 上一章</div><div class="title">阿里云部署</div></a>
+  <a class="next" href="../../index.html"><div class="direction">回 →</div><div class="title">总目录</div></a>
+</div>
+</main></div></body></html>

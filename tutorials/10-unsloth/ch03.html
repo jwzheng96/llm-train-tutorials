@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 3 章 · 快速上手 · Unsloth</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Unsloth</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与硬件支持矩阵</a></li>
+      <li class="current"><a data-num="03" href="ch03.html">快速上手：Colab 跑 Llama-3 8B</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：FastLanguageModel 与 patcher</a></li>
+      <li><a data-num="05" href="ch05.html">加速原理：Triton kernel 与 fused LoRA</a></li>
+      <li><a data-num="06" href="ch06.html">显存优化</a></li>
+      <li><a data-num="07" href="ch07.html">长上下文</a></li>
+      <li><a data-num="08" href="ch08.html">与 TRL / LLaMA-Factory 集成</a></li>
+      <li><a data-num="09" href="ch09.html">多 GPU：Unsloth Pro / 社区方案</a></li>
+      <li><a data-num="10" href="ch10.html">实战：4090 训中文对话模型</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误</a></li>
+      <li><a data-num="12" href="ch12.html">模型导出与 GGUF</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：Triton kernel</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">Unsloth</a>
+  <span class="sep">›</span>
+  第 3 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 03</div>
+  <h1>快速上手：Colab 跑通 Llama-3 8B QLoRA</h1>
+  <div class="meta">
+    <span>📌 commit <code>1cf145c070ea</code></span>
+    <span>30 行代码训出 chat 模型</span>
+  </div>
+</div>
+
+<p class="lead">
+  Unsloth 之所以在 Reddit 和 HF 论坛火，关键就是<strong>"在免费 Colab T4 上 30 行代码训 Llama-3 8B"</strong>这种体验。
+  这一章带你跑通官方 <code>Llama3_(8B)-Alpaca.ipynb</code> 的完整流程：从加载模型到训练再到推理。
+</p>
+
+<h2 class="section"><span class="secnum">3.1</span>30 行训练脚本骨架</h2>
+
+<p>这是 Unsloth SFT 训练的标准模板。看着像 TRL <code>SFTTrainer</code>，但 model 是用 <code>FastLanguageModel</code> 起来的：</p>
+
+<pre><code>from unsloth import FastLanguageModel
+import torch
+from trl import SFTTrainer
+from transformers import TrainingArguments
+from datasets import load_dataset
+
+# 1. 加载模型（自动 patch、注入 Triton kernel）
+max_seq_length = 2048
+model, tokenizer = FastLanguageModel.from_pretrained(
+    model_name = "unsloth/llama-3-8b-bnb-4bit",   # 预量化模型
+    max_seq_length = max_seq_length,
+    dtype = None,                                  # 自动 bf16
+    load_in_4bit = True,                           # QLoRA
+)
+
+# 2. 加 LoRA adapter
+model = FastLanguageModel.get_peft_model(
+    model,
+    r = 16,
+    target_modules = ["q_proj", "k_proj", "v_proj", "o_proj",
+                      "gate_proj", "up_proj", "down_proj"],
+    lora_alpha = 16,
+    lora_dropout = 0,
+    bias = "none",
+    use_gradient_checkpointing = "unsloth",        # ★ Unsloth 增强版
+    random_state = 3407,
+    use_rslora = False,
+    loftq_config = None,
+)
+
+# 3. 准备数据
+dataset = load_dataset("yahma/alpaca-cleaned", split="train")
+def formatting_func(examples):
+    return [
+        f"### Instruction:\n{i}\n### Response:\n{o}"
+        for i, o in zip(examples["instruction"], examples["output"])
+    ]
+
+# 4. 训练（用 TRL SFTTrainer）
+trainer = SFTTrainer(
+    model = model,
+    tokenizer = tokenizer,
+    train_dataset = dataset,
+    dataset_text_field = "text",
+    max_seq_length = max_seq_length,
+    formatting_func = formatting_func,
+    args = TrainingArguments(
+        per_device_train_batch_size = 2,
+        gradient_accumulation_steps = 4,
+        warmup_steps = 5,
+        max_steps = 60,
+        learning_rate = 2e-4,
+        bf16 = True,
+        logging_steps = 1,
+        optim = "adamw_8bit",                       # ★ 8bit Adam 省显存
+        weight_decay = 0.01,
+        lr_scheduler_type = "linear",
+        seed = 3407,
+        output_dir = "outputs",
+    ),
+)
+trainer.train()
+
+# 5. 保存
+model.save_pretrained("lora_model")
+tokenizer.save_pretrained("lora_model")</code></pre>
+
+<p>30 行内完成。<strong>这就是 Unsloth 的全部公共 API</strong>，剩下的"魔法"都在 <code>FastLanguageModel</code> 里。</p>
+
+<h2 class="section"><span class="secnum">3.2</span>对照普通 HF + PEFT 写法</h2>
+
+<p>同一件事用 HF + PEFT 大致这样：</p>
+
+<pre><code>from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+from peft import LoraConfig, get_peft_model
+import torch
+
+bnb_config = BitsAndBytesConfig(
+    load_in_4bit=True,
+    bnb_4bit_quant_type="nf4",
+    bnb_4bit_compute_dtype=torch.bfloat16,
+)
+tokenizer = AutoTokenizer.from_pretrained("meta-llama/Meta-Llama-3-8B")
+model = AutoModelForCausalLM.from_pretrained(
+    "meta-llama/Meta-Llama-3-8B",
+    quantization_config=bnb_config,
+    torch_dtype=torch.bfloat16,
+    attn_implementation="flash_attention_2",
+)
+
+lora_config = LoraConfig(
+    r=16,
+    target_modules=["q_proj", "k_proj", "v_proj", "o_proj",
+                    "gate_proj", "up_proj", "down_proj"],
+    lora_alpha=16, lora_dropout=0, bias="none",
+    task_type="CAUSAL_LM",
+)
+model = get_peft_model(model, lora_config)
+
+# ... 后面同 TRL SFTTrainer ...</code></pre>
+
+<p>HF + PEFT 路径多了几个 import + 一个 BitsAndBytesConfig 对象，但代码量差距不大。<strong>真正差距在底层</strong>：</p>
+
+<ul>
+  <li>Unsloth 的 <code>FastLanguageModel.from_pretrained</code> 自动 patch 模型，把 attention / RMSNorm / SwiGLU / LoRA 都替换成 Triton 版；</li>
+  <li>HF + PEFT 用的是 PyTorch native + bitsandbytes，速度慢一档；</li>
+  <li>Unsloth 的 <code>use_gradient_checkpointing = "unsloth"</code> 是<strong>自家实现</strong>的 ckpt，比 HF 默认省 30% 显存。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">3.3</span>预量化模型仓库：unsloth/* on HF</h2>
+
+<p>Unsloth 维护了大量预量化模型，<code>model_name</code> 直接填这些 4bit 版本能省下载和量化时间：</p>
+
+<table>
+  <thead><tr><th>原模型</th><th>Unsloth 预量化版</th></tr></thead>
+  <tbody>
+    <tr><td>Llama-3-8B</td>          <td><code>unsloth/llama-3-8b-bnb-4bit</code></td></tr>
+    <tr><td>Llama-3-70B</td>         <td><code>unsloth/llama-3-70b-bnb-4bit</code></td></tr>
+    <tr><td>Llama-3.2-1B/3B</td>      <td><code>unsloth/Llama-3.2-1B</code> / <code>3B</code></td></tr>
+    <tr><td>Qwen3-4B / 14B</td>       <td><code>unsloth/Qwen3-4B-bnb-4bit</code> / <code>14B</code></td></tr>
+    <tr><td>Mistral-7B-v0.3</td>      <td><code>unsloth/mistral-7b-v0.3-bnb-4bit</code></td></tr>
+    <tr><td>Gemma-3-9B</td>            <td><code>unsloth/gemma-3-9b-bnb-4bit</code></td></tr>
+    <tr><td>Phi-4</td>                <td><code>unsloth/phi-4</code>（dynamic quant）</td></tr>
+    <tr><td>DeepSeek-V3 distill</td>  <td><code>unsloth/deepseek-r1-distill-llama-8b</code></td></tr>
+  </tbody>
+</table>
+
+<p>完整列表见 <code>unsloth/models/mapper.py</code>。<strong>第一次跑直接选 <code>unsloth/*-bnb-4bit</code>，省心。</strong></p>
+
+<h2 class="section"><span class="secnum">3.4</span>训练时盯什么</h2>
+
+<p>训练过程中 Unsloth 会在屏幕上输出额外信息：</p>
+
+<pre><code>==((====))==  Unsloth 2026.5.4: Fast Llama patching. Transformers: 4.46.2.
+   \\   /|    GPU: NVIDIA GeForce RTX 4090. Max memory: 23.99 GB. Platform: Linux.
+O^O/ \_/ \    Torch: 2.5.1+cu126. CUDA: 8.9. CUDA Toolkit: 12.6. Triton: 3.1.0
+\        /    Bfloat16 = TRUE. FA [Xformers = 0.0.28.post3. FA2 = True]
+ "-____-"     Free Apache license: http://github.com/unslothai/unsloth
+
+GPU = NVIDIA GeForce RTX 4090. Max memory = 23.99 GB.
+6.789 GB of memory reserved.
+
+| Step | Training Loss |
+|------|---------------|
+|   1  |   1.762400    |
+|   2  |   1.598100    |
+|   3  |   1.523300    |
+...
+
+Total time: 12.34s
+Peak GPU memory = 14.5 GB</code></pre>
+
+<p>三个关键数字：</p>
+
+<ol>
+  <li><strong>Peak GPU memory</strong>：显存峰值，对比 HF + PEFT 通常能省 30%-50%；</li>
+  <li><strong>Total time</strong>：训完时间，比对照组应快 2-5×；</li>
+  <li><strong>Training Loss</strong>：训练 loss，下降趋势和 HF 版一致（<strong>数学等价</strong>）。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">3.5</span>训完跑推理</h2>
+
+<pre><code># 切到推理模式
+FastLanguageModel.for_inference(model)
+
+# 单条生成
+inputs = tokenizer(
+    "### Instruction:\n用中文写一段关于春天的描写\n### Response:\n",
+    return_tensors="pt",
+).to("cuda")
+
+outputs = model.generate(
+    **inputs,
+    max_new_tokens=256,
+    temperature=0.8,
+    top_p=0.9,
+    do_sample=True,
+    use_cache=True,            # 推理时一定开
+)
+print(tokenizer.decode(outputs[0], skip_special_tokens=True))</code></pre>
+
+<p><code>FastLanguageModel.for_inference(model)</code> 是 Unsloth 的优化推理模式：禁掉 dropout、用更激进的 KV cache 实现，比直接调 model.generate 快 2 倍。</p>
+
+<h2 class="section"><span class="secnum">3.6</span>训完保存 / 导出</h2>
+
+<table>
+  <thead><tr><th>方法</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr>
+      <td><code>model.save_pretrained("lora_model")</code></td>
+      <td>只保存 LoRA adapter（几十 MB）</td>
+    </tr>
+    <tr>
+      <td><code>model.save_pretrained_merged("merged_16bit", tokenizer, save_method="merged_16bit")</code></td>
+      <td>合并 LoRA 到 base，保存完整 fp16 模型</td>
+    </tr>
+    <tr>
+      <td><code>model.save_pretrained_gguf("gguf_q4", tokenizer, quantization_method="q4_k_m")</code></td>
+      <td>合并 + 转 GGUF（llama.cpp / Ollama 用）</td>
+    </tr>
+    <tr>
+      <td><code>model.push_to_hub_merged("user/repo", tokenizer, save_method="merged_16bit")</code></td>
+      <td>推到 HF Hub</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>第 12 章会详细讲导出与量化部署。</p>
+
+<h2 class="section"><span class="secnum">3.7</span>常用 SFT 配置组合</h2>
+
+<table>
+  <thead><tr><th>用途</th><th>关键参数</th></tr></thead>
+  <tbody>
+    <tr>
+      <td>聊天模型 SFT</td>
+      <td><code>chat_template="llama-3"</code> + <code>train_on_responses_only(trainer, ...)</code></td>
+    </tr>
+    <tr>
+      <td>continue pre-training</td>
+      <td><code>UnslothTrainer</code> + <code>embedding_learning_rate=1e-5</code></td>
+    </tr>
+    <tr>
+      <td>DPO</td>
+      <td>用 <code>PatchDPOTrainer()</code> + <code>DPOTrainer</code></td>
+    </tr>
+    <tr>
+      <td>ORPO</td>
+      <td>用 <code>ORPOTrainer</code></td>
+    </tr>
+    <tr>
+      <td>GRPO（v2026 新增）</td>
+      <td>看 <code>unsloth/models/rl.py</code></td>
+    </tr>
+    <tr>
+      <td>视觉微调（VLM）</td>
+      <td><code>FastVisionModel.from_pretrained(...)</code></td>
+    </tr>
+    <tr>
+      <td>语音 / 嵌入</td>
+      <td><code>FastTextToSpeechModel</code> / <code>SentenceTransformerModel</code></td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">3.8</span>训完一个 chat 模型该用什么 template</h2>
+
+<p>Unsloth 维护了一份 <code>unsloth/chat_templates.py</code>，覆盖主流模型：</p>
+
+<pre><code>from unsloth.chat_templates import get_chat_template
+
+tokenizer = get_chat_template(
+    tokenizer,
+    chat_template="llama-3",    # 或 chatml, gemma, mistral, phi-3, qwen-2.5, qwen-3, ...
+)</code></pre>
+
+<p>训练数据用 <code>tokenizer.apply_chat_template(messages, tokenize=False)</code> 拼成正确格式后再喂 trainer。</p>
+
+<p>"<strong>只对 response 计算 loss</strong>"用 <code>train_on_responses_only</code>：</p>
+
+<pre><code>from unsloth.chat_templates import train_on_responses_only
+
+trainer = train_on_responses_only(
+    trainer,
+    instruction_part="&lt;|start_header_id|&gt;user&lt;|end_header_id|&gt;\n\n",
+    response_part="&lt;|start_header_id|&gt;assistant&lt;|end_header_id|&gt;\n\n",
+)</code></pre>
+
+<h2 class="section"><span class="secnum">3.9</span>第一次跑完应该看到什么</h2>
+
+<p>Llama-3-8B + alpaca-cleaned + 60 step（demo 长度）：</p>
+
+<ul>
+  <li>下载 + 加载：~ 5 分钟（4bit 模型 6 GB）；</li>
+  <li>训练 60 步：4090 ~ 3 分钟，T4 ~ 12 分钟；</li>
+  <li>峰值显存：4090 ~ 14 GB，T4 ~ 12 GB；</li>
+  <li>训完 loss 从 ~1.8 降到 ~1.0；</li>
+  <li>推理回答比 base 明显更"对齐 Alpaca 风格"。</li>
+</ul>
+
+<p>把 <code>max_steps</code> 改成 <code>num_train_epochs=3</code> 跑完整数据集需要约 5 小时（4090），就是真实训练量级。</p>
+
+<h2 class="section"><span class="secnum">3.10</span>这章带走的</h2>
+
+<ul>
+  <li>Unsloth SFT 全代码就 30 行；</li>
+  <li>核心 3 步：<code>FastLanguageModel.from_pretrained</code> + <code>get_peft_model</code> + <code>SFTTrainer.train()</code>；</li>
+  <li>用 <code>unsloth/*-bnb-4bit</code> 预量化模型省心；</li>
+  <li>训推切换用 <code>FastLanguageModel.for_inference(model)</code>；</li>
+  <li>聊天模型必走 <code>get_chat_template</code> + <code>train_on_responses_only</code>；</li>
+  <li>同样硬件下，Unsloth 比 HF + PEFT 快 2-5×、省 30%-50% 显存。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch02.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">安装与硬件支持矩阵</div>
+  </a>
+  <a class="next" href="ch04.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">核心概念：FastLanguageModel 与 patcher</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 6 章 · HybridParallelPlugin · ColossalAI</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'neutral',themeVariables:{fontFamily:'-apple-system,sans-serif',primaryColor:'#fbfaf6',primaryTextColor:'#2a2723',primaryBorderColor:'#8b1538',lineColor:'#4d4a44',background:'#fbfaf6'}});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">ColossalAI</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：单卡到 8 卡</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：Booster / Plugin / ShardFormer</a></li>
+      <li><a data-num="05" href="ch05.html">Gemini 异构显存</a></li>
+      <li class="current"><a data-num="06" href="ch06.html">HybridParallelPlugin</a></li>
+      <li><a data-num="07" href="ch07.html">ShardFormer 自动切模型</a></li>
+      <li><a data-num="08" href="ch08.html">实战：Colossal-LLaMA 中文增强</a></li>
+      <li><a data-num="09" href="ch09.html">实战：ColossalChat RLHF</a></li>
+      <li><a data-num="10" href="ch10.html">性能优化</a></li>
+      <li><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+      <li><a data-num="12" href="ch12.html">Checkpoint 与 HF 互转</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读与生态</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">ColossalAI</a>
+  <span class="sep">›</span>
+  第 6 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 06</div>
+  <h1>HybridParallelPlugin：一份配置开多种并行</h1>
+  <div class="meta">
+    <span>📌 commit <code>4f9953be335e</code></span>
+    <span>把 DP / TP / PP / SP / ZeRO 五种并行通过 mesh 统一暴露给用户</span>
+  </div>
+</div>
+
+<p class="lead">
+  HybridParallel 是 ColossalAI 在 ZeRO-3 之外的"另一极"——
+  显存够时它能给到接近 Megatron 的吞吐，且只用一行 plugin 配置。本章拆解它的 mesh、API 与典型配置。
+</p>
+
+<h2 class="section"><span class="secnum">6.1</span>5 种并行一锅炖</h2>
+
+<table>
+  <thead><tr><th style="width:80px">维度</th><th>缩写</th><th>切谁</th><th>主要通信</th></tr></thead>
+  <tbody>
+    <tr><td>Data Parallel</td>      <td>DP</td>   <td>batch 沿 batch 维切</td>        <td>梯度 all-reduce</td></tr>
+    <tr><td>Tensor Parallel</td>    <td>TP</td>   <td>权重矩阵沿 hidden 切</td>          <td>activation all-reduce</td></tr>
+    <tr><td>Pipeline Parallel</td>  <td>PP</td>   <td>layer 沿深度切</td>              <td>p2p send/recv stage 之间</td></tr>
+    <tr><td>Sequence Parallel</td>  <td>SP</td>    <td>activation 沿 seq 切</td>        <td>RingAttention all-reduce</td></tr>
+    <tr><td>ZeRO</td>               <td>—</td>     <td>optimizer / grad / param 沿 DP 切</td><td>reduce-scatter + all-gather</td></tr>
+  </tbody>
+</table>
+
+<p>HybridParallel 的设计是：先把 <code>world_size</code> 拆成 <strong>DP × TP × PP</strong> 三维 mesh，再在 DP 维度上叠 ZeRO，TP 维度上选要不要 SP。</p>
+
+<h2 class="section"><span class="secnum">6.2</span>Mesh 是什么</h2>
+
+<p>$$\text{world\_size} = \text{dp\_size} \times \text{tp\_size} \times \text{pp\_size}$$</p>
+
+<p>以 16 卡为例，<code>HybridParallelPlugin(tp_size=2, pp_size=2)</code> 隐式 <code>dp_size = 16/(2×2) = 4</code>。
+ColossalAI 会建 4 个 DP group、2 个 TP group、2 个 PP group。每张 GPU 同时属于这三个 group，分别走对应的通信。</p>
+
+<div class="mermaid">
+flowchart TB
+  subgraph PP0["PP stage 0"]
+    direction LR
+    subgraph TP0a["TP group A"]
+      G0(GPU 0)
+      G1(GPU 1)
+    end
+    subgraph TP1a["TP group B"]
+      G2(GPU 2)
+      G3(GPU 3)
+    end
+  end
+  subgraph PP1["PP stage 1"]
+    direction LR
+    subgraph TP0b["TP group C"]
+      G4(GPU 4)
+      G5(GPU 5)
+    end
+    subgraph TP1b["TP group D"]
+      G6(GPU 6)
+      G7(GPU 7)
+    end
+  end
+  G0 -.DP.-> G2
+  G0 -.PP.-> G4
+  G0 -.TP.-> G1
+</div>
+
+<h2 class="section"><span class="secnum">6.3</span>关键参数详解</h2>
+
+<p>看 <code>colossalai/booster/plugin/hybrid_parallel_plugin.py</code>，重要参数：</p>
+
+<pre><code>plugin = HybridParallelPlugin(
+    # —— 并行维度 ——
+    tp_size=2,
+    pp_size=2,
+    sp_size=1,                          # 通常 sp_size 沿用 tp_size
+    ep_size=1,                          # MoE 才用
+    # —— 序列并行类型 ——
+    sequence_parallelism_mode="split_gather",  # split_gather / ring_attn / all_to_all
+    enable_sequence_parallelism=False,
+    # —— ZeRO ——
+    zero_stage=1,                       # 0 / 1 / 2，不支持 3（用 Gemini 代替）
+    cpu_offload=False,
+    # —— 精度 ——
+    precision="bf16",
+    # —— Pipeline schedule ——
+    num_microbatches=None,              # micro-batch 数
+    microbatch_size=None,               # 或显式 size
+    pp_style="1f1b",                    # 1f1b / interleaved / zbv
+    num_model_chunks=1,                 # interleaved 用
+    # —— ShardFormer 优化 ——
+    enable_fused_normalization=True,
+    enable_flash_attention=True,
+    enable_jit_fused=False,
+    # —— Gradient ——
+    enable_gradient_accumulation=False,
+    initial_scale=2**16,
+    # —— Checkpointing ——
+    gradient_checkpoint_config=None,
+)</code></pre>
+
+<h3>pp_style 三种</h3>
+
+<table>
+  <thead><tr><th>风格</th><th>说明</th><th>气泡比</th></tr></thead>
+  <tbody>
+    <tr><td><code>1f1b</code></td>         <td>one-forward-one-backward（GPipe + 1F1B 节流）</td><td>$\frac{p-1}{m}$</td></tr>
+    <tr><td><code>interleaved</code></td>  <td>v-shape 交错调度</td>                              <td>$\frac{p-1}{v\cdot m}$</td></tr>
+    <tr><td><code>zbv</code></td>         <td>Zero-Bubble pipeline（2024 新法）</td>             <td>≈ 0（理想）</td></tr>
+  </tbody>
+</table>
+
+<p>其中 $p$ = PP stage 数，$m$ = micro-batch 数，$v$ = num_model_chunks（仅 interleaved）。
+新项目建议先用 <code>1f1b</code> 跑通，再试 <code>zbv</code>（实现位置 <code>colossalai/pipeline/schedule/zero_bubble_pp.py</code>）。</p>
+
+<h2 class="section"><span class="secnum">6.4</span>典型配置三连</h2>
+
+<h3>① 7B / 单机 8 卡 / 显存够</h3>
+
+<pre><code>plugin = HybridParallelPlugin(
+    tp_size=2, pp_size=1,
+    zero_stage=1,
+    precision="bf16",
+    enable_flash_attention=True,
+)</code></pre>
+
+<p>纯 TP=2、ZeRO-1，跑 LLaMA-7B 在 8×A100-40GB 上约 50% MFU。</p>
+
+<h3>② 13B / 单机 8 卡 / 紧张</h3>
+
+<pre><code>plugin = HybridParallelPlugin(
+    tp_size=4, pp_size=1,
+    zero_stage=1,
+    precision="bf16",
+    enable_fused_normalization=True,
+    enable_flash_attention=True,
+)</code></pre>
+
+<p>TP=4 切 attention/MLP 权重，加 ZeRO-1 切 optimizer。</p>
+
+<h3>③ 70B / 多机 4×8 / PP 必须开</h3>
+
+<pre><code>plugin = HybridParallelPlugin(
+    tp_size=4, pp_size=4,            # DP = 32/(4·4) = 2
+    zero_stage=1,
+    precision="bf16",
+    num_microbatches=8,
+    pp_style="interleaved",
+    num_model_chunks=2,
+    enable_sequence_parallelism=True,
+    sequence_parallelism_mode="ring_attn",
+)</code></pre>
+
+<p>4D 并行（DP×TP×PP×SP），32 张 A100 训 70B 的实际配置。</p>
+
+<h2 class="section"><span class="secnum">6.5</span>execute_pipeline：pp_size&gt;1 时的特殊调用</h2>
+
+<p>开 PP 后训练循环要改写。看 <code>colossalai/booster/plugin/pp_plugin_base.py</code>：</p>
+
+<pre><code># pp_size == 1 时（普通）
+for batch in dl:
+    loss = model(**batch).loss
+    booster.backward(loss, optimizer)
+    optimizer.step()
+
+# pp_size &gt; 1 时（必须）
+for batch in dl:
+    outputs = booster.execute_pipeline(
+        data_iter=iter([batch]),     # 单个 batch 内部会被切成 micro-batch
+        model=model,
+        criterion=lambda outputs, batch: outputs.loss,
+        optimizer=optimizer,
+        return_loss=True,
+    )
+    optimizer.step()
+    # backward 已经在 execute_pipeline 内部完成了</code></pre>
+
+<p><code>execute_pipeline</code> 内部按 <code>pp_style</code> 选 schedule，处理 send/recv、调度 micro-batch、累计梯度，所以用户<strong>不能再写 loss.backward()</strong>。</p>
+
+<h2 class="section"><span class="secnum">6.6</span>Sequence Parallelism 三种模式</h2>
+
+<table>
+  <thead><tr><th>mode</th><th>切谁</th><th>用法</th></tr></thead>
+  <tbody>
+    <tr><td><code>split_gather</code></td>
+        <td>LayerNorm / Dropout 沿 seq 切，其他不切</td>
+        <td>Megatron-Style SP，与 TP 配合</td></tr>
+    <tr><td><code>ring_attn</code></td>
+        <td>整个 attention 沿 seq 切，环状 KV 传递</td>
+        <td>长上下文（32K+）必备</td></tr>
+    <tr><td><code>all_to_all</code></td>
+        <td>DeepSpeed-Ulysses 风格，沿 head 维 all-to-all</td>
+        <td>实验性</td></tr>
+  </tbody>
+</table>
+
+<p>短序列（&lt;8K）建议关 SP；长序列（32K+）用 <code>ring_attn</code>。</p>
+
+<h2 class="section"><span class="secnum">6.7</span>性能基线（参考）</h2>
+
+<p>LLaMA-7B、8×A100-80GB、bs=1024、seqlen=2048、bf16：</p>
+
+<table>
+  <thead><tr><th>配置</th><th>显存/卡 (GB)</th><th>tokens/s</th><th>MFU</th></tr></thead>
+  <tbody>
+    <tr><td>TorchDDP</td>                          <td>OOM</td>   <td>—</td>      <td>—</td></tr>
+    <tr><td>LowLevelZero stage=2</td>              <td>62</td>    <td>11k</td>    <td>34%</td></tr>
+    <tr><td>HybridParallel TP=2, ZeRO=1</td>       <td>58</td>    <td>16k</td>    <td>49%</td></tr>
+    <tr><td>HybridParallel TP=4, ZeRO=1</td>       <td>48</td>    <td>14k</td>    <td>43%</td></tr>
+    <tr><td>HybridParallel TP=2 + flash + fused</td><td>54</td>   <td>18k</td>    <td>55%</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">6.8</span>这章你需要带走的</h2>
+
+<ul>
+  <li>HybridParallelPlugin = <strong>DP × TP × PP × SP × ZeRO</strong> 一键配置；</li>
+  <li>三个核心 size：<code>tp_size / pp_size / sp_size</code>；<code>dp_size = world_size / (tp×pp)</code> 自动推；</li>
+  <li>开 PP 必须用 <code>booster.execute_pipeline(...)</code>，不能用普通的 backward；</li>
+  <li>短序列用 <code>split_gather</code> SP；长上下文用 <code>ring_attn</code>；</li>
+  <li>pp_style 优先 <code>1f1b</code> 跑通，激进可试 <code>zbv</code>；</li>
+  <li>显存够时 HybridParallel 比 ZeRO/Gemini 吞吐高 50%–100%。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch05.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">Gemini 异构显存</div>
+  </a>
+  <a class="next" href="ch07.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">ShardFormer 自动切模型</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

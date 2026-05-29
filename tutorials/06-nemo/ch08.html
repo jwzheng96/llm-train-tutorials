@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 8 章 · NeMo Aligner · NeMo</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">NeMo</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装：Docker 是首选</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手</a></li>
+    <li><a data-num="04" href="ch04.html">NeMo Megatron 与 Megatron-Core</a></li>
+    <li><a data-num="05" href="ch05.html">Hydra 配置系统</a></li>
+    <li><a data-num="06" href="ch06.html">数据准备</a></li>
+    <li><a data-num="07" href="ch07.html">PEFT in NeMo</a></li>
+    <li class="current"><a data-num="08" href="ch08.html">NeMo Aligner</a></li>
+    <li><a data-num="09" href="ch09.html">多模态</a></li>
+    <li><a data-num="10" href="ch10.html">TensorRT-LLM 集成</a></li>
+    <li><a data-num="11" href="ch11.html">调试与调优</a></li>
+    <li><a data-num="12" href="ch12.html">Checkpoint 转换</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">NeMo</a><span class="sep">›</span>第 8 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 08</div>
+  <h1>NeMo Aligner：SFT / DPO / SteerLM / PPO</h1>
+  <div class="meta"><span>📌 commit <code>2ea3e0f</code></span><span>NVIDIA 自家的 RLHF 工具集</span></div>
+</div>
+
+<p class="lead">NeMo Aligner（独立子项目 <code>NVIDIA/NeMo-Aligner</code>）提供了 NeMo 风格的全套 RLHF 实现，包括 SFT、DPO、PPO、SteerLM、Self-Rewarding。本章把它的整体结构和典型用法过一遍。</p>
+
+<h2 class="section"><span class="secnum">8.1</span>Aligner 覆盖的算法</h2>
+
+<table>
+  <thead><tr><th>算法</th><th>对应文件</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td>SFT</td><td><code>nemo_aligner/algorithms/supervised.py</code></td><td>有监督微调</td></tr>
+    <tr><td>DPO</td><td><code>algorithms/dpo.py</code></td><td>直接偏好优化</td></tr>
+    <tr><td>RPO / IPO / KTO</td><td>同上 + 不同 loss</td><td>DPO 变体</td></tr>
+    <tr><td>RM 训练</td><td><code>algorithms/critic_server.py</code></td><td>Bradley-Terry</td></tr>
+    <tr><td>PPO</td><td><code>algorithms/ppo.py</code></td><td>四模型分服务</td></tr>
+    <tr><td>SteerLM</td><td><code>algorithms/steerlm.py</code></td><td>多属性可控对齐</td></tr>
+    <tr><td>Self-Rewarding</td><td><code>algorithms/self_rewarding.py</code></td><td>自生成偏好</td></tr>
+    <tr><td>SPIN</td><td><code>algorithms/spin.py</code></td><td>Self-Play</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">8.2</span>PPO：分服务部署</h2>
+
+<p>Aligner 的 PPO 设计是<strong>把 4 个模型分开起服务</strong>：</p>
+
+<ul>
+  <li>policy（actor）：训练侧；</li>
+  <li>reference：HTTP server 提供 log-prob；</li>
+  <li>reward：HTTP server 提供 reward；</li>
+  <li>critic：HTTP server 提供 value。</li>
+</ul>
+
+<p>这种架构跟 OpenRLHF / verl 一脉相承，能让每个角色独立分配 GPU、互不抢资源。</p>
+
+<pre><code># 起 critic + reward server（节点 A）
+python -m nemo_aligner.servers.serve_reward_model \
+    rm_model_file=./rm.nemo \
+    inference.port=5555
+
+# 起 reference server（节点 B）
+python -m nemo_aligner.servers.serve_reference_model \
+    pretrained_checkpoint=./sft.nemo \
+    inference.port=5556
+
+# 起训练（节点 C）
+python -m nemo_aligner.algorithms.ppo_actor \
+    pretrained_checkpoint=./sft.nemo \
+    rm_server.host=A_ip rm_server.port=5555 \
+    ref_server.host=B_ip ref_server.port=5556 \
+    trainer.devices=8</code></pre>
+
+<h2 class="section"><span class="secnum">8.3</span>DPO：单机就够</h2>
+
+<pre><code>python -m nemo_aligner.algorithms.dpo \
+    pretrained_checkpoint=./sft.nemo \
+    "model.data.data_prefix={train: [./pref_train.jsonl], validation: [./pref_val.jsonl]}" \
+    trainer.dpo.max_steps=2000 \
+    trainer.dpo.val_check_interval=100 \
+    model.dpo.beta=0.1 \
+    model.optim.lr=5e-7 \
+    exp_manager.exp_dir=./dpo_out</code></pre>
+
+<h2 class="section"><span class="secnum">8.4</span>SteerLM：NVIDIA 自家算法</h2>
+
+<p>SteerLM 是 NVIDIA 2023 提出的多属性条件对齐方法。思路：</p>
+
+<ol>
+  <li>用一个 attribute classifier 给每条数据打分（如 helpfulness=4, correctness=5, coherence=4）；</li>
+  <li>把属性值<strong>当 prompt 一部分</strong>训：<code>&lt;extra_id_2&gt; helpfulness:4 correctness:5 ... &lt;text&gt;</code>；</li>
+  <li>推理时让用户填想要的属性值。</li>
+</ol>
+
+<p>跟 RLHF 比，SteerLM <strong>不要 RM 也不要 critic</strong>，纯监督学。劣势是要先训属性 classifier。</p>
+
+<pre><code>python -m nemo_aligner.algorithms.attribute_classifier \
+    train_ds.data_prefix=./hh_with_attrs.jsonl
+# 然后用 attribute classifier 给数据打分
+# 然后跑 SFT，把属性当 prompt 一部分</code></pre>
+
+<h2 class="section"><span class="secnum">8.5</span>显存预算（70B PPO 为例）</h2>
+
+<table>
+  <thead><tr><th>角色</th><th>GPU 数</th><th>每卡显存</th></tr></thead>
+  <tbody>
+    <tr><td>policy (TP=8, bf16)</td><td>8</td><td>~50 GB</td></tr>
+    <tr><td>reference (TP=8, bf16, no grad)</td><td>8</td><td>~35 GB</td></tr>
+    <tr><td>reward (TP=8, bf16, no grad)</td><td>8</td><td>~35 GB</td></tr>
+    <tr><td>critic (TP=8, bf16)</td><td>8</td><td>~50 GB</td></tr>
+    <tr><td><strong>总 GPU</strong></td><td><strong>32</strong></td><td>~4 节点 8卡</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">8.6</span>Aligner vs TRL vs OpenRLHF</h2>
+
+<table>
+  <thead><tr><th></th><th>NeMo Aligner</th><th>TRL</th><th>OpenRLHF</th></tr></thead>
+  <tbody>
+    <tr><td>底层</td><td>NeMo + MCore</td><td>HF Transformers</td><td>DeepSpeed</td></tr>
+    <tr><td>分布式</td><td>★★★★★（TP/PP/EP 全）</td><td>★★★（accelerate）</td><td>★★★★（Ray）</td></tr>
+    <tr><td>易用性</td><td>★★（要熟悉 NeMo）</td><td>★★★★★</td><td>★★★</td></tr>
+    <tr><td>独家算法</td><td>SteerLM / Self-Rewarding / SPIN</td><td>—</td><td>—</td></tr>
+    <tr><td>多机大模型 (≥ 70B)</td><td>★★★★★</td><td>★★</td><td>★★★★</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">8.7</span>这章你需要带走的</h2>
+<ul>
+  <li>NeMo Aligner 是独立子项目，跟 NeMo 配合做全套 RLHF；</li>
+  <li>PPO 用<strong>分服务架构</strong>：policy / ref / RM / critic 各自 HTTP server；</li>
+  <li>SteerLM 是 NVIDIA 独家，不需要 RM/critic，纯监督多属性条件训练；</li>
+  <li>大模型（≥ 70B）的 RLHF 在 NeMo Aligner 上跑最快；</li>
+  <li>小模型 / 简单场景仍推荐 TRL。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch07.html"><div class="direction">← 上一章</div><div class="title">PEFT in NeMo</div></a>
+  <a class="next" href="ch09.html"><div class="direction">下一章 →</div><div class="title">多模态</div></a>
+</div>
+</main></div></body></html>

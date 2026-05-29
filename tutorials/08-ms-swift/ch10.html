@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 10 章 · 推理与量化 · ms-swift</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">ms-swift</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 swift sft</a></li>
+    <li><a data-num="04" href="ch04.html">ModelType / Template / Dataset</a></li>
+    <li><a data-num="05" href="ch05.html">命令行参数地图</a></li>
+    <li><a data-num="06" href="ch06.html">训练算法</a></li>
+    <li><a data-num="07" href="ch07.html">PEFT 全谱</a></li>
+    <li><a data-num="08" href="ch08.html">多模态</a></li>
+    <li><a data-num="09" href="ch09.html">Megatron 与多机</a></li>
+    <li class="current"><a data-num="10" href="ch10.html">推理与量化</a></li>
+    <li><a data-num="11" href="ch11.html">常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">阿里云 DSW / PAI 部署</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">ms-swift</a><span class="sep">›</span>第 10 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 10</div>
+  <h1>推理与量化：swift infer / swift export</h1>
+  <div class="meta"><span>📌 commit <code>b58b1bd</code></span><span>训完模型怎么压怎么跑</span></div>
+</div>
+
+<p class="lead">ms-swift 把推理 / 量化 / 部署都做成 CLI：<code>swift infer</code> 单机推理、<code>swift deploy</code> OpenAI API server、<code>swift export</code> 合并 LoRA + 量化导出。本章过一遍。</p>
+
+<h2 class="section"><span class="secnum">10.1</span>swift infer</h2>
+
+<pre><code># 命令行交互
+swift infer \
+    --adapters ./output/v0-xxx/checkpoint-200 \
+    --stream true \
+    --infer_backend pt
+
+# 批量推理 jsonl
+swift infer \
+    --adapters ./output/v0-xxx/checkpoint-200 \
+    --val_dataset ./test.jsonl \
+    --max_batch_size 16 \
+    --result_path ./out.jsonl</code></pre>
+
+<table>
+  <thead><tr><th>infer_backend</th><th>速度</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td>pt</td><td>baseline</td><td>纯 PyTorch，最稳</td></tr>
+    <tr><td>vllm</td><td>3-5×</td><td>需要 merge_lora=true</td></tr>
+    <tr><td>lmdeploy</td><td>4-6×</td><td>商汤 LMDeploy</td></tr>
+    <tr><td>sglang</td><td>4×+</td><td>新晋推理引擎</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">10.2</span>合并 LoRA：swift export</h2>
+
+<pre><code>swift export \
+    --adapters ./output/v0-xxx/checkpoint-200 \
+    --merge_lora true \
+    --output_dir ./merged_model</code></pre>
+
+<p>合并后 <code>./merged_model/</code> 是标准 HF 目录，可以推送 Hub 或喂给 vLLM。</p>
+
+<h2 class="section"><span class="secnum">10.3</span>量化导出</h2>
+
+<table>
+  <thead><tr><th>方法</th><th>位宽</th><th>命令</th></tr></thead>
+  <tbody>
+    <tr><td>AWQ</td><td>4</td><td><code>--quant_method awq --quant_bits 4</code></td></tr>
+    <tr><td>GPTQ</td><td>4 / 8</td><td><code>--quant_method gptq --quant_bits 4</code></td></tr>
+    <tr><td>BNB</td><td>4 / 8</td><td><code>--quant_method bnb</code></td></tr>
+    <tr><td>HQQ</td><td>4 / 8</td><td><code>--quant_method hqq</code></td></tr>
+  </tbody>
+</table>
+
+<h3>AWQ 量化完整命令</h3>
+
+<pre><code>swift export \
+    --adapters ./output/checkpoint-200 \
+    --merge_lora true \
+    --quant_method awq \
+    --quant_bits 4 \
+    --quant_n_samples 256 \
+    --quant_seqlen 2048 \
+    --dataset alpaca-zh#256 \         # ★ calibration data
+    --output_dir ./quant_out</code></pre>
+
+<p>量化跑 5-30 分钟（取决于 calibration 大小），产物可以喂 vLLM / TGI。</p>
+
+<h2 class="section"><span class="secnum">10.4</span>推送到魔搭 / HF Hub</h2>
+
+<pre><code># 魔搭
+swift export \
+    --adapters ./output/checkpoint-200 \
+    --merge_lora true \
+    --push_to_hub true \
+    --hub_model_id my-org/my-model \
+    --hub_token YOUR_MODELSCOPE_TOKEN
+
+# HuggingFace
+USE_HF=1 swift export \
+    --adapters ./output/checkpoint-200 \
+    --push_to_hub true \
+    --hub_model_id your-name/your-model</code></pre>
+
+<h2 class="section"><span class="secnum">10.5</span>swift deploy：OpenAI 兼容 API</h2>
+
+<pre><code>swift deploy \
+    --model ./merged_model \
+    --infer_backend vllm \
+    --port 8000 \
+    --host 0.0.0.0 \
+    --max_model_len 4096 \
+    --gpu_memory_utilization 0.85</code></pre>
+
+<p>启动后可以用 OpenAI Python client：</p>
+
+<pre><code>from openai import OpenAI
+client = OpenAI(base_url="http://localhost:8000/v1", api_key="EMPTY")
+r = client.chat.completions.create(
+    model="my-model",
+    messages=[{"role":"user","content":"你好"}],
+)</code></pre>
+
+<h2 class="section"><span class="secnum">10.6</span>常见错误</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>AWQ 量化时 OOM</td><td>降 quant_n_samples、quant_seqlen</td></tr>
+    <tr><td>vLLM 推理时 LoRA 不生效</td><td>vLLM 需要 merge_lora 后的合并模型，或用 vLLM 自家 multi-LoRA</td></tr>
+    <tr><td>量化后效果显著下降</td><td>4bit 通用模型一般 -1pp；推理增强模型 -3pp；要 -5pp 以下用 AWQ 而非 GPTQ</td></tr>
+    <tr><td>swift deploy 卡 health check</td><td>等首次 model load 完成（~30s）</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">10.7</span>5 个 Infer Engine 速查</h2>
+
+<p>v4 的 <code>swift/infer_engine/</code> 提供 5 个可插拔推理引擎。<code>--infer_backend</code> 字段切换：</p>
+
+<table>
+  <thead><tr><th style="width:180px">infer_backend</th><th>位置</th><th>典型场景</th></tr></thead>
+  <tbody>
+    <tr><td><code>pt</code>（默认）</td>      <td><code>infer_engine.py</code>（12.5 KB）+ <code>transformers_engine.py</code>（26.8 KB）</td>     <td>调试 / 小流量；最兼容</td></tr>
+    <tr><td><code>vllm</code></td>           <td><code>vllm_engine.py</code>（39.9 KB）</td>      <td>批量生成 / paged attention；最常用生产</td></tr>
+    <tr><td><code>sglang</code></td>          <td><code>sglang_engine.py</code>（14 KB）</td>      <td>结构化输出（强制 JSON / 正则）/ 长 KV 复用</td></tr>
+    <tr><td><code>lmdeploy</code></td>        <td><code>lmdeploy_engine.py</code>（16.1 KB）</td>  <td>TurboMind C++ 后端，吞吐极致</td></tr>
+    <tr><td>(内部) <code>grpo_vllm</code></td><td><code>grpo_vllm_engine.py</code>（6.3 KB）</td>  <td>给 GRPO rollout 用，保留 reward batch prefix</td></tr>
+  </tbody>
+</table>
+
+<p>这 5 个都实现 <strong>OpenAI 兼容协议</strong>（<code>protocol.py</code> 20.8 KB），所以 <code>swift deploy</code> 起服务时切 backend 用户端无感。</p>
+
+<h2 class="section"><span class="secnum">10.8</span>AutoInferEngine 路由顺序</h2>
+
+<p>"我没显式指定 backend，swift 怎么挑？"看 <code>infer_engine.py</code>：</p>
+
+<ol>
+  <li>显式 <code>--infer_backend</code> 取值最高优先；</li>
+  <li>否则按"已安装的 backend"自动挑（<code>is_vllm_available() / is_sglang_available()</code> 等）；</li>
+  <li>都没装就走 <code>pt</code>（transformers）；</li>
+  <li>多模态模型自动检测，部分 backend 不支持 VLM 时回退到 <code>pt</code>。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">10.9</span>swift export 四种量化路径</h2>
+
+<p><code>swift export --quant_method ...</code> 字段（来源 <code>swift/arguments/export_args.py</code>）：</p>
+
+<table>
+  <thead><tr><th style="width:180px">quant_method</th><th>精度损失</th><th>典型用</th></tr></thead>
+  <tbody>
+    <tr><td><code>awq</code></td>       <td>低</td>                 <td>4bit 推理首选；activation-aware</td></tr>
+    <tr><td><code>gptq</code></td>      <td>中</td>                 <td>4bit / 8bit；广泛兼容</td></tr>
+    <tr><td><code>fp8</code></td>       <td>极低</td>               <td>H100/H200 推理；近 fp16 精度</td></tr>
+    <tr><td><code>bnb</code></td>       <td>中</td>                 <td>bitsandbytes，挂 LoRA 推理用</td></tr>
+  </tbody>
+</table>
+
+<p>必备字段：</p>
+
+<ul>
+  <li><code>--quant_bits 4 / 8</code>；</li>
+  <li><code>--quant_n_samples 128</code>（校准数据条数）；</li>
+  <li><code>--quant_seqlen 2048</code>（校准序列长度）；</li>
+  <li><code>--dataset</code> 校准数据集（与训练 SFT 数据集格式相同）。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">10.10</span>GGUF / Ollama 导出（2025-02 新）</h2>
+
+<p>swift 自带 GGUF 转换路径，不用单独装 llama.cpp。<code>swift export</code> 加：</p>
+
+<pre><code>swift export \
+    --model ./merged_model \
+    --to_ollama true \
+    --gguf_quantization q4_k_m \
+    --output_dir ./ollama_pkg</code></pre>
+
+<p>产出：</p>
+
+<ul>
+  <li><code>model.gguf</code>（量化好的 GGUF）；</li>
+  <li><code>Modelfile</code>（Ollama 配置，含 chat template / system prompt）；</li>
+  <li><code>ollama create my-model -f Modelfile</code> 直接装上。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">10.11</span>这章你需要带走的</h2>
+<ul>
+  <li>三条命令：<code>swift infer / export / deploy</code>；</li>
+  <li>合并 LoRA 用 <code>swift export --merge_lora true</code>；</li>
+  <li>4bit 量化首选 AWQ，效果稳；</li>
+  <li>OpenAI 兼容服务用 <code>swift deploy</code>，底层 vLLM。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch09.html"><div class="direction">← 上一章</div><div class="title">Megatron 与多机</div></a>
+  <a class="next" href="ch11.html"><div class="direction">下一章 →</div><div class="title">常见错误</div></a>
+</div>
+</main></div></body></html>

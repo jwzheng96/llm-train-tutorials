@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 2 章 · 安装与依赖 · XTuner</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">XTuner</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li class="current"><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手：XTuner CLI</a></li>
+    <li><a data-num="04" href="ch04.html">MMEngine Runner</a></li>
+    <li><a data-num="05" href="ch05.html">配置文件结构</a></li>
+    <li><a data-num="06" href="ch06.html">数据集与内置格式</a></li>
+    <li><a data-num="07" href="ch07.html">训练算法</a></li>
+    <li><a data-num="08" href="ch08.html">LoRA / QLoRA / 全参</a></li>
+    <li><a data-num="09" href="ch09.html">DeepSpeed 与 sequence parallel</a></li>
+    <li><a data-num="10" href="ch10.html">多模态 InternVL</a></li>
+    <li><a data-num="11" href="ch11.html">常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">导出与 LMDeploy 部署</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">XTuner</a><span class="sep">›</span>第 2 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 02</div>
+  <h1>安装与依赖</h1>
+  <div class="meta"><span>📌 commit <code>964f70e</code></span><span>上海 AI Lab 的栈：MMEngine + transformers</span></div>
+</div>
+
+<p class="lead">XTuner 装机比 NeMo 简单、比 Megatron 友好。本章给三条路径和验证脚本。</p>
+
+<h2 class="section"><span class="secnum">2.1</span>三条路径</h2>
+
+<table>
+  <thead><tr><th>方式</th><th>命令</th><th>场景</th></tr></thead>
+  <tbody>
+    <tr><td>稳定版</td><td><code>pip install -U xtuner</code></td><td>常用</td></tr>
+    <tr><td>含 DeepSpeed</td><td><code>pip install -U "xtuner[deepspeed]"</code></td><td>多卡用</td></tr>
+    <tr><td>开发</td><td><code>git clone &amp;&amp; pip install -e ".[all]"</code></td><td>本仓 commit <code>964f70e</code></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">2.2</span>依赖矩阵</h2>
+
+<table>
+  <thead><tr><th>包</th><th>版本</th><th>角色</th></tr></thead>
+  <tbody>
+    <tr><td>mmengine</td><td>&gt;= 0.10</td><td>★ 训练 Runner</td></tr>
+    <tr><td>transformers</td><td>&gt;= 4.45</td><td>模型源</td></tr>
+    <tr><td>peft</td><td>&gt;= 0.11</td><td>LoRA</td></tr>
+    <tr><td>deepspeed</td><td>&gt;= 0.14</td><td>多机大模型</td></tr>
+    <tr><td>bitsandbytes</td><td>&gt;= 0.43</td><td>QLoRA</td></tr>
+    <tr><td>accelerate</td><td>&gt;= 0.27</td><td>底层</td></tr>
+    <tr><td>flash-attn</td><td>&gt;= 2.6</td><td>性能</td></tr>
+    <tr><td>lmdeploy</td><td>&gt;= 0.6</td><td>推理部署</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">2.3</span>验证</h2>
+
+<pre><code>xtuner list-cfg | head -20         # 看内置 100+ 配置
+xtuner --help</code></pre>
+
+<h2 class="section"><span class="secnum">2.4</span>仓库结构</h2>
+
+<pre><code>xtuner/                            https://github.com/InternLM/xtuner
+├── xtuner/
+│   ├── tools/                     ★ CLI 入口
+│   │   ├── train.py
+│   │   ├── chat.py
+│   │   ├── test.py
+│   │   ├── model_converters/
+│   │   └── ...
+│   ├── configs/                   ★ 100+ 内置配置
+│   │   ├── internlm/
+│   │   ├── qwen/
+│   │   ├── llama/
+│   │   ├── intern_vl/
+│   │   ├── llava/
+│   │   └── ...
+│   ├── dataset/                   数据集处理
+│   ├── model/                     模型 wrapper（SFT / DPO / VL）
+│   ├── engine/                     MMEngine hook
+│   └── utils/
+├── docs/                         中英双语
+└── tests/</code></pre>
+
+<h2 class="section"><span class="secnum">2.5</span>常见装机问题</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>"No module mmengine"</td><td><code>pip install mmengine</code></td></tr>
+    <tr><td>flash-attn 编译失败</td><td>用 conda gcc-11；或装预编译 wheel</td></tr>
+    <tr><td>deepspeed 装不上</td><td>装 CUDA toolkit；CUDA &gt;= 11.8</td></tr>
+    <tr><td>"xtuner: command not found"</td><td>重启 shell；或 <code>python -m xtuner.tools.train ...</code></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">2.6</span>这章你需要带走的</h2>
+<ul>
+  <li>装 XTuner：<code>pip install xtuner</code>（多卡加 [deepspeed]）；</li>
+  <li>核心栈：<strong>MMEngine + transformers + peft + deepspeed</strong>；</li>
+  <li>内置 100+ 配置，按模型族组织；</li>
+  <li>验证：<code>xtuner list-cfg</code> 能看到配置列表。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch01.html"><div class="direction">← 上一章</div><div class="title">项目背景与定位</div></a>
+  <a class="next" href="ch03.html"><div class="direction">下一章 →</div><div class="title">快速上手 XTuner CLI</div></a>
+</div>
+</main></div></body></html>

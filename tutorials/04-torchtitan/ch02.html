@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 2 章 · 安装与依赖 · TorchTitan</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">TorchTitan</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li class="current"><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 Llama-3 8B</a></li>
+    <li><a data-num="04" href="ch04.html">DTensor、DeviceMesh、ParallelStyle</a></li>
+    <li><a data-num="05" href="ch05.html">FSDP2 vs FSDP1</a></li>
+    <li><a data-num="06" href="ch06.html">TP/PP 原生实现</a></li>
+    <li><a data-num="07" href="ch07.html">配置：toml + Arg</a></li>
+    <li><a data-num="08" href="ch08.html">train.py 拆解</a></li>
+    <li><a data-num="09" href="ch09.html">性能优化</a></li>
+    <li><a data-num="10" href="ch10.html">Checkpoint dcp/HF</a></li>
+    <li><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">自定义架构</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读 + 路线图</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">TorchTitan</a><span class="sep">›</span>第 2 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 02</div>
+  <h1>安装与依赖：nightly PyTorch</h1>
+  <div class="meta"><span>📌 commit <code>af33f76</code></span><span>跟最新 PyTorch 跑</span></div>
+</div>
+
+<p class="lead">TorchTitan 主打"PyTorch 原生"，依赖<strong>很少</strong>：PyTorch 主分支 + 几个数据集 / 日志库。但因为大量用 PyTorch 新 API（DTensor、CP、async TP），通常要 nightly PyTorch。</p>
+
+<h2 class="section"><span class="secnum">2.1</span>三条安装路径</h2>
+
+<table>
+  <thead><tr><th>方式</th><th>命令</th><th>场景</th></tr></thead>
+  <tbody>
+    <tr><td>稳定版（不一定全 feature）</td><td><code>pip install torchtitan</code></td><td>跑跑看</td></tr>
+    <tr><td>跟最新 + nightly torch</td><td><code>pip install --pre torch torchvision --index-url https://download.pytorch.org/whl/nightly/cu124 &amp;&amp; pip install torchtitan</code></td><td>★ 推荐</td></tr>
+    <tr><td>源码</td><td><code>git clone … &amp;&amp; pip install -e .</code></td><td>commit <code>af33f76</code></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">2.2</span>依赖矩阵</h2>
+
+<table>
+  <thead><tr><th>包</th><th>版本</th><th>角色</th></tr></thead>
+  <tbody>
+    <tr><td>torch</td><td>nightly &gt;= 2.6（CP/PP API）</td><td>底座</td></tr>
+    <tr><td>torchao</td><td>&gt;= 0.5</td><td>FP8 / 量化训练</td></tr>
+    <tr><td>tomli / tomllib</td><td>—</td><td>读 toml 配置</td></tr>
+    <tr><td>datasets</td><td>&gt;= 2.20</td><td>数据加载</td></tr>
+    <tr><td>tiktoken / sentencepiece</td><td>—</td><td>tokenizer</td></tr>
+    <tr><td>tensorboard</td><td>—</td><td>日志</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">2.3</span>源码安装步骤</h2>
+
+<pre><code>git clone https://github.com/pytorch/torchtitan
+cd torchtitan
+git checkout af33f76
+
+# 装 nightly torch
+pip install --pre torch torchvision torchao \
+    --index-url https://download.pytorch.org/whl/nightly/cu124
+
+# 装 torchtitan
+pip install -e .
+
+# 验证
+python -c "import torchtitan; print(torchtitan.__version__)"</code></pre>
+
+<h2 class="section"><span class="secnum">2.4</span>仓库结构</h2>
+
+<pre><code>torchtitan/                         https://github.com/pytorch/torchtitan
+├── torchtitan/
+│   ├── train.py                   ★ 主训练脚本
+│   ├── components/                 模型 / parallelize / optimizer
+│   │   ├── lr_scheduler.py
+│   │   ├── optimizer.py
+│   │   ├── tokenizer/
+│   │   └── ...
+│   ├── distributed/                 分布式工具
+│   ├── experiments/                  实验性模型 (DeepSeek-v3 / Mixtral / ...)
+│   ├── models/                       Llama 3 等主线模型
+│   ├── datasets/                     hf_datasets / wrappers
+│   └── utils/
+├── docs/                          架构 / FSDP2 / TP 说明
+├── train_configs/                  ★ toml 配置（每模型一份）
+├── benchmarks/
+└── tests/</code></pre>
+
+<h2 class="section"><span class="secnum">2.5</span>常见装机问题</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>"DTensor not found"</td><td>torch &lt; 2.4；升 nightly</td></tr>
+    <tr><td>"AttributeError: ContextParallel"</td><td>torch nightly 不够新；用 2.6+</td></tr>
+    <tr><td>torchao import 失败</td><td><code>pip install --pre torchao --index-url ...</code></td></tr>
+    <tr><td>flash-attn 必须吗</td><td>不必须，torch 2.5+ 的 SDPA 已包含 flash 实现</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">2.6</span>这章你需要带走的</h2>
+<ul>
+  <li>TorchTitan 几乎只依赖 <strong>torch + torchao</strong>；</li>
+  <li>需要 <strong>nightly torch &gt;= 2.6</strong> 才能用 CP / async TP；</li>
+  <li>仓库结构清爽：train.py 是主流程，配置在 train_configs/；</li>
+  <li>不需要 Apex / flash-attn / TransformerEngine。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch01.html"><div class="direction">← 上一章</div><div class="title">项目背景与定位</div></a>
+  <a class="next" href="ch03.html"><div class="direction">下一章 →</div><div class="title">快速上手 Llama-3 8B</div></a>
+</div>
+</main></div></body></html>

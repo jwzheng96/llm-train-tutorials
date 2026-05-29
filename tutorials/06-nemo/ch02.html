@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 2 章 · 安装 · NeMo</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">NeMo</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li class="current"><a data-num="02" href="ch02.html">安装：Docker 是首选</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手</a></li>
+    <li><a data-num="04" href="ch04.html">NeMo Megatron 与 Megatron-Core</a></li>
+    <li><a data-num="05" href="ch05.html">Hydra 配置系统</a></li>
+    <li><a data-num="06" href="ch06.html">数据准备</a></li>
+    <li><a data-num="07" href="ch07.html">PEFT in NeMo</a></li>
+    <li><a data-num="08" href="ch08.html">NeMo Aligner</a></li>
+    <li><a data-num="09" href="ch09.html">多模态</a></li>
+    <li><a data-num="10" href="ch10.html">TensorRT-LLM 集成</a></li>
+    <li><a data-num="11" href="ch11.html">调试与调优</a></li>
+    <li><a data-num="12" href="ch12.html">Checkpoint 转换</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">NeMo</a><span class="sep">›</span>第 2 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 02</div>
+  <h1>安装：Docker 是首选</h1>
+  <div class="meta"><span>📌 commit <code>2ea3e0f</code></span><span>NeMo 装机为啥这么麻烦</span></div>
+</div>
+
+<p class="lead">NeMo 跟 Apex、TransformerEngine、Megatron-Core、PyTorch 强绑定，原生 pip 装常常装不对。本章给三条路径，按"对自己环境的掌控力"排序。</p>
+
+<h2 class="section"><span class="secnum">2.1</span>三条安装路径</h2>
+
+<table>
+  <thead><tr><th>方式</th><th>难度</th><th>推荐场景</th></tr></thead>
+  <tbody>
+    <tr><td>NGC 官方 Docker</td><td>★</td><td>★ 99% 用户的选择</td></tr>
+    <tr><td>conda + pip</td><td>★★★</td><td>不能用 Docker 的环境</td></tr>
+    <tr><td>源码 + pip -e</td><td>★★★★★</td><td>改源码 / 提 PR</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">2.2</span>方式 A：NGC Docker（首选）</h2>
+
+<pre><code># 拉镜像（约 30GB）
+docker pull nvcr.io/nvidia/nemo:25.05
+
+# 跑容器（挂载本地代码 + 数据）
+docker run --gpus all -it --rm \
+    --shm-size=16g --ulimit memlock=-1 --ulimit stack=67108864 \
+    -v $PWD:/workspace \
+    nvcr.io/nvidia/nemo:25.05 bash
+
+# 验证
+python -c "import nemo; print(nemo.__version__)"</code></pre>
+
+<p>NGC 镜像把 CUDA / PyTorch / Apex / TransformerEngine / Megatron-Core / FlashAttention 都预装好了，<strong>开箱即用</strong>。版本号 25.05 = 2025 年 5 月发布的稳定版。</p>
+
+<h2 class="section"><span class="secnum">2.3</span>方式 B：conda + pip</h2>
+
+<pre><code>conda create -n nemo python=3.10
+conda activate nemo
+pip install Cython packaging
+pip install nemo_toolkit['all']
+
+# 装 Apex（CUDA 扩展）
+git clone https://github.com/NVIDIA/apex
+cd apex && pip install -v --disable-pip-version-check --no-cache-dir \
+    --no-build-isolation \
+    --config-settings "--build-option=--cpp_ext" \
+    --config-settings "--build-option=--cuda_ext" ./
+
+# 装 TransformerEngine
+pip install --no-build-isolation transformer-engine[pytorch]
+
+# 装 Megatron-Core（NeMo 依赖）
+pip install megatron-core</code></pre>
+
+<p>这一路坑非常多：Apex 编译动辄 30 分钟、TransformerEngine 要匹配 CUDA 版本、Megatron-Core 跟 NeMo 的 API 兼容窗口很窄。<strong>没特别理由别走这条路</strong>。</p>
+
+<h2 class="section"><span class="secnum">2.4</span>方式 C：源码安装</h2>
+
+<pre><code>git clone https://github.com/NVIDIA-NeMo/NeMo.git
+cd NeMo
+git checkout 2ea3e0f          # 本书基线
+pip install -e ".[all]"</code></pre>
+
+<p>建议在 NGC Docker 内做这件事，能省掉 80% 装机时间。</p>
+
+<h2 class="section"><span class="secnum">2.5</span>版本矩阵</h2>
+
+<table>
+  <thead><tr><th>NeMo 版本</th><th>NGC 镜像</th><th>PyTorch</th><th>Megatron-Core</th><th>TE</th></tr></thead>
+  <tbody>
+    <tr><td>2.0</td><td>24.07</td><td>2.4</td><td>0.8</td><td>1.10</td></tr>
+    <tr><td>2.1</td><td>24.10</td><td>2.5</td><td>0.10</td><td>1.11</td></tr>
+    <tr><td>2.2</td><td>25.01</td><td>2.5</td><td>0.11</td><td>1.13</td></tr>
+    <tr><td>2.4（本书）</td><td>25.05</td><td>2.6</td><td>0.13</td><td>2.0</td></tr>
+  </tbody>
+</table>
+
+<p>查最新对照：<code>https://docs.nvidia.com/nemo-framework/user-guide/latest/softwarecomponentversions.html</code>。</p>
+
+<h2 class="section"><span class="secnum">2.6</span>验证</h2>
+
+<pre><code>python -c "
+import nemo
+from nemo.collections.llm.gpt.model import GPTConfig, GPTModel
+print('NeMo:', nemo.__version__)
+print('ok')
+"</code></pre>
+
+<h2 class="section"><span class="secnum">2.7</span>常见装机问题</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>Apex 编译失败 (gcc / nvcc 版本)</td><td>用 NGC 镜像</td></tr>
+    <tr><td>TransformerEngine import 报错</td><td>装的 TE 版本和 NeMo 不匹配；看 NeMo release notes</td></tr>
+    <tr><td>Docker 启动 GPU 不可见</td><td>装 NVIDIA Container Toolkit；<code>nvidia-smi</code> 在容器内可见才算成功</td></tr>
+    <tr><td>NeMo 提示 "no module megatron"</td><td>装 megatron-core 包：<code>pip install megatron-core</code></td></tr>
+    <tr><td>shm_size 不够，DataLoader OOM</td><td>Docker run 加 <code>--shm-size=16g</code></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">2.8</span>这章你需要带走的</h2>
+<ul>
+  <li>NeMo 装机 <strong>用 NGC Docker</strong>，别折腾本地 pip；</li>
+  <li>NGC 镜像号 = 年.月（如 25.05），跟着 NeMo 版本走；</li>
+  <li>四大底层依赖：CUDA / Apex / TransformerEngine / Megatron-Core；</li>
+  <li>Docker 启动加 <code>--shm-size=16g</code> 不然 DataLoader 会爆。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch01.html"><div class="direction">← 上一章</div><div class="title">项目背景与定位</div></a>
+  <a class="next" href="ch03.html"><div class="direction">下一章 →</div><div class="title">快速上手</div></a>
+</div>
+</main></div></body></html>

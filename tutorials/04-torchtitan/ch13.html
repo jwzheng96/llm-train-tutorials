@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 13 章 · 源码导读 + 路线图 · TorchTitan</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">TorchTitan</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 Llama-3 8B</a></li>
+    <li><a data-num="04" href="ch04.html">DTensor / DeviceMesh / ParallelStyle</a></li>
+    <li><a data-num="05" href="ch05.html">FSDP2 vs FSDP1</a></li>
+    <li><a data-num="06" href="ch06.html">TP/PP 原生实现</a></li>
+    <li><a data-num="07" href="ch07.html">配置：toml + ArgumentParser</a></li>
+    <li><a data-num="08" href="ch08.html">train.py 拆解</a></li>
+    <li><a data-num="09" href="ch09.html">性能优化</a></li>
+    <li><a data-num="10" href="ch10.html">Checkpoint dcp/HF</a></li>
+    <li><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">自定义架构</a></li>
+    <li class="current"><a data-num="13" href="ch13.html">源码导读 + 路线图</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">TorchTitan</a><span class="sep">›</span>第 13 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 13</div>
+  <h1>源码导读 + PyTorch 分布式路线图</h1>
+  <div class="meta"><span>📌 commit <code>af33f76</code></span><span>TorchTitan 是 PyTorch 主仓的镜像</span></div>
+</div>
+
+<p class="lead">TorchTitan 仓库不大（核心 ~5000 行），但隐含的 PyTorch 路线图很重。本章给阅读顺序 + 路线图。</p>
+
+<h2 class="section"><span class="secnum">13.1</span>仓库结构</h2>
+
+<pre><code>torchtitan/                       https://github.com/pytorch/torchtitan
+├── torchtitan/
+│   ├── train.py                  ★ 入口（500 行）
+│   ├── config_manager.py         ★ toml + argparse
+│   ├── components/
+│   │   ├── checkpoint.py
+│   │   ├── optimizer.py
+│   │   ├── lr_scheduler.py
+│   │   └── tokenizer/
+│   ├── distributed/
+│   │   ├── parallel_dims.py      ★ 5D mesh
+│   │   ├── parallelize_llama.py  ★ TP/SP/CP/FSDP plan
+│   │   └── pipeline.py            PP wrap
+│   ├── models/
+│   │   ├── llama/                ★ Llama 3 实现
+│   │   └── ...
+│   ├── experiments/              experimental 模型
+│   │   ├── deepseek_v3/
+│   │   ├── mixtral/
+│   │   └── ...
+│   ├── datasets/
+│   ├── utils/
+│   └── ...
+├── train_configs/
+├── docs/                         设计文档
+└── tests/</code></pre>
+
+<h2 class="section"><span class="secnum">13.2</span>建议阅读顺序</h2>
+
+<table>
+  <thead><tr><th>#</th><th>文件</th><th>读什么</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td><code>torchtitan/train.py</code></td><td>主循环</td></tr>
+    <tr><td>2</td><td><code>torchtitan/config_manager.py</code></td><td>配置系统</td></tr>
+    <tr><td>3</td><td><code>torchtitan/distributed/parallel_dims.py</code></td><td>mesh 构造</td></tr>
+    <tr><td>4</td><td><code>torchtitan/models/llama/model.py</code></td><td>模型实现（看怎么写普通 nn.Module）</td></tr>
+    <tr><td>5</td><td><code>torchtitan/distributed/parallelize_llama.py</code></td><td>怎么挂 TP/FSDP/PP</td></tr>
+    <tr><td>6</td><td><code>torchtitan/components/checkpoint.py</code></td><td>dcp 用法</td></tr>
+    <tr><td>7</td><td><code>torchtitan/distributed/pipeline.py</code></td><td>PP schedule</td></tr>
+    <tr><td>8</td><td><code>torchtitan/experiments/deepseek_v3/</code></td><td>MoE + 多 expert 实例</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.3</span>设计哲学</h2>
+
+<table>
+  <thead><tr><th>原则</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td>"PyTorch native first"</td><td>不引入新抽象，全用 PyTorch 自带</td></tr>
+    <tr><td>"少胜于多"</td><td>核心 5000 行，能不写就不写</td></tr>
+    <tr><td>"展示而非黑盒"</td><td>每个文件都该能被用户读懂、抄走</td></tr>
+    <tr><td>"实验场地"</td><td>新 PyTorch 特性优先在 TorchTitan 验证</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.4</span>PyTorch 分布式路线图（TorchTitan 透露）</h2>
+
+<table>
+  <thead><tr><th>状态</th><th>特性</th></tr></thead>
+  <tbody>
+    <tr><td>已稳定</td><td>FSDP2 / DTensor / ParallelStyle / dcp / SDPA Flash / Context Parallel / async TP / float8 (rowwise/tensorwise)</td></tr>
+    <tr><td>2025 主线</td><td>fp8 MX format / 更智能 compile 与 FSDP / CP 整合 / SymmetricMemory（NVL2/2048 拓扑）</td></tr>
+    <tr><td>experimental</td><td>fp4 / int4 训练 / sparse expert routing / 跨节点 NVLink fabrics</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.5</span>对照其他框架</h2>
+
+<table>
+  <thead><tr><th></th><th>TorchTitan</th><th>Megatron-LM</th><th>nanotron</th></tr></thead>
+  <tbody>
+    <tr><td>代码量</td><td>~5K</td><td>~50K</td><td>~5K</td></tr>
+    <tr><td>分布式抽象</td><td>DTensor</td><td>自家</td><td>自家小型</td></tr>
+    <tr><td>性能</td><td>★★★★（追平 Megatron）</td><td>★★★★★</td><td>★★★</td></tr>
+    <tr><td>易读性</td><td>★★★★★</td><td>★★</td><td>★★★★★</td></tr>
+    <tr><td>跟 PyTorch 同步</td><td>★★★★★（同公司）</td><td>★★★</td><td>★★★</td></tr>
+    <tr><td>多模态</td><td>—</td><td>—</td><td>—</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.6</span>社区入口</h2>
+
+<ul>
+  <li>GitHub: <code>https://github.com/pytorch/torchtitan</code></li>
+  <li>论坛: PyTorch dev-discuss</li>
+  <li>设计文档: <code>docs/</code> 目录（PP / FSDP2 / CP 等）</li>
+  <li>PyTorch 主仓的 distributed 相关 PR 同步跟进</li>
+</ul>
+
+<h2 class="section"><span class="secnum">13.7</span>真实源码树（v2026）</h2>
+
+<pre><code>torchtitan/
+├── train.py:17                  ★ main()：ConfigManager → Trainer
+├── trainer.py:56                 ★ Trainer 主类 (~900 行)
+│
+├── config/                       ★ 配置系统
+│   ├── manager.py:19             ConfigManager
+│   ├── configs.py:26-130         TrainingConfig / ParallelismConfig
+│   └── job_config.py             顶层 JobConfig
+│
+├── distributed/                  ★ 并行核心
+│   ├── parallel_dims.py:26       ParallelDims (5D + EP)
+│   ├── tensor_parallel.py:102    maybe_enable_async_tp / NoParallel
+│   ├── context_parallel.py:35    apply_cp_to_forward
+│   ├── pipeline_parallel.py      1F1B / looped
+│   ├── fsdp.py                    FSDP2 wrapper
+│   └── full_dtensor/              ★ 纯 DTensor 模式（新）
+│
+├── models/                       ★ 6 个架构
+│   ├── llama3/
+│   │   ├── model.py:58           Llama3Model
+│   │   ├── parallelize.py:41     parallelize_llama
+│   │   └── config_registry.py    llama3_8b/70b/llama3_debugmodel
+│   ├── llama4/model.py:110       Llama4Model
+│   ├── deepseek_v3/
+│   │   └── model.py:180          DeepSeekV3Model（MLA + MoE）
+│   ├── qwen3/ / qwen3_vl/
+│   ├── gpt_oss/                  GPT-OSS (attention sink + YaRN)
+│   ├── flux/                      Flux 图像
+│   └── common/                    attention / decoder / moe / rope / nn_modules
+│
+├── components/                   ★ 训练组件
+│   ├── checkpoint.py             CheckpointManager (DCP + HuggingFaceStorageWriter)
+│   ├── optimizer.py:67           OptimizersContainer（AdamW / Muon）
+│   ├── dataloader.py
+│   ├── loss.py / lr_scheduler.py
+│   └── quantization/
+│       └── float8.py:24          Float8LinearConverter
+│
+├── experiments/                  ★ 研究功能
+│   ├── graph_trainer/            autoparallel (FX graph 自动切分)
+│   ├── ft/                        TorchFT 微调
+│   ├── rl/                         RL
+│   ├── transformers_modeling_backend/   HF transformers 直接训
+│   └── forge/                      （开发中）
+│
+├── datasets/                     数据集
+└── observability/                结构化日志
+</code></pre>
+
+<h2 class="section"><span class="secnum">13.8</span>三条阅读路径</h2>
+
+<ul>
+  <li><strong>路线 A · "我要跑大模型"</strong>：<code>run_train.sh</code> → <code>train.py:17</code> → <code>trainer.py:56</code> 看 <code>__init__</code> 和 <code>train_step</code>；</li>
+  <li><strong>路线 B · "我要懂分布式"</strong>：<code>distributed/parallel_dims.py:26</code> → <code>models/llama3/parallelize.py:41</code> → <code>distributed/tensor_parallel.py / fsdp.py / pipeline_parallel.py</code>；</li>
+  <li><strong>路线 C · "我要加新模型"</strong>：抄 <code>models/llama3/</code> 整个目录（5 个文件：model / parallelize / config_registry / args / __init__）→ 在 <code>train.py</code> 加 module 注册。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">13.9</span>experiments/ 看什么</h2>
+
+<table>
+  <thead><tr><th style="width:300px">experiment</th><th>研究主题</th></tr></thead>
+  <tbody>
+    <tr><td><code>experiments/graph_trainer/</code></td>                       <td>★ Autoparallel：FX graph + 自动切分（llama3/qwen3/deepseek_v3 各一份）</td></tr>
+    <tr><td><code>experiments/ft/</code></td>                                  <td>TorchFT：弹性容错微调</td></tr>
+    <tr><td><code>experiments/rl/</code></td>                                  <td>纯 PyTorch RL 训练（无 vLLM 依赖）</td></tr>
+    <tr><td><code>experiments/transformers_modeling_backend/</code></td>      <td>★ 直接训 HF transformers 模型不用迁移</td></tr>
+    <tr><td><code>experiments/forge/</code></td>                                 <td>（2026 开发中）</td></tr>
+  </tbody>
+</table>
+
+<p>规则：<strong>experiments 只能依赖 core，不能反向</strong>。core 模块稳定，experiments 可大改。</p>
+
+<h2 class="section"><span class="secnum">13.10</span>TorchTitan vs Megatron：哲学对比</h2>
+
+<table>
+  <thead><tr><th></th><th>TorchTitan</th><th>Megatron-LM</th></tr></thead>
+  <tbody>
+    <tr><td>核心抽象</td>      <td>DTensor + DeviceMesh（SPMD）</td>         <td>显式 process group + 手写 sharding</td></tr>
+    <tr><td>算子来源</td>      <td>PyTorch / torchao 上游</td>                <td>自家 CUDA / TE</td></tr>
+    <tr><td>代码规模</td>      <td>~5000 行核心</td>                          <td>~50000+ 行</td></tr>
+    <tr><td>新特性节奏</td>    <td>跟 PyTorch nightly</td>                    <td>跟 NVIDIA H100/H200 硬件</td></tr>
+    <tr><td>研发理念</td>      <td>"参考实现"，简洁可读</td>                 <td>"生产框架"，全场景兜底</td></tr>
+    <tr><td>FP8 / Async TP</td><td>torchao + inductor</td>                   <td>TransformerEngine</td></tr>
+    <tr><td>适合谁</td>         <td>PyTorch 开发者、研究员、想读懂分布式的人</td><td>千亿模型训练，工业级生产</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.11</span>这章你需要带走的</h2>
+<ul>
+  <li>TorchTitan 是 <strong>PyTorch 分布式的参考实现</strong>；</li>
+  <li>核心 5000 行，按 train.py → parallelize → model 顺序读；</li>
+  <li>性能追平 Megatron，但代码量是 1/10；</li>
+  <li>跟踪 TorchTitan = 跟踪 PyTorch 分布式新特性。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch12.html"><div class="direction">← 上一章</div><div class="title">自定义架构</div></a>
+  <a class="next" href="../../index.html"><div class="direction">回 →</div><div class="title">总目录</div></a>
+</div>
+</main></div></body></html>

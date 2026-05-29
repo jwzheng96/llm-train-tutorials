@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 11 章 · 调试与踩坑 · PEFT</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">PEFT</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与最小 LoRA 例子</a></li>
+      <li><a data-num="03" href="ch03.html">QLoRA 4bit 最小例子</a></li>
+      <li><a data-num="04" href="ch04.html">三大抽象</a></li>
+      <li><a data-num="05" href="ch05.html">LoRA 深挖</a></li>
+      <li><a data-num="06" href="ch06.html">QLoRA 深挖</a></li>
+      <li><a data-num="07" href="ch07.html">AdaLoRA / DoRA</a></li>
+      <li><a data-num="08" href="ch08.html">IA³ 与其他低成本方法</a></li>
+      <li><a data-num="09" href="ch09.html">Prompt / Prefix / P-Tuning</a></li>
+      <li><a data-num="10" href="ch10.html">多 adapter 高级用法</a></li>
+      <li class="current"><a data-num="11" href="ch11.html">调试与踩坑</a></li>
+      <li><a data-num="12" href="ch12.html">写一个新的 PEFT 方法</a></li>
+      <li><a data-num="13" href="ch13.html">源码走读路线图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">PEFT</a>
+  <span class="sep">›</span>
+  第 11 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 11</div>
+  <h1>调试与踩坑合集</h1>
+  <div class="meta">
+    <span>📌 commit <code>a106ff4c7061</code></span>
+    <span>从 trainable=0 到 save/load 不匹配的高频问题</span>
+  </div>
+</div>
+
+<p class="lead">
+  PEFT 大多数错误集中在三个环节：选 target_modules、save/load、量化集成。
+  本章把这些高频问题列成清单，按"现象 → 原因 → 定位 → 处理"四列写。
+</p>
+
+<h2 class="section"><span class="secnum">11.1</span>定位类问题</h2>
+
+<table>
+  <thead>
+    <tr><th style="width:200px">现象</th><th style="width:240px">原因</th><th>定位</th><th>处理</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>print_trainable_parameters() = 0%</td>
+      <td>target_modules 没匹配上任何层</td>
+      <td>遍历 named_modules，看真实层名</td>
+      <td>改 target_modules 或用 "all-linear"</td>
+    </tr>
+    <tr>
+      <td><code>ValueError: Target modules ... not found</code></td>
+      <td>模型层名跟你写的不一样</td>
+      <td>print 一遍 nn.Linear 的 name</td>
+      <td>用真实 suffix 或 regex</td>
+    </tr>
+    <tr>
+      <td>同一脚本第二次跑 trainable% 改变</td>
+      <td>第一次 get_peft_model 把 base 改了，第二次基于已改的 base</td>
+      <td>查 model.peft_config 是否多了一项</td>
+      <td>每次重新 from_pretrained 加载 base</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.2</span>训练类问题</h2>
+
+<table>
+  <thead><tr><th style="width:240px">现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>loss 一直不降</td>
+        <td>(1) lr 太低（LoRA 通常 1e-4 ~ 2e-4，比全参高 10×）<br>
+            (2) target_modules 只覆盖 q/v 不够，加 k/o/MLP<br>
+            (3) r 太小，先翻倍试试<br>
+            (4) lora_alpha 没相应放大</td></tr>
+    <tr><td>loss 第一步就特别大</td>
+        <td>用了 <code>init_lora_weights=False</code>，起点 ΔW ≠ 0；改成 True</td></tr>
+    <tr><td>训到后期 loss 飙升</td>
+        <td>lr 过大；上 cosine 衰减 + warmup_steps=100</td></tr>
+    <tr><td>loss 下降但 eval 效果变差</td>
+        <td>过拟合，加 <code>lora_dropout=0.1</code> 或减 epoch</td></tr>
+    <tr><td>QLoRA 训练 NaN</td>
+        <td>没调 prepare_model_for_kbit_training；或 compute_dtype 用了 fp16，换 bf16</td></tr>
+    <tr><td>显存比预期高</td>
+        <td>开了 use_dora=True（多 30% 显存）；或 gradient_checkpointing 没开</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.3</span>save/load 类问题</h2>
+
+<table>
+  <thead><tr><th style="width:260px">现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>save 后只有 adapter_config.json 没有 .safetensors</td>
+        <td>用 <code>model.save_pretrained()</code>，不要用 <code>torch.save</code></td></tr>
+    <tr><td>load 后 print_trainable_parameters() = 0</td>
+        <td>load 出来默认 <code>inference_mode=True</code>；要训练再加 <code>is_trainable=True</code></td></tr>
+    <tr><td><code>RuntimeError: weight is on the meta device</code></td>
+        <td>是 deepspeed/accelerate 加载顺序问题；先把 base 完整加载到 GPU 再 load_adapter</td></tr>
+    <tr><td>load 后推理结果跟训完一致但接 vLLM 不一致</td>
+        <td>vLLM 需要的是 merge 后或 LoRA 单文件格式；用 <code>merge_and_unload</code> 或保存 lora_only</td></tr>
+    <tr><td>save 时报"adapter_name not in model"</td>
+        <td>检查 <code>active_adapter</code>；或显式 <code>selected_adapters=["xxx"]</code></td></tr>
+    <tr><td>load 不同 r 的 adapter 报 size mismatch</td>
+        <td>同一目录只能放一个 adapter，不同 r 用不同子目录</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.4</span>合并 / 卸载类问题</h2>
+
+<table>
+  <thead><tr><th style="width:260px">现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>merge_and_unload 后效果变差</td>
+        <td>(1) base 是量化模型不能直接 merge<br>
+            (2) DoRA 的合并不等价（数值近似）；用 <code>safe_merge=True</code></td></tr>
+    <tr><td>merge 后 forward 比未 merge 慢</td>
+        <td>大概率没真正合并；查 <code>m.merged</code> 是否为 True</td></tr>
+    <tr><td>4bit base merge 报 NotImplementedError</td>
+        <td>先 <code>dequantize_module_weight</code> 升回 bf16 base，再 merge</td></tr>
+    <tr><td>merge 后再切回 4bit 部署</td>
+        <td>用 AutoAWQ / AutoGPTQ 重新量化合并后的模型</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.5</span>与 transformers Trainer 配合的问题</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>Trainer 自动保存的 ckpt 加载失败</td>
+        <td>Trainer save 时会调 model.save_pretrained，自动只保 adapter；load 时用 PeftModel.from_pretrained</td></tr>
+    <tr><td>resume_from_checkpoint 报错</td>
+        <td>升级 transformers ≥ 4.41；旧版本对 PEFT resume 兼容不完整</td></tr>
+    <tr><td>开 deepspeed ZeRO-3 时 LoRA 训不起来</td>
+        <td>ZeRO-3 切了 LoRA 矩阵，PEFT 现在已支持；老版本需要降到 ZeRO-2</td></tr>
+    <tr><td>多卡（DDP）训完 save 后 base 也被保了</td>
+        <td>用 rank0 上的 model 调 save_pretrained，不要让所有 rank 都 save</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.6</span>调试小工具</h2>
+
+<h3>看 LoRA 真的接上了吗</h3>
+
+<pre><code>from peft.tuners.lora import LoraLayer
+for name, m in model.named_modules():
+    if isinstance(m, LoraLayer):
+        print(name, "→ active:", m.active_adapters,
+              "merged:", m.merged_adapters,
+              "r:", m.r if hasattr(m, "r") else "n/a")</code></pre>
+
+<h3>看 LoRA 矩阵的范数（训练健康度）</h3>
+
+<pre><code>for name, m in model.named_modules():
+    if isinstance(m, LoraLayer):
+        for adapter in m.active_adapters:
+            A = m.lora_A[adapter].weight
+            B = m.lora_B[adapter].weight
+            print(f"{name}/{adapter}  ||A||={A.norm():.4f}  ||B||={B.norm():.4f}")</code></pre>
+
+<p>训练初期 B 应该接近 0（零初始化），训练后 B 应该有非平凡 magnitude（如 &gt; 0.01）。如果训完 B 还接近 0，说明梯度没流过来。</p>
+
+<h3>用 hook 看 LoRA 输出的贡献</h3>
+
+<pre><code>activations = []
+def hook(module, x, y):
+    base_out = module.base_layer(x[0])
+    delta = y - base_out
+    activations.append((module, delta.abs().mean().item()))
+
+for name, m in model.named_modules():
+    if isinstance(m, LoraLayer):
+        m.register_forward_hook(hook)
+
+# 跑一次推理，看每层 LoRA 贡献多少
+model(input_ids=...)
+for m, d in activations[:5]:
+    print(m, d)</code></pre>
+
+<h2 class="section"><span class="secnum">11.7</span>常用环境变量</h2>
+
+<table>
+  <thead><tr><th>变量</th><th>作用</th></tr></thead>
+  <tbody>
+    <tr><td><code>PEFT_DEBUG=1</code></td>
+        <td>开 PEFT 内部 debug 日志（部分版本有）</td></tr>
+    <tr><td><code>TOKENIZERS_PARALLELISM=false</code></td>
+        <td>消掉常见的 tokenizer fork warning</td></tr>
+    <tr><td><code>TRANSFORMERS_OFFLINE=1</code></td>
+        <td>禁止访问 HF Hub（断网时必备）</td></tr>
+    <tr><td><code>BNB_FORCE_NO_DOUBLE_QUANT=1</code></td>
+        <td>排查 QLoRA 时关掉 double quant</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.8</span>定位思路（通用）</h2>
+
+<ol>
+  <li><strong>先在 0.5B 小模型上跑通</strong>（Qwen2.5-0.5B 等），再换大模型；</li>
+  <li><strong>先纯 LoRA 跑通</strong>，再加 QLoRA / DoRA / 多 adapter；</li>
+  <li><strong>每加一个开关跑一次</strong>，避免一次开 5 个开关定位不到；</li>
+  <li><strong>用 print_trainable_parameters() 当 sanity check</strong>，没匹配就别往下走；</li>
+  <li><strong>断网时</strong>设 <code>TRANSFORMERS_OFFLINE=1</code> 避免无谓重试。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">11.9</span>DoRA + ZeRO-3 / FSDP 的已知坑</h2>
+
+<p>DoRA 在分布式训练时有几个隐形陷阱。<code>tuners/lora/dora.py:94</code> 的 <code>get_lora_weight</code> 注释里写得明白："use eye matrix to avoid FSDP issues"，这是因为：</p>
+
+<table>
+  <thead><tr><th style="width:280px">现象</th><th>原因</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td>FSDP + DoRA 报 <code>DTensor</code> 相关错误</td>     <td>DoRA forward 直接乘 LoRA 矩阵会触发 FSDP 切片冲突</td>      <td>升 PEFT &gt;= 0.13；FSDP 用 <code>use_orig_params=True</code></td></tr>
+    <tr><td>ZeRO-3 + DoRA 训练慢 50%+</td>                       <td>DoRA 每 step 要 all-gather 完整权重算 norm</td>             <td>评估是否真需要 DoRA；不需要切回普通 LoRA</td></tr>
+    <tr><td>DoRA + 4bit quant + ZeRO-3 OOM</td>                  <td>三者叠加显存峰值高（dequant 时是 fp16）</td>                 <td>用 ZeRO-2 替代 ZeRO-3；或关 DoRA</td></tr>
+    <tr><td>DoRA + bnb 4bit 训完 merge 后输出乱码</td>            <td>magnitude vector 没正确 dequant</td>                       <td>升 PEFT；显式 <code>cast_mixed_precision_params_to_fp32=True</code></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.10</span>PEFT + FSDP 的 <code>use_orig_params</code></h2>
+
+<p>FSDP 1 默认 <code>use_orig_params=False</code>——FSDP 把多个参数<strong>展平打包</strong>成一个大张量，分块切到各 rank。这跟 PEFT 的"trainable / frozen 混合"完全不兼容（FSDP 看到一堆 frozen 参数夹着少量 trainable）。两种修复：</p>
+
+<table>
+  <thead><tr><th style="width:280px">flag</th><th>含义</th><th>什么时候用</th></tr></thead>
+  <tbody>
+    <tr><td><code>use_orig_params=True</code></td>           <td>FSDP 保留原参数对象的视图，不强行展平</td><td>PEFT 必开（自 PEFT 0.7 起强制要求）</td></tr>
+    <tr><td>FSDP2（PyTorch 2.4+）</td>                       <td>新架构基于 DTensor，<strong>原生支持</strong>混合 trainable</td><td>新项目首选</td></tr>
+  </tbody>
+</table>
+
+<p>accelerate config 里写 <code>fsdp_use_orig_params: true</code>（FSDP v1）或 <code>fsdp_version: 2</code> 即可。Trainable Tokens 这种特殊 tuner（<code>tuners/trainable_tokens/</code>）也明确要求 use_orig_params。</p>
+
+<h2 class="section"><span class="secnum">11.11</span>量化 + bias 的互斥</h2>
+
+<p>有几条 PEFT 不会显式报错但行为反常的"<strong>已知不兼容</strong>"：</p>
+
+<table>
+  <thead><tr><th style="width:280px">不兼容组合</th><th>原因</th></tr></thead>
+  <tbody>
+    <tr><td>GPTQ / AWQ / AQLM / EETQ 的 LoRA <strong>不能 merge_and_unload</strong></td>     <td>packed int4 无法回 fp16；ch06.9 详述</td></tr>
+    <tr><td><code>LoraConfig(bias="all")</code> + 量化 base</td>                              <td>量化模型 bias 通常缺失或被合并</td></tr>
+    <tr><td><code>use_dora=True</code> + Prompt Tuning</td>                                    <td>两个完全不同抽象，不能混用</td></tr>
+    <tr><td>AdaLoRA + 量化 base</td>                                                          <td>SVD 形式 LoRA 与量化矩阵不兼容</td></tr>
+    <tr><td>PiSSA init + 量化 base</td>                                                       <td>PiSSA 需要 fp32 base 做 SVD</td></tr>
+    <tr><td>多 adapter 中混 use_dora + 不 use_dora</td>                                         <td>variant 分歧，merge 路径无法统一</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.12</span>这章你需要带走的</h2>
+
+<ul>
+  <li>50% PEFT 问题来自 <code>target_modules</code> 没匹配上，每次都先 print 一下；</li>
+  <li>另 25% 来自 save/load 顺序，load 时记得 <code>PeftModel.from_pretrained</code>；</li>
+  <li>QLoRA 训练前必调 <code>prepare_model_for_kbit_training</code>；</li>
+  <li>调试 LoRA 健康度：看 <code>||B||</code> 的 norm 训完是否远离 0；</li>
+  <li>遇到诡异问题先在 0.5B 模型上复现，节约时间。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch10.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">多 adapter 高级用法</div>
+  </a>
+  <a class="next" href="ch12.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">写一个新的 PEFT 方法</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

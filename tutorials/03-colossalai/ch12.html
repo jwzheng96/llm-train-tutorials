@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 12 章 · Checkpoint 与 HF 互转 · ColossalAI</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">ColossalAI</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手:单卡到 8 卡</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念</a></li>
+      <li><a data-num="05" href="ch05.html">Gemini 异构显存</a></li>
+      <li><a data-num="06" href="ch06.html">HybridParallelPlugin</a></li>
+      <li><a data-num="07" href="ch07.html">ShardFormer 自动切模型</a></li>
+      <li><a data-num="08" href="ch08.html">实战:Colossal-LLaMA 中文增强</a></li>
+      <li><a data-num="09" href="ch09.html">实战:ColossalChat RLHF</a></li>
+      <li><a data-num="10" href="ch10.html">性能优化</a></li>
+      <li><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+      <li class="current"><a data-num="12" href="ch12.html">Checkpoint 与 HF 互转</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读与生态</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">ColossalAI</a>
+  <span class="sep">›</span>
+  第 12 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 12</div>
+  <h1>Checkpoint 与 HuggingFace 互转</h1>
+  <div class="meta">
+    <span>📌 commit <code>4f9953be335e</code></span>
+    <span>训完模型怎么落盘、怎么转 HF、怎么再次 resume</span>
+  </div>
+</div>
+
+<p class="lead">
+  Checkpoint 是项目生命周期里最容易出问题的环节。本章把 ColossalAI 三类 checkpoint
+  形态（shard / unshard / HF）讲清楚，并示范在 plugin 之间互转。
+</p>
+
+<h2 class="section"><span class="secnum">12.1</span>三类 checkpoint 形态</h2>
+
+<table>
+  <thead>
+    <tr><th>形态</th><th>结构</th><th>典型大小 (7B)</th><th>用途</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Sharded (ColossalAI)</strong></td>
+      <td>每张 GPU 一份 <code>pytorch_model.bin</code>，配 <code>model_metadata.json</code></td>
+      <td>~14 GB（bf16，每卡 ~1.75GB）</td>
+      <td>训练 resume；同 plugin 加载</td>
+    </tr>
+    <tr>
+      <td><strong>Unshard (single file)</strong></td>
+      <td>合并成单个 <code>pytorch_model.bin</code></td>
+      <td>~14 GB</td>
+      <td>跨 plugin / 单卡推理</td>
+    </tr>
+    <tr>
+      <td><strong>HuggingFace</strong></td>
+      <td><code>model.safetensors</code> + <code>config.json</code> + <code>tokenizer.json</code></td>
+      <td>~14 GB</td>
+      <td>发布到 HF Hub / vLLM 部署</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">12.2</span>API：booster.save_model / load_model</h2>
+
+<p>看 <code>colossalai/booster/booster.py</code>：</p>
+
+<pre><code>booster.save_model(
+    model,
+    checkpoint,             # 路径
+    shard=True,             # True: 多文件；False: 合并单文件
+    gather_dtype=None,
+    prefix=None,
+    size_per_shard=1024,    # 单文件最大 MB
+    use_safetensors=False,  # safetensors 还是 .bin
+)
+
+booster.load_model(model, checkpoint, strict=True)</code></pre>
+
+<h3>shard 三种策略</h3>
+
+<table>
+  <thead><tr><th>策略</th><th>触发条件</th><th>产物</th></tr></thead>
+  <tbody>
+    <tr><td>shard=True + 内部多卡</td>
+        <td>plugin 是 ZeRO/Gemini/HybridParallel</td>
+        <td>每卡一个文件 + index.json</td></tr>
+    <tr><td>shard=False</td>
+        <td>把分布式参数 all-gather 后保存</td>
+        <td>单个大文件（每张卡都跑得动 RAM）</td></tr>
+    <tr><td>shard=True + HF 格式</td>
+        <td>plugin 支持 hf_strategy</td>
+        <td>HF safetensors 多分片</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">12.3</span>训练 resume 完整流程</h2>
+
+<p>resume 不只是 load_model，还要 load optimizer / scheduler / RNG。看 <code>train.py</code> 的完整写法：</p>
+
+<pre><code>booster.save_model(model, f"{save_dir}/model")
+booster.save_optimizer(optimizer, f"{save_dir}/optim", shard=True)
+booster.save_lr_scheduler(lr_scheduler, f"{save_dir}/lr_scheduler")
+# RNG 状态自己保
+torch.save({
+    "epoch": epoch,
+    "step": step,
+    "torch_rng": torch.get_rng_state(),
+    "cuda_rng": torch.cuda.get_rng_state_all(),
+}, f"{save_dir}/meta.pt")</code></pre>
+
+<p>恢复：</p>
+
+<pre><code>booster.load_model(model, f"{save_dir}/model")
+booster.load_optimizer(optimizer, f"{save_dir}/optim")
+booster.load_lr_scheduler(lr_scheduler, f"{save_dir}/lr_scheduler")
+meta = torch.load(f"{save_dir}/meta.pt")
+torch.set_rng_state(meta["torch_rng"])
+torch.cuda.set_rng_state_all(meta["cuda_rng"])
+start_epoch = meta["epoch"]
+start_step  = meta["step"]</code></pre>
+
+<h2 class="section"><span class="secnum">12.4</span>转 HuggingFace</h2>
+
+<p>用 ColossalAI plugin 训完后想推到 HF Hub：</p>
+
+<h3>方法 A：HybridParallelPlugin / Gemini 直接 dump HF 格式</h3>
+
+<pre><code># 训完后
+if dist.get_rank() == 0:
+    # 先 all-gather 到 rank 0 的 model
+    booster.save_model(
+        model,
+        "./hf_out",
+        shard=True,
+        use_safetensors=True,
+    )
+    tokenizer.save_pretrained("./hf_out")
+# 此时 ./hf_out/ 是标准 HF 目录</code></pre>
+
+<h3>方法 B：先 unshard 再用 transformers 加载</h3>
+
+<pre><code>booster.save_model(model, "./unshard.bin", shard=False)
+
+# 在另一终端
+from transformers import LlamaForCausalLM
+model = LlamaForCausalLM.from_pretrained("meta-llama/Meta-Llama-3-8B")
+state = torch.load("./unshard.bin", map_location="cpu")
+model.load_state_dict(state)
+model.save_pretrained("./hf_out", safe_serialization=True)</code></pre>
+
+<h2 class="section"><span class="secnum">12.5</span>从 HuggingFace 加载到 ColossalAI</h2>
+
+<p>反过来，从 HF 模型起步训练：</p>
+
+<pre><code>from transformers import AutoModelForCausalLM
+
+model = AutoModelForCausalLM.from_pretrained(
+    "meta-llama/Meta-Llama-3-8B",
+    torch_dtype=torch.bfloat16,
+)
+# 这一步就是普通 HF 加载，模型是单卡完整版
+
+plugin = HybridParallelPlugin(tp_size=2, pp_size=2, zero_stage=1)
+booster = Booster(plugin=plugin)
+model, optimizer, ... = booster.boost(model, optimizer, ...)
+# booster.boost() 内部会调 ShardFormer 把权重切分到各卡</code></pre>
+
+<p>关键：HF → Colossal 的切分由 <code>ShardFormer</code> 在 <code>booster.boost()</code> 时自动完成，<strong>你不用手动 re-shard</strong>。</p>
+
+<h2 class="section"><span class="secnum">12.6</span>跨 plugin 互转</h2>
+
+<p>真实场景：CPT 用 HybridParallel 训完，SFT 想用 Gemini（因为多机不方便配 TP）。流程：</p>
+
+<ol>
+  <li>HybridParallel 训完 → <code>booster.save_model(shard=False)</code> 得到 unshard.bin；</li>
+  <li>新建 Gemini Booster；</li>
+  <li>用 transformers <code>from_pretrained</code> 加载 unshard 模型；</li>
+  <li><code>booster.boost(model)</code> Gemini 会自动切 chunk。</li>
+</ol>
+
+<p>原则：<strong>plugin 之间的桥梁是"unsharded HF 格式"</strong>，所有 plugin 都能产出/读取它。</p>
+
+<h2 class="section"><span class="secnum">12.7</span>safetensors 还是 .bin</h2>
+
+<table>
+  <thead><tr><th>格式</th><th>优点</th><th>缺点</th></tr></thead>
+  <tbody>
+    <tr><td>safetensors</td>
+        <td>更快（mmap） / 更安全（无 pickle）</td>
+        <td>需要 <code>safetensors</code> 包；老工具链不支持</td></tr>
+    <tr><td>.bin (pickle)</td>
+        <td>通用</td>
+        <td>慢；存在反序列化任意代码执行风险</td></tr>
+  </tbody>
+</table>
+
+<p>2025+ 项目默认用 safetensors（HF Hub 也强制）。</p>
+
+<h2 class="section"><span class="secnum">12.8</span>大模型 ckpt 的存储优化</h2>
+
+<ul>
+  <li><strong>compress=True</strong>（ColossalAI plugin 支持）：fp16/bf16 直接保存为 fp16，省 1/2 体积；</li>
+  <li><strong>分卷 size_per_shard</strong>：默认 1024MB；大模型可调到 2GB 避免文件过多；</li>
+  <li><strong>async save</strong>：训练循环不阻塞 save，开 <code>save_async=True</code>（HybridParallelPlugin 支持）；</li>
+  <li><strong>only save weight diff</strong>（LoRA 场景）：用 <code>peft</code> 的接口只保存 LoRA 部分，~50MB 而非 14GB。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">12.9</span>常见错误</h2>
+
+<table>
+  <thead><tr><th style="width:260px">现象</th><th>原因</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>save 后 reload loss 不一致</td>
+        <td>RNG 没保存；或 grad accumulator 未保存</td>
+        <td>保存 RNG + 不在 step 中间保存</td></tr>
+    <tr><td>"OSError: Error loading shared model"</td>
+        <td>不同 rank 看到的 ckpt 路径不同（NFS 延迟）</td>
+        <td>save 后 <code>dist.barrier()</code>；用本地路径</td></tr>
+    <tr><td>HF 转 Colossal 后 q_proj weight shape 错</td>
+        <td>GQA 模型的 K/V head 数和 Q 不一致，<code>tp_size</code> 必须整除 K head 数</td>
+        <td>选合适的 tp_size（如 LLaMA-3 K=8，tp=2 / 4 / 8 都行；tp=3 不行）</td></tr>
+    <tr><td>ZeRO-3 save 巨慢</td>
+        <td>每卡都 all-gather 一份，I/O 串行</td>
+        <td>用 shard=True 让每卡保存自己那份</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">12.10</span>这章你需要带走的</h2>
+
+<ul>
+  <li>ColossalAI ckpt 三种形态：<strong>sharded / unshard / HF</strong>；</li>
+  <li>训练 resume 必须保存 optimizer + lr_scheduler + RNG，光保 model 远远不够；</li>
+  <li>跨 plugin 互转：<strong>unshard HF 格式</strong>是公共桥梁；</li>
+  <li><code>booster.boost()</code> 时会自动从单卡完整模型切分到各卡，<strong>不用手动 re-shard</strong>；</li>
+  <li>2025+ 项目默认 safetensors，体积更小、加载更快；</li>
+  <li>大模型 ckpt I/O 别小看，async save + size_per_shard 调好能省 30%+ 训练时间。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch11.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">调试与常见错误</div>
+  </a>
+  <a class="next" href="ch13.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">源码导读与生态</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

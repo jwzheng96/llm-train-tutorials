@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 3 章 · 快速上手 · OpenRLHF</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'neutral',themeVariables:{fontFamily:'-apple-system,sans-serif',primaryColor:'#fbfaf6',primaryTextColor:'#2a2723',primaryBorderColor:'#8b1538',lineColor:'#4d4a44',background:'#fbfaf6'}});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">OpenRLHF</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li class="current"><a data-num="03" href="ch03.html">快速上手：单机 PPO demo</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：四个角色</a></li>
+      <li><a data-num="05" href="ch05.html">Ray 在 OpenRLHF 里做什么</a></li>
+      <li><a data-num="06" href="ch06.html">vLLM rollout 采样后端</a></li>
+      <li><a data-num="07" href="ch07.html">DeepSpeed 训练后端</a></li>
+      <li><a data-num="08" href="ch08.html">三种部署模式</a></li>
+      <li><a data-num="09" href="ch09.html">算法：PPO / GRPO / RLOO / REINFORCE++</a></li>
+      <li><a data-num="10" href="ch10.html">自定义 Reward 与数据</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与排查</a></li>
+      <li><a data-num="12" href="ch12.html">案例：70B PPO 全流程</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">OpenRLHF</a>
+  <span class="sep">›</span>
+  第 3 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 03</div>
+  <h1>快速上手：单机跑通 PPO demo</h1>
+  <div class="meta">
+    <span>📌 commit <code>6c6056daa522</code></span>
+    <span>用 Llama-3-8B + 8 张卡跑出第一个 RLHF loop</span>
+  </div>
+</div>
+
+<p class="lead">
+  RLHF 训练的"hello world" 是这样的：拿一个 SFT 好的模型 + 一个 reward model，
+  在偏好数据上跑 PPO，看到 reward 上升、KL 在控制中。这一章带你跑一次官方 demo
+  <code>train_ppo_ray_hybrid_engine.sh</code>，重点不是看明白每个 flag，而是<strong>看到 loop 真的转起来</strong>。
+</p>
+
+<h2 class="section"><span class="secnum">3.1</span>OpenRLHF 提供的 5 类训练入口</h2>
+
+<p>OpenRLHF 把训练拆成 5 个独立 CLI，按 RLHF 的"准备 → 训练"流程组织：</p>
+
+<table>
+  <thead>
+    <tr><th>CLI</th><th>对应</th><th>典型场景</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>python -m openrlhf.cli.train_sft</code></td>      <td>SFT</td>                <td>把 base model 训成 chat model</td></tr>
+    <tr><td><code>python -m openrlhf.cli.train_rm</code></td>       <td>Reward Model</td>       <td>用 preference 数据训打分器</td></tr>
+    <tr><td><code>python -m openrlhf.cli.train_dpo</code></td>       <td>DPO / IPO / SimPO</td>  <td>offline 偏好对齐（不需要 RL）</td></tr>
+    <tr><td><code>python -m openrlhf.cli.train_ppo_ray</code></td>   <td>PPO / GRPO / RLOO / REINFORCE++</td><td>在线 RLHF / 推理 RL</td></tr>
+    <tr><td><code>python -m openrlhf.cli.serve_rm</code></td>        <td>Remote RM service</td>  <td>把 RM 单独起服务给训练调</td></tr>
+  </tbody>
+</table>
+
+<p>本章主角是 <code>train_ppo_ray</code>，因为它是 OpenRLHF 真正"区别于其他 RLHF 框架"的核心入口。</p>
+
+<h2 class="section"><span class="secnum">3.2</span>跑通的两步</h2>
+
+<h3>步骤 1：起 Ray head</h3>
+
+<pre><code># 启动 Ray，head 在本机
+ray start --head --num-gpus=8 --dashboard-host=0.0.0.0
+
+# 看一下资源
+ray status</code></pre>
+
+<p>预期输出包含 8 GPU 资源。如果是多机，所有 worker 都要 <code>ray start --address=&lt;head_ip&gt;:6379</code> 接到 head。</p>
+
+<h3>步骤 2：跑 hybrid engine PPO 脚本</h3>
+
+<pre><code>cd /Users/zjw/Documents/LLM/train/repos/openrlhf
+bash examples/scripts/train_ppo_ray_hybrid_engine.sh</code></pre>
+
+<p>这个脚本的关键参数（不用先记住，下章会拆）：</p>
+
+<pre><code>python3 -m openrlhf.cli.train_ppo_ray \
+   --ref.num_nodes 1 --ref.num_gpus_per_node 8 \
+   --reward.num_nodes 1 --reward.num_gpus_per_node 8 \
+   --critic.num_nodes 1 --critic.num_gpus_per_node 8 \
+   --actor.num_nodes 1 --actor.num_gpus_per_node 8 \
+   --vllm.num_engines 4 \
+   --vllm.tensor_parallel_size 2 \
+   --train.colocate_all \                          # ← 所有角色共享同一组 8 卡
+   --vllm.gpu_memory_utilization 0.5 \
+   --actor.model_name_or_path OpenRLHF/Llama-3-8b-sft-mixture \
+   --reward.model_name_or_path OpenRLHF/Llama-3-8b-rm-700k \
+   --ckpt.output_dir /openrlhf/examples/final/llama3-8b-rlhf \
+   --train.batch_size 128 \
+   --rollout.batch_size 1024 \
+   --rollout.n_samples_per_prompt 1 \
+   --train.max_epochs 1 \
+   --data.max_len 2048 \
+   --ds.zero_stage 3 \
+   --ds.param_dtype bf16 \
+   --actor.adam.lr 5e-7 \
+   --critic.adam.lr 9e-6 \
+   --algo.kl.init_coef 0.01 \
+   --data.prompt_dataset OpenRLHF/prompt-collection-v0.1 \
+   --data.input_key context_messages \
+   --data.apply_chat_template \
+   --reward.normalize_enable \
+   --actor.gradient_checkpointing_enable \
+   --ds.packing_samples \
+   --vllm.sync_backend nccl \
+   --vllm.enforce_eager \
+   --vllm.enable_sleep \
+   --ds.enable_sleep \
+   --train.dynamic_batch_enable \
+   --train.max_tokens_per_gpu 16384</code></pre>
+
+<h2 class="section"><span class="secnum">3.3</span>启动后会发生什么</h2>
+
+<div class="mermaid">
+flowchart TB
+  A["bash train_ppo_ray_hybrid_engine.sh"]
+  A --> B["openrlhf.cli.train_ppo_ray 解析参数"]
+  B --> C["创建 PlacementGroup<br/>(8 张卡放在一组里)"]
+  C --> D1["RayActorGroup(Actor) × 8 卡"]
+  C --> D2["RayActorGroup(Ref) × 8 卡<br/>(与 Actor 共置)"]
+  C --> D3["RayActorGroup(Critic) × 8 卡"]
+  C --> D4["RayActorGroup(Reward) × 8 卡"]
+  C --> D5["vLLMEngine × 4 个<br/>(每个 TP=2)"]
+  D1 --> E["RemoteExperienceMaker<br/>启动主循环"]
+  D5 --> E
+  E --> F["第 1 个 step:<br/>① actor 权重同步到 vLLM<br/>② vLLM rollout 生成 response<br/>③ ref 算 ref_logp<br/>④ reward 算 reward<br/>⑤ critic 算 value<br/>⑥ actor + critic 训练"]
+  F --> G[loss / reward / kl 写 wandb]
+</div>
+
+<h2 class="section"><span class="secnum">3.4</span>训练时盯哪几个指标</h2>
+
+<p>OpenRLHF 默认把日志输出到 wandb / tensorboard。重点关注的几个：</p>
+
+<table>
+  <thead>
+    <tr><th>指标</th><th>正常区间</th><th>异常预警</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>reward/mean</code></td>     <td>缓慢上升</td>           <td>飙升 → 检查 reward hacking</td></tr>
+    <tr><td><code>kl_coef</code></td>          <td>初值附近浮动</td>        <td>飙升 → policy 漂离过快</td></tr>
+    <tr><td><code>kl</code></td>               <td>0.001 – 0.1</td>        <td>&gt; 1 → 策略坏了</td></tr>
+    <tr><td><code>actor/policy_loss</code></td><td>有负值正常</td>          <td>振荡剧烈 → lr 太大</td></tr>
+    <tr><td><code>actor/entropy</code></td>    <td>2 – 6</td>               <td>&lt; 1 → 熵坍塌</td></tr>
+    <tr><td><code>actor/clipfrac</code></td>    <td>0.05 – 0.3</td>          <td>&gt; 0.5 → lr 过高 / clip 过紧</td></tr>
+    <tr><td><code>critic/value_loss</code></td><td>逐步下降</td>            <td>不降 → critic 没学到</td></tr>
+    <tr><td><code>response_length/mean</code></td><td>稳定或缓升</td>       <td>暴涨 → length hacking</td></tr>
+    <tr><td><code>throughput/sps</code></td>    <td>—</td>                  <td>跌 → 网络异常 / vLLM 异常</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">3.5</span>你看到了什么</h2>
+
+<p>跑了几小时后，你应该看到：</p>
+
+<ul>
+  <li><strong>reward 曲线缓慢上升</strong>（从 ~0.3 升到 ~0.6 这个量级，具体看 RM）；</li>
+  <li><strong>KL 小幅波动</strong>（自适应 KL 控制器会动态调 <code>kl_coef</code>）；</li>
+  <li><strong>response_length 略有变化</strong>，但不应该爆涨；</li>
+  <li><strong>actor / critic loss 各自下降</strong>。</li>
+</ul>
+
+<p>如果跑出"reward 涨但模型变啰嗦 / 答非所问"，多半是 reward hacking — 见第 11 章。</p>
+
+<h2 class="section"><span class="secnum">3.6</span>同一个入口怎么换算法</h2>
+
+<p><code>train_ppo_ray</code> 不只是跑 PPO，它通过 <code>--algo.*</code> 系列参数能切到多种算法：</p>
+
+<table>
+  <thead><tr><th>算法</th><th>关键改动</th></tr></thead>
+  <tbody>
+    <tr><td><strong>PPO</strong>（默认）</td>           <td>需要 critic + reward 两个角色</td></tr>
+    <tr><td><strong>GRPO</strong></td>                   <td><code>--algo.advantage_estimator group_norm --rollout.n_samples_per_prompt 8</code>；不需要 critic</td></tr>
+    <tr><td><strong>RLOO</strong></td>                   <td><code>--algo.advantage_estimator rloo --rollout.n_samples_per_prompt 4</code>；不需要 critic</td></tr>
+    <tr><td><strong>REINFORCE++</strong></td>            <td><code>--algo.advantage_estimator reinforce_plus_plus</code>；不需要 critic</td></tr>
+    <tr><td><strong>REINFORCE++ baseline</strong></td>   <td><code>--algo.advantage_estimator reinforce_plus_plus_baseline</code>（v0.10 新增）</td></tr>
+  </tbody>
+</table>
+
+<p>第 9 章会详讲这些算法的差别与公式。</p>
+
+<h2 class="section"><span class="secnum">3.7</span>不用 reward model 的 demo</h2>
+
+<p>如果你的任务有 "可验证 reward"（数学题答案、代码单测），可以直接用自定义函数代替 RM。
+仓库自带 <code>examples/python/math_reward_func.py</code> 是经典例子：</p>
+
+<pre><code>def reward_func(queries, prompts, labels, **kwargs) -&gt; dict:
+    rewards = []
+    for query, prompt, label in zip(queries, prompts, labels):
+        response = query[len(prompt):]
+        pred = extract_boxed_answer(response)
+        is_correct = grade_answer(pred, label)
+        rewards.append(1.0 if is_correct else 0.0)
+
+    rewards_tensor = torch.tensor(rewards)
+    return {
+        "rewards": rewards_tensor,
+        "scores": rewards_tensor,
+        "extra_logs": {"math_accuracy": rewards_tensor.mean()},
+    }</code></pre>
+
+<p>跑这种"规则 reward + GRPO"的 demo（R1 风格训练）：</p>
+
+<pre><code>bash examples/scripts/train_reinforce_baseline_hybrid_engine.sh</code></pre>
+
+<p>这个脚本默认用 <code>Qwen3-4B-Thinking-2507</code> + <code>dapo-math-17k</code>，配合 <code>examples/python/agent_func.py</code> 做"single-turn agent"训练。第 12 章会完整复现。</p>
+
+<h2 class="section"><span class="secnum">3.8</span>这章你需要带走的</h2>
+
+<ul>
+  <li>OpenRLHF 5 个 CLI 入口（sft / rm / dpo / ppo_ray / serve_rm），各管一段；</li>
+  <li>RLHF 主循环跑在 <code>train_ppo_ray</code>，它自动起 Ray actor + vLLM engine；</li>
+  <li>"hybrid engine" = 所有角色 colocate 共享一组 GPU；</li>
+  <li>训练时盯 reward / kl / entropy / clipfrac 四件套；</li>
+  <li>换算法只需要改 <code>--algo.advantage_estimator</code>；</li>
+  <li>有可验证 reward 时可以走自定义函数，省 RM 训练成本。</li>
+</ul>
+
+<div class="callout">
+  <span class="label">下一步</span>
+  跑通这一章你只看到"训练在转"，但还不知道四个角色（actor / ref / critic / reward）各自在做什么、
+  Ray 如何调度它们。这正是<strong>第 4 章</strong>要讲的内容。
+</div>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch02.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">安装与依赖</div>
+  </a>
+  <a class="next" href="ch04.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">核心概念：四个角色</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

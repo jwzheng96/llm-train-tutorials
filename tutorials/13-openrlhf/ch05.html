@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 5 章 · Ray 在 OpenRLHF 里做什么 · OpenRLHF</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'neutral',themeVariables:{fontFamily:'-apple-system,sans-serif',primaryColor:'#fbfaf6',primaryTextColor:'#2a2723',primaryBorderColor:'#8b1538',lineColor:'#4d4a44',background:'#fbfaf6'}});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">OpenRLHF</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：单机 PPO demo</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：四个角色</a></li>
+      <li class="current"><a data-num="05" href="ch05.html">Ray 在 OpenRLHF 里做什么</a></li>
+      <li><a data-num="06" href="ch06.html">vLLM rollout 采样后端</a></li>
+      <li><a data-num="07" href="ch07.html">DeepSpeed 训练后端</a></li>
+      <li><a data-num="08" href="ch08.html">三种部署模式</a></li>
+      <li><a data-num="09" href="ch09.html">算法：PPO / GRPO / RLOO / REINFORCE++</a></li>
+      <li><a data-num="10" href="ch10.html">自定义 Reward 与数据</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与排查</a></li>
+      <li><a data-num="12" href="ch12.html">案例：70B PPO 全流程</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">OpenRLHF</a>
+  <span class="sep">›</span>
+  第 5 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 05</div>
+  <h1>Ray 在 OpenRLHF 里做什么</h1>
+  <div class="meta">
+    <span>📌 commit <code>6c6056daa522</code></span>
+    <span>调度异构进程的底座</span>
+  </div>
+</div>
+
+<p class="lead">
+  OpenRLHF 的核心差异化技术不是 PPO 算法本身（DeepSpeed-Chat 也有），而是<strong>用 Ray 把异构进程编排起来</strong>。
+  这一章把 Ray 在 OpenRLHF 里扮演的角色拆开，看看它解决了什么问题、用了哪些 API、
+  以及它和 verl / TRL 选择的不同路径。
+</p>
+
+<h2 class="section"><span class="secnum">5.1</span>为什么需要 Ray</h2>
+
+<p>RLHF 训练有几个特征导致<strong>单进程 PyTorch 无法承载</strong>：</p>
+
+<ol>
+  <li>同时运行 <strong>4 种异构进程</strong>（actor / ref / critic / reward）+ 1 种采样进程（vLLM）；</li>
+  <li>它们对显存的需求<strong>不同</strong>，需要灵活的资源分配；</li>
+  <li>需要在不同 GPU 子集之间<strong>动态调度</strong>，把同一组 GPU 在不同阶段分给不同角色（hybrid engine）；</li>
+  <li>多机训练时，<strong>跨节点通信</strong>不能用普通的 NCCL（角色间的接口不是张量级 all-reduce，而是 RPC）。</li>
+</ol>
+
+<p>Ray 正好提供这套能力：</p>
+
+<table>
+  <thead><tr><th>需求</th><th>Ray 提供的能力</th></tr></thead>
+  <tbody>
+    <tr><td>异构进程编排</td>     <td><code>@ray.remote</code> Actor 模型</td></tr>
+    <tr><td>GPU 资源分配</td>      <td><code>PlacementGroup</code> + <code>num_gpus=N</code></td></tr>
+    <tr><td>跨节点 RPC</td>        <td>Ray Actor handle 自动支持跨机调用</td></tr>
+    <tr><td>动态调度</td>           <td>STRICT_PACK / SPREAD 策略 + 共置 hint</td></tr>
+    <tr><td>故障恢复</td>           <td>Actor 自动重启（一定程度）</td></tr>
+    <tr><td>监控</td>               <td>Ray Dashboard（默认 :8265）</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">5.2</span>Ray 三大抽象在 OpenRLHF 里</h2>
+
+<table>
+  <thead>
+    <tr><th>Ray 抽象</th><th>OpenRLHF 用法</th><th>对应源码</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>@ray.remote(num_gpus=1)</code><br/>Actor 类</td>
+      <td>把每个训练 / 采样进程包成 Ray Actor</td>
+      <td><code>openrlhf/trainer/ray/launcher.py · BaseDistributedActor</code></td>
+    </tr>
+    <tr>
+      <td><code>PlacementGroup</code></td>
+      <td>声明"我要 N 张 GPU 打包放在一起"</td>
+      <td><code>RayActorGroup.create_placement_group()</code></td>
+    </tr>
+    <tr>
+      <td>Actor handle 方法调用<br/><code>actor.method.remote()</code></td>
+      <td>controller 调 worker 的 RPC</td>
+      <td>遍布 <code>experience_maker.py</code></td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">5.3</span>BaseDistributedActor：所有训练进程的基类</h2>
+
+<p><code>openrlhf/trainer/ray/launcher.py</code> 里定义了 <code>BaseDistributedActor</code>，它就是<strong>把 PyTorch distributed worker 包成 Ray Actor</strong>：</p>
+
+<pre><code>class BaseDistributedActor:
+    def __init__(self, world_size, rank, master_addr, master_port):
+        # 把 Ray Actor 当成一个 torch.distributed 进程
+        os.environ["MASTER_ADDR"] = master_addr
+        os.environ["MASTER_PORT"] = str(master_port)
+        os.environ["WORLD_SIZE"] = str(world_size)
+        os.environ["RANK"] = str(rank)
+        os.environ["LOCAL_RANK"] = str(ray.get_gpu_ids()[0])</code></pre>
+
+<p>关键点：<strong>每个 Ray Actor 既是 Ray 调度的单位，也是 PyTorch DDP/DeepSpeed 的一个 rank</strong>。
+两套并行抽象在这一层 fuse 在一起。</p>
+
+<h2 class="section"><span class="secnum">5.4</span>RayActorGroup：N 个 Actor 组成的"角色集群"</h2>
+
+<p>每个 RLHF 角色（actor / ref / critic / reward）被一个 <code>RayActorGroup</code> 包起来。它本质上是：</p>
+
+<pre><code>class RayActorGroup:
+    def __init__(self, num_nodes, num_gpus_per_node, ray_actor_type):
+        self.world_size = num_nodes * num_gpus_per_node
+        # 创建 placement group: world_size 个 GPU 打包成一组
+        self.pg = placement_group(
+            [{"GPU": 1, "CPU": 1}] * self.world_size,
+            strategy="STRICT_PACK",        # 尽量装在一起
+        )
+        # 在 placement group 里启 world_size 个 actor
+        self.actors = [
+            ray_actor_type.options(
+                num_gpus=1,
+                placement_group=self.pg,
+                placement_group_bundle_index=i,
+            ).remote(world_size=self.world_size, rank=i, ...)
+            for i in range(self.world_size)
+        ]
+
+    def async_run_method(self, method, *args, **kwargs):
+        # 调所有 actor 的同名方法
+        return [a.__ray_call__.remote(method, *args, **kwargs) for a in self.actors]</code></pre>
+
+<p>controller 通过 <code>async_run_method</code> 一次性调用所有 worker，类似 verl 的 <code>WorkerGroup</code>。</p>
+
+<h2 class="section"><span class="secnum">5.5</span>典型放置：8 卡机怎么分</h2>
+
+<p>看 <code>train_ppo_ray_hybrid_engine.sh</code> 那一长串 <code>--xxx.num_nodes / num_gpus_per_node</code>：</p>
+
+<pre><code>--ref.num_nodes 1 --ref.num_gpus_per_node 8
+--reward.num_nodes 1 --reward.num_gpus_per_node 8
+--critic.num_nodes 1 --critic.num_gpus_per_node 8
+--actor.num_nodes 1 --actor.num_gpus_per_node 8
+--vllm.num_engines 4 --vllm.tensor_parallel_size 2
+--train.colocate_all                              # ★ 关键</code></pre>
+
+<p>看上去要 8×4 = 32 张卡（actor 8 + ref 8 + critic 8 + reward 8）+ vLLM 4×2 = 8 张，总 40 张。但其实只有 8 张物理卡。<code>colocate_all</code> 让所有角色<strong>共享同一组 8 张卡</strong>，靠 sleep mode 分时复用。</p>
+
+<div class="mermaid">
+flowchart TB
+  subgraph cards[同一组 8 张 GPU]
+    G0[GPU0]
+    G1[GPU1]
+    G2[GPU2]
+    G3[GPU3]
+    G4[GPU4]
+    G5[GPU5]
+    G6[GPU6]
+    G7[GPU7]
+  end
+
+  subgraph stages[同一组 GPU 在不同阶段扮演不同角色]
+    direction LR
+    S1[阶段1<br/>vLLM rollout]
+    S2[阶段2<br/>训练 actor / critic]
+    S3[阶段3<br/>评估 ref / reward]
+  end
+
+  cards -.colocate.-> stages
+</div>
+
+<p>第 8 章会专门讲三种"colocate 程度"对应的放置方式。</p>
+
+<h2 class="section"><span class="secnum">5.6</span>controller 跑在哪</h2>
+
+<p>OpenRLHF 的<strong>controller（算法主循环）跑在哪里</strong>？</p>
+
+<p>从源码看，<code>openrlhf.cli.train_ppo_ray</code> 的 main 函数本身就是 controller：</p>
+
+<pre><code># 简化版
+def main(args):
+    ray.init()
+    # 起 4 个 RayActorGroup
+    actor_group = RayActorGroup(...)
+    ref_group = RayActorGroup(...)
+    critic_group = RayActorGroup(...)
+    reward_group = RayActorGroup(...)
+    vllm_engines = [LLMRayActor.remote(...) for _ in range(num_engines)]
+
+    # 起 RemoteExperienceMaker：负责跑主循环
+    experience_maker = RemoteExperienceMaker(
+        actor_model_group, critic_model_group, reward_model_group,
+        initial_model_group, ...
+    )
+
+    # 主循环
+    for episode in range(max_episodes):
+        for step in range(steps_per_episode):
+            experiences = experience_maker.make_experience(prompts)
+            actor_group.training_step(experiences)
+            critic_group.training_step(experiences)</code></pre>
+
+<p>controller 是一个普通 Python 进程，<strong>不是 Ray Actor</strong>，跑在你提交 <code>train_ppo_ray</code> 的那台机器上。
+所有 worker 都是 Ray Actor，通过 controller 调度。</p>
+
+<h2 class="section"><span class="secnum">5.7</span>placement_group 放置策略</h2>
+
+<p>Ray 的 placement_group 有 4 种放置策略，OpenRLHF 默认用 <code>STRICT_PACK</code>：</p>
+
+<table>
+  <thead>
+    <tr><th>策略</th><th>含义</th><th>OpenRLHF 何时用</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>PACK</code></td>          <td>尽量同节点</td>                     <td>—</td></tr>
+    <tr><td><code>STRICT_PACK</code></td>   <td>必须同节点（凑不齐就报错）</td>     <td>同一 RayActorGroup 默认</td></tr>
+    <tr><td><code>SPREAD</code></td>        <td>尽量分散到不同节点</td>             <td>—</td></tr>
+    <tr><td><code>STRICT_SPREAD</code></td><td>必须分散</td>                       <td>—</td></tr>
+  </tbody>
+</table>
+
+<p>这样能保证一个角色（如 actor）的 N 个 worker 都在<strong>同一节点</strong>，TP 等 intra-node 通信走 NVLink。
+跨节点（DP）走 IB，不在同一 placement group。</p>
+
+<h2 class="section"><span class="secnum">5.8</span>跨 group 怎么通信</h2>
+
+<p>四个 RayActorGroup 之间不是用 NCCL 而是 Ray RPC（actor 方法调用）。例如 controller 让 actor group 同步权重到 vLLM：</p>
+
+<pre><code>def broadcast_weights_to_vllm(self):
+    # 在 actor 端
+    for name, param in self.model.named_parameters():
+        # nccl group：actor 和 vllm 之间提前建好的 nccl 通信组
+        torch.distributed.broadcast(param, src=0, group=actor_vllm_nccl_group)</code></pre>
+
+<p>注意：</p>
+
+<ul>
+  <li>角色<strong>内部</strong>（同一 group N 个 worker）的训练并行用 NCCL；</li>
+  <li>角色<strong>之间</strong>（不同 group）的 RPC 用 Ray，但权重广播会临时建一个 NCCL group；</li>
+  <li>这个 NCCL group 的建立用 <code>stateless_init_process_group</code>，是 OpenRLHF 自己的工具。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">5.9</span>故障 / 监控</h2>
+
+<h3>Ray Dashboard</h3>
+
+<p>启动 Ray 后，浏览器打开 <code>http://&lt;head_ip&gt;:8265</code> 能看到：</p>
+
+<ul>
+  <li>所有 Actor 的状态（alive / dead）；</li>
+  <li>每个 Actor 的 stderr（多机时尤其有用）；</li>
+  <li>资源占用：CPU / GPU / mem；</li>
+  <li>placement group 视图。</li>
+</ul>
+
+<div class="callout warn">
+  <span class="label">注意</span>
+  Ray Actor crash 时，<strong>controller 不会自动重启它</strong>。
+  整个训练会卡住（因为 controller 等 RPC 永远不返回）。
+  这就是为什么 OpenRLHF 多机训练有时会"看似 hang"——其实是某个 worker 死了。
+  解决方案：用 <code>ray list actors --filter "state=DEAD"</code> 找出问题 actor。
+</div>
+
+<h3>故障调试</h3>
+
+<table>
+  <thead><tr><th>问题</th><th>命令</th></tr></thead>
+  <tbody>
+    <tr><td>看所有 actor 状态</td>          <td><code>ray list actors</code></td></tr>
+    <tr><td>看某 actor 日志</td>           <td><code>ray logs actor &lt;ACTOR_ID&gt;</code></td></tr>
+    <tr><td>看 placement group</td>       <td><code>ray list placement-groups</code></td></tr>
+    <tr><td>看 task 状态</td>              <td><code>ray list tasks</code></td></tr>
+    <tr><td>提交 job</td>                  <td><code>ray job submit --address=http://127.0.0.1:8265 -- python ...</code></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">5.10</span>OpenRLHF 用 Ray 的方式 vs verl / TRL</h2>
+
+<table>
+  <thead><tr><th>维度</th><th>OpenRLHF</th><th>verl</th><th>TRL</th></tr></thead>
+  <tbody>
+    <tr><td>controller</td>      <td>不是 Ray Actor，普通进程</td>   <td>不是 Ray Actor</td><td>不用 Ray</td></tr>
+    <tr><td>worker</td>          <td>Ray Actor</td>                   <td>Ray Actor</td>      <td>—</td></tr>
+    <tr><td>每 group 抽象</td>   <td><code>RayActorGroup</code></td> <td><code>WorkerGroup</code></td><td>—</td></tr>
+    <tr><td>角色间通信</td>      <td>Ray RPC + 临时 NCCL group</td>  <td>类似</td>           <td>同进程</td></tr>
+    <tr><td>多机扩展</td>        <td>Ray 集群</td>                    <td>Ray 集群</td>        <td>accelerate</td></tr>
+    <tr><td>故障恢复</td>        <td>手动重启训练</td>                <td>手动重启</td>        <td>—</td></tr>
+  </tbody>
+</table>
+
+<p>OpenRLHF 和 verl 在这个层面非常像（都是"controller 单进程 + worker Ray actor"），主要差别在<strong>具体的角色组织和训练后端选择</strong>。</p>
+
+<h2 class="section"><span class="secnum">5.11</span><code>RayActorGroup</code> 关键设计：<code>duplicate_actors</code></h2>
+
+<p><code>openrlhf/trainer/ray/launcher.py:202</code> 的 <code>RayActorGroup</code> 不是简单的 "N 个 actor 包一组"。它内部维护 <code>duplicate_actors = ring_attn_size × tensor_parallel_size</code> 的概念：</p>
+
+<table>
+  <thead><tr><th style="width:200px">概念</th><th>定义</th></tr></thead>
+  <tbody>
+    <tr><td><code>world_size</code></td>             <td>group 内总 actor 数 = nodes × gpus_per_node</td></tr>
+    <tr><td><code>duplicate_actors</code></td>       <td>每份数据要复制给多少个 actor</td></tr>
+    <tr><td><code>effective_actors</code></td>       <td>world_size / duplicate_actors，真正不同数据的 actor 数</td></tr>
+  </tbody>
+</table>
+
+<p>为什么需要 <code>duplicate_actors</code>？因为 ring attention（sequence parallel）和 tensor parallel 内部需要同一份数据 —— 一个 8 卡机如果开 <code>ring_attn_size=2, tp_size=2</code>，4 个 effective actor 各拿 1/4 batch，但每个 actor 内部又复制成 2×2 = 4 份去做 SP+TP 计算。</p>
+
+<h2 class="section"><span class="secnum">5.12</span>batched RPC：round-robin 数据分片</h2>
+
+<p><code>RayActorGroup.async_run_method_batch(method_name, **kwargs)</code>（launcher.py:319）是 OpenRLHF 把 Ray 用得跟"分布式数据加载器"差不多的关键 API：</p>
+
+<ol>
+  <li>把传入的 batch（如 prompts）切成 <code>effective_actors</code> 份；</li>
+  <li>用 <code>ray.put()</code> 一次性把切片放进 Ray object store（零拷贝传递）；</li>
+  <li>每个 actor 调 <code>method_name(chunk_i, **kwargs)</code>，相同 ring/TP 副本拿同一份 chunk；</li>
+  <li>返回 <code>list[ray.ObjectRef]</code>，调用方决定何时 <code>ray.get()</code>。</li>
+</ol>
+
+<p>对照 <code>async_run_method</code>（不带 batch）：所有 actor 拿完整 args，<strong>不切分</strong>，常用在 init / save 这类全局动作。区分这两个 method 是看懂 controller 代码的关键。</p>
+
+<h2 class="section"><span class="secnum">5.13</span>Ray Actor 三层基类</h2>
+
+<p>看 <code>launcher.py</code> 顶上能找到三层基类，每层多挂一点东西：</p>
+
+<table>
+  <thead><tr><th style="width:280px">基类</th><th>位置</th><th>挂了什么</th></tr></thead>
+  <tbody>
+    <tr><td><code>BaseDistributedActor</code></td>     <td>line 17</td>     <td>torch.distributed 环境变量（MASTER_ADDR/PORT, RANK, WORLD_SIZE）</td></tr>
+    <tr><td><code>BaseModelActor</code></td>           <td>line 54</td>     <td>load_model_from_pretrained / forward / batch execution</td></tr>
+    <tr><td><code>ReferenceModelActor</code></td>      <td>line 105</td>    <td>ref policy 路径，<code>@ray.remote(num_gpus=1)</code> 标记</td></tr>
+    <tr><td><code>RewardModelActor</code></td>          <td>line 158</td>    <td>reward 打分，<code>@ray.remote(num_gpus=1)</code> 标记</td></tr>
+    <tr><td><code>PolicyModelActor</code></td>          <td>ray/ppo_actor.py</td><td>policy 训练 + EMA + vLLM 权重同步</td></tr>
+    <tr><td><code>CriticModelActor</code></td>           <td>ray/ppo_critic.py</td><td>critic 训练 + ValueLoss</td></tr>
+  </tbody>
+</table>
+
+<p>"我想加一个新角色 worker" → 继承 <code>BaseModelActor</code> 加 <code>@ray.remote(num_gpus=1)</code>，封装到 <code>RayActorGroup(MyActor, ...)</code>。</p>
+
+<h2 class="section"><span class="secnum">5.14</span>这章带走的</h2>
+
+<ul>
+  <li>Ray 在 OpenRLHF 里负责<strong>异构进程编排 + GPU 资源调度 + 跨节点 RPC</strong>；</li>
+  <li>每个角色 = 一个 <code>RayActorGroup</code>，包 N 个 <code>BaseDistributedActor</code>；</li>
+  <li>同一 group 内训练通信走 NCCL；不同 group 通信走 Ray RPC + 临时 NCCL；</li>
+  <li>controller 是普通 Python 进程，遗忘了它就理解不了"算法主循环为什么看着像单机"；</li>
+  <li>遇到"训练 hang"先查 Ray Dashboard / <code>ray list actors</code>。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch04.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">核心概念：四个角色</div>
+  </a>
+  <a class="next" href="ch06.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">vLLM rollout 采样后端</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

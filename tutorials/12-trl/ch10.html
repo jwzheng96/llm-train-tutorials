@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 10 章 · vLLM 集成 · TRL</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">TRL</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 SFTTrainer</a></li>
+    <li><a data-num="04" href="ch04.html">三模型角色</a></li>
+    <li><a data-num="05" href="ch05.html">SFTTrainer 全字段</a></li>
+    <li><a data-num="06" href="ch06.html">DPO 与变体</a></li>
+    <li><a data-num="07" href="ch07.html">GRPOTrainer</a></li>
+    <li><a data-num="08" href="ch08.html">PPOTrainer</a></li>
+    <li><a data-num="09" href="ch09.html">RewardTrainer</a></li>
+    <li class="current"><a data-num="10" href="ch10.html">vLLM 集成</a></li>
+    <li><a data-num="11" href="ch11.html">调试与踩坑</a></li>
+    <li><a data-num="12" href="ch12.html">完整实战链路</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">TRL</a><span class="sep">›</span>第 10 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 10</div>
+  <h1>vLLM 集成：online sampling 加速</h1>
+  <div class="meta"><span>📌 commit <code>8221a9f</code></span><span>把 rollout 速度提 3-4×</span></div>
+</div>
+
+<p class="lead">PPO 和 GRPO 训练里，rollout（generate）通常占 50% 以上时间。TRL 2024 后期增加了对 vLLM 的原生支持，把 rollout 替换成 vLLM 的 PagedAttention + continuous batching 引擎。</p>
+
+<h2 class="section"><span class="secnum">10.1</span>为什么 generate 慢</h2>
+
+<p>HuggingFace 的 <code>generate</code> 在训练时跑：</p>
+
+<ul>
+  <li>每次只跑一个 batch、不能动态 batching；</li>
+  <li>KV cache 是连续大块，没法插入新请求；</li>
+  <li>没用 PagedAttention，KV 内存碎片化严重；</li>
+  <li>跟训练用同一张显卡，会被训练 op 抢资源。</li>
+</ul>
+
+<p>vLLM 全部解决：continuous batching、paged KV cache、专用 generator 进程。</p>
+
+<h2 class="section"><span class="secnum">10.2</span>两种集成模式</h2>
+
+<table>
+  <thead><tr><th>模式</th><th>vllm_mode</th><th>vLLM 在哪</th><th>适用</th></tr></thead>
+  <tbody>
+    <tr><td>Colocate</td><td>"colocate"</td><td>跟训练同一张卡（不同进程）</td><td>单机</td></tr>
+    <tr><td>Server</td><td>"server"</td><td>独立 GPU 跑 vLLM server</td><td>多机大模型</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">10.3</span>Colocate 模式</h2>
+
+<pre><code>cfg = GRPOConfig(
+    ...,
+    use_vllm=True,
+    vllm_mode="colocate",
+    vllm_gpu_memory_utilization=0.4,    # ★ vLLM 用多少显存
+    vllm_max_model_len=4096,
+    vllm_dtype="bfloat16",
+)</code></pre>
+
+<p>训练时 GPU 一部分给 vLLM、一部分给训练 op。每个 step 流程：</p>
+
+<ol>
+  <li>训练侧把当前 policy weight 同步给 vLLM；</li>
+  <li>vLLM 跑 rollout 拿 responses；</li>
+  <li>训练侧拿 responses 算 reward + update；</li>
+  <li>循环。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">10.4</span>Server 模式</h2>
+
+<p>vLLM 跑在独立机器 / GPU 上当 HTTP 服务，训练机通过网络请求 rollout。配 <code>vllm_mode="server"</code> 时：</p>
+
+<pre><code># 1) 先起 vLLM server（独立终端 / 节点）
+trl vllm-serve --model meta-llama/Llama-3-8B --tensor-parallel-size 2
+
+# 2) 训练侧
+cfg = GRPOConfig(
+    ...,
+    use_vllm=True,
+    vllm_mode="server",
+    vllm_server_host="10.0.0.5",
+    vllm_server_port=8000,
+)</code></pre>
+
+<p>优势：训练 GPU 全用来训，vLLM 专心 rollout，吞吐最大化。
+劣势：多了网络一跳；要管两套进程。</p>
+
+<h2 class="section"><span class="secnum">10.5</span>weight 同步：怎么把训练侧的最新 policy 推给 vLLM</h2>
+
+<p>这是集成的关键技术问题。TRL 实现：</p>
+
+<ul>
+  <li><strong>Colocate</strong>：通过 PyTorch 的 <code>send_weights_via_nccl</code> 把 weight tensor 共享给 vLLM 进程；</li>
+  <li><strong>Server</strong>：训练侧每 N step 调 <code>/update_weights</code> HTTP API，把 state_dict 发过去；vLLM server 内部做 <code>load_state_dict</code>。</li>
+</ul>
+
+<p>对应代码：<code>trl/extras/vllm_client.py</code> 和 <code>trl/scripts/vllm_serve.py</code>。</p>
+
+<h2 class="section"><span class="secnum">10.6</span>性能对比</h2>
+
+<p>Qwen2.5-7B、4 GPU、GRPO、G=8、max_completion=2K：</p>
+
+<table>
+  <thead><tr><th>配置</th><th>每 step rollout 时间</th><th>tokens/s</th></tr></thead>
+  <tbody>
+    <tr><td>HF generate（无 vLLM）</td><td>~42 s</td><td>~3.9k</td></tr>
+    <tr><td>vLLM colocate</td><td>~13 s</td><td>~12k</td></tr>
+    <tr><td>vLLM server（独立 2 GPU）</td><td>~7 s</td><td>~22k</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">10.7</span>调优技巧</h2>
+
+<table>
+  <thead><tr><th>问题</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>Colocate 模式 OOM</td><td>调小 <code>vllm_gpu_memory_utilization</code>（默认 0.3-0.4）</td></tr>
+    <tr><td>rollout 还是慢</td><td>开 <code>vllm_tensor_parallel_size=2/4</code> 用 TP</td></tr>
+    <tr><td>weight 同步慢</td><td>用 colocate 而非 server</td></tr>
+    <tr><td>server 模式连不上</td><td>开防火墙、检查 host/port；vLLM server 启动有 30s 准备时间</td></tr>
+    <tr><td>训练吞吐没上去</td><td>瓶颈可能在 update 而非 rollout，开 profile 验证</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">10.8</span>什么时候不用 vLLM</h2>
+
+<ul>
+  <li>小模型 (≤ 3B)，generate 已经很快；</li>
+  <li>极短 response (≤ 128 tokens)，开销主要在 prefill 不在 decode；</li>
+  <li>显存严重不够，vLLM 至少要 30% 显存给 KV cache；</li>
+  <li>Mac 等不支持 vLLM 的平台。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">10.9</span><code>VLLMClient</code>：trainer 怎么和 vLLM 说话</h2>
+
+<p>server / colocate 都通过 <code>trl/generation/vllm_client.py:58 VLLMClient</code> 这一层。它的方法约定如下：</p>
+
+<table>
+  <thead><tr><th style="width:300px">方法</th><th>作用</th></tr></thead>
+  <tbody>
+    <tr><td><code>VLLMClient(base_url="http://localhost:8000")</code></td>           <td>构造 HTTP 客户端，server 模式用</td></tr>
+    <tr><td><code>client.generate(prompts) → dict</code></td>                       <td>批量生成，返回 <code>{"prompt_ids", "completion_ids", "logprobs", "logprob_token_ids"}</code></td></tr>
+    <tr><td><code>client.init_communicator(device="cuda")</code></td>                <td>建 NCCL / XCCL 通信子，准备权重广播</td></tr>
+    <tr><td><code>client.update_model_params(model)</code></td>                       <td>把 trainer 当前 policy 权重广播到 vLLM workers</td></tr>
+  </tbody>
+</table>
+
+<p>"为什么需要 init_communicator？" —— vLLM workers 不会自己监听 trainer，需要 trainer 主动建一个 collective group 把权重 push 过去。</p>
+
+<h2 class="section"><span class="secnum">10.10</span>权重同步真实路径：PyNccl + StatelessProcessGroup</h2>
+
+<p><code>trl/scripts/vllm_serve.py:36–150</code> 里的 <code>WeightSyncWorkerExtension</code> 描述了 server 端怎么收权重：</p>
+
+<ol>
+  <li>启动时 vLLM workers 通过 <code>StatelessProcessGroup</code> 建一个临时 NCCL 通信组（不挂在 PyTorch DDP 上）；</li>
+  <li>Trainer 是这个 group 的 rank <code>world_size - 1</code>（最高 rank），<strong>专门负责广播</strong>；</li>
+  <li>每次需要同步，trainer 调 <code>broadcast(param)</code>，vLLM 各 worker <code>recv</code> 然后调 <code>model.load_weights([(name, weight)])</code> 注入；</li>
+  <li>整个过程<strong>零磁盘 IO</strong> + 零 HTTP body 数据（HTTP 只发"开始同步"信号）。</li>
+</ol>
+
+<p>这比"trainer save → vLLM load checkpoint"快几十倍——GRPO 每 step 一次同步，磁盘路径根本跑不动。</p>
+
+<h2 class="section"><span class="secnum">10.11</span>colocate 模式的"两段 CUDA_VISIBLE_DEVICES"</h2>
+
+<p>colocate 模式下训练和 vLLM 在同一进程内，但<strong>必须用不同的 GPU</strong>（vLLM 内部 worker fork 时会独占 device）。设法：</p>
+
+<pre><code># 8 卡机：前 4 卡给训练，后 4 卡给 vLLM colocate
+# 注意是同一个 CUDA_VISIBLE_DEVICES，但 vLLM 内部按 vllm_tensor_parallel_size 抢后面几张
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
+trl grpo \
+    --use_vllm true \
+    --vllm_mode colocate \
+    --vllm_gpu_memory_utilization 0.3 \
+    --vllm_tensor_parallel_size 4 \
+    --num_processes 4   # accelerate 只给训练用 0-3 卡</code></pre>
+
+<p>实战经验：<code>vllm_gpu_memory_utilization 0.3</code> 留 70% 显存给 vLLM 自己的 KV cache + weights；更小（0.2）容易 OOM，更大（0.5）训练 batch 撑不开。</p>
+
+<h2 class="section"><span class="secnum">10.12</span>哪些 trainer 支持 vLLM？</h2>
+
+<p>不是所有 trainer 都接了 vLLM。截至本书基线：</p>
+
+<table>
+  <thead><tr><th style="width:240px">支持 vLLM 的 trainer</th><th>位置</th></tr></thead>
+  <tbody>
+    <tr><td><code>GRPOTrainer</code> ⚡</td>            <td>trl/trainer/grpo_trainer.py（stable）</td></tr>
+    <tr><td><code>RLOOTrainer</code> ⚡</td>             <td>trl/trainer/rloo_trainer.py（stable）</td></tr>
+    <tr><td><code>OnlineDPOTrainer</code> ⚡</td>        <td>trl/experimental/online_dpo/</td></tr>
+    <tr><td><code>NashMDTrainer</code> ⚡</td>           <td>trl/experimental/nash_md/</td></tr>
+    <tr><td><code>XPOTrainer</code> ⚡</td>              <td>trl/experimental/xpo/</td></tr>
+  </tbody>
+</table>
+
+<p>"⚡" 是 TRL 官方文档自己的标记。<strong>所有 online 系（需要在训练中实时采样的）都接了 vLLM</strong>；DPO / KTO / ORPO / SFT / Reward 不需要。</p>
+
+<h2 class="section"><span class="secnum">10.13</span>这章你需要带走的</h2>
+<ul>
+  <li>RLHF 训练中 rollout 占大头，vLLM 把它从 ~40s 压到 ~10s；</li>
+  <li>单机用 <code>vllm_mode="colocate"</code>，多机用 server；</li>
+  <li>weight 同步是关键：colocate 用 NCCL，server 用 HTTP；</li>
+  <li>小模型 / 短 response 时 vLLM 收益小，不必强上。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch09.html"><div class="direction">← 上一章</div><div class="title">RewardTrainer</div></a>
+  <a class="next" href="ch11.html"><div class="direction">下一章 →</div><div class="title">调试与踩坑</div></a>
+</div>
+</main></div></body></html>

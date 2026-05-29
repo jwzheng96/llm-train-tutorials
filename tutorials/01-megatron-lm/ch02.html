@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 2 章 · 环境准备与安装 · Megatron-LM</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Megatron-LM</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li class="current"><a data-num="02" href="ch02.html">环境准备与安装</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：跑通最小可见的训练循环</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：rank / parallel state …</a></li>
+      <li><a data-num="05" href="ch05.html">配置系统：arguments.py 全字段拆解</a></li>
+      <li><a data-num="06" href="ch06.html">数据流水线：indexed dataset 与 mmap</a></li>
+      <li><a data-num="07" href="ch07.html">张量并行 TP 与列并行 / 行并行的实现</a></li>
+      <li><a data-num="08" href="ch08.html">流水线并行 PP 与 interleaved sche…</a></li>
+      <li><a data-num="09" href="ch09.html">序列并行 SP / 上下文并行 CP</a></li>
+      <li><a data-num="10" href="ch10.html">性能优化：fused kernel / flash-a…</a></li>
+      <li><a data-num="11" href="ch11.html">OOM、NCCL hang、loss spike 排查…</a></li>
+      <li><a data-num="12" href="ch12.html">Checkpoint：Megatron ↔ Huggi…</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：从 pretrain_gpt.py 顺藤摸瓜</a></li>
+      <li><a data-num="A" href="appendix-a.html">论文与延伸阅读</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">Megatron-LM</a>
+  <span class="sep">›</span>
+  第 2 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 02</div>
+  <h1>环境准备与安装</h1>
+  <div class="meta"><span>📌 本章命令均在 NVIDIA/Megatron-LM · commit 432d76b2b8bf 上验证（仓库自报版本号 0.15.0 ，见 README 顶部 badge）。Megatron 迭代很快，HEAD 与本文不一致时请先 cd repos/megatron-lm &amp;&amp; git checkout 432d76b2b8bf 切回基线。</span></div>
+</div>
+
+<h2>2.1 装之前要先承认的事</h2>
+<p>Megatron-LM 不是"装好就能跑"的工具，它对环境有非常具体的要求：</p>
+
+<ul>
+  <li><strong>必须是 NVIDIA GPU</strong>：仓库的 ReadMe 顶部就写了 "GPU-optimized library"。Apple Silicon、AMD GPU、CPU 都不能跑（更准确说能勉强 import，但训练性能毫无意义）。</li>
+  <li><strong>建议 CUDA ≥ 12.4 + PyTorch ≥ 2.4</strong>：仓库当前 commit 不再保留对老版本的官方测试。CI Dockerfile 在 <code>docker/Dockerfile.ci.lts</code> 和 <code>Dockerfile.ci.dev</code>。</li>
+  <li><strong>Python 3.10 即将被弃用</strong>：README 里有一条 News 写明 "Deprecating Python 3.10 support, the upcoming 0.17.0 release will require ≥ 3.12"。所以新装直接上 <strong>Python 3.12</strong>。</li>
+  <li><strong>fused kernel / apex / transformer-engine 是软依赖</strong>：装不上不会报错，但很多优化会 silently 关掉。</li>
+</ul>
+
+<h2>2.2 三条安装路线</h2>
+<p>仓库 README 给出的安装方式有三条，按"省心程度"由低到高：</p>
+
+<h3>路线 A：NGC 容器（NVIDIA 官方推荐，最省心）</h3>
+<p>NVIDIA 自己发的 PyTorch 容器里 CUDA、cuDNN、NCCL、apex、TransformerEngine 都已经装好了，进去 <code>pip install megatron-core</code> 就直接能用：</p>
+<pre><code>docker run --gpus all -it --rm \
+  -v $(pwd):/workspace \
+  nvcr.io/nvidia/pytorch:24.10-py3 bash
+
+# 进容器后
+pip install megatron-core</code></pre>
+<p>NGC 容器版本号要和你卡片的 CUDA 兼容（H100/A100 用 24.xx 系列没问题，老的 V100 可能要选更老 tag）。这是<strong>生产部署的标准做法</strong>。</p>
+
+<h3>路线 B：纯 pip / uv 安装（开发用）</h3>
+<p>仓库 README 推荐用 <code>uv</code>（比 pip 快很多）：</p>
+<pre><code># 装 uv（如果还没装）
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# 直接装 release 版
+uv pip install megatron-core
+
+# 或克隆 + editable 安装（要改 megatron 内部代码就走这条）
+git clone https://github.com/NVIDIA/Megatron-LM.git
+cd Megatron-LM
+uv pip install -e .</code></pre>
+
+<div class="callout warn">
+  <span class="label">注意</span>
+  README 原话："Building from source can use a lot of memory. If the build runs out of memory, limit parallel compilation jobs by setting <code>MAX_JOBS</code> (e.g. <code>MAX_JOBS=4 uv pip install -e .</code>)."<br>
+  <strong>编译时容易内存炸</strong>，机器内存 &lt; 32 GB 一定要带 <code>MAX_JOBS=4</code>，否则会被 OOM kill。
+</div>
+
+<h3>路线 C：从你已克隆的 <code>repos/megatron-lm</code> 装</h3>
+<p>本仓库已经在 <code>/Users/zjw/Documents/LLM/train/repos/megatron-lm/</code> 准备好了源码（commit <code>432d76b2b8bf</code>）。如果你只是想读源码、不打算训东西，<strong>不需要装任何东西</strong>——文件已经在那儿，可以直接 grep / 读。</p>
+<p>如果要真训练，路线选 A 或 B。</p>
+
+<h2>2.3 验证安装</h2>
+<p>不管走哪条路线，进 Python 跑这三行确认装好：</p>
+<pre><code>import megatron.core
+print(megatron.core.__version__)            # 应输出版本号
+from megatron.core import parallel_state    # 不能抛 ImportError
+from megatron.core.transformer.transformer_config import TransformerConfig
+print(TransformerConfig)                    # 不能抛 ImportError</code></pre>
+
+<p>任意一行报错都说明环境没准备好，重点查：</p>
+<ol>
+  <li>PyTorch 版本是否 ≥ 2.4：<code>python -c "import torch; print(torch.__version__)"</code></li>
+  <li>CUDA 是否可用：<code>python -c "import torch; print(torch.cuda.is_available(), torch.cuda.device_count())"</code></li>
+  <li>NCCL 是否在：<code>python -c "import torch; print(torch.cuda.nccl.version())"</code></li>
+</ol>
+
+<h2>2.4 可选但强烈建议的额外组件</h2>
+<p>这些不装能跑，装上能显著加速：</p>
+
+<table>
+  <thead>
+    <tr><th style="width:170px">组件</th><th>作用</th><th style="width:330px">安装</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><strong>TransformerEngine</strong></td><td>FP8 训练、fused attention、fused LayerNorm</td><td>NGC 容器自带；外部 <code>pip install transformer-engine[pytorch]</code></td></tr>
+    <tr><td><strong>Apex</strong></td>             <td>NVIDIA 的 fused optimizer / fused softmax</td>     <td>NGC 容器自带；外部要从源码装</td></tr>
+    <tr><td><strong>FlashAttention</strong></td>   <td>标准 flash-attn 替换 PyTorch SDPA</td>            <td><code>pip install flash-attn --no-build-isolation</code></td></tr>
+    <tr><td><strong>fused kernel</strong></td>     <td>仓库自带的 C++ kernel，第一次跑会自动 JIT 编译</td><td>不用装，但要确保 <code>nvcc</code> 可用</td></tr>
+  </tbody>
+</table>
+
+<div class="callout tip">
+  <span class="label">提示</span>
+  用 NGC 容器 = 上面这些全都不用管。
+</div>
+
+<h2>2.5 第一次跑出错怎么办</h2>
+<p>最常见的几种失败：</p>
+
+<table>
+  <thead>
+    <tr><th style="width:38px">#</th><th style="width:280px">报错 / 现象</th><th>解决思路</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>1</td><td><code>ImportError: cannot import name 'xxx' from 'megatron.core'</code></td><td>八成是 megatron-core 版本和教程/代码不一致。<code>pip show megatron-core</code> 看版本，对照 README 的 <code>CHANGELOG.md</code>。</td></tr>
+    <tr><td>2</td><td>NCCL hang / 卡在 <code>init_process_group</code></td><td>检查 <code>MASTER_ADDR</code>/<code>MASTER_PORT</code>/<code>WORLD_SIZE</code>/<code>RANK</code> 四个环境变量；防火墙 / 容器网络通常是真凶。</td></tr>
+    <tr><td>3</td><td><code>CUDA out of memory</code> 一启动就炸</td><td>不是你模型大，是 fused kernel JIT 编译占了显存。先 <code>export TORCH_CUDA_ARCH_LIST=8.0+PTX</code>（或你卡的 arch）限制编译范围。</td></tr>
+    <tr><td>4</td><td>MAX_JOBS 没设、机器卡死</td><td>看 <a href="#section_2_2">2.2 节</a> 的警告。</td></tr>
+  </tbody>
+</table>
+
+<p>完整调试手册留到第 11 章。</p>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch01.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">项目背景与定位</div>
+  </a>
+  <a class="next" href="ch03.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">快速上手：跑通最小可见的训练循环</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

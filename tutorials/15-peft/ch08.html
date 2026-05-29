@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 8 章 · IA³ 与其他低成本方法 · PEFT</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">PEFT</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与最小 LoRA 例子</a></li>
+      <li><a data-num="03" href="ch03.html">QLoRA 4bit 最小例子</a></li>
+      <li><a data-num="04" href="ch04.html">三大抽象</a></li>
+      <li><a data-num="05" href="ch05.html">LoRA 深挖</a></li>
+      <li><a data-num="06" href="ch06.html">QLoRA 深挖</a></li>
+      <li><a data-num="07" href="ch07.html">AdaLoRA / DoRA</a></li>
+      <li class="current"><a data-num="08" href="ch08.html">IA³ 与其他低成本方法</a></li>
+      <li><a data-num="09" href="ch09.html">Prompt / Prefix / P-Tuning</a></li>
+      <li><a data-num="10" href="ch10.html">多 adapter 高级用法</a></li>
+      <li><a data-num="11" href="ch11.html">调试与踩坑</a></li>
+      <li><a data-num="12" href="ch12.html">写一个新的 PEFT 方法</a></li>
+      <li><a data-num="13" href="ch13.html">源码走读路线图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">PEFT</a>
+  <span class="sep">›</span>
+  第 8 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 08</div>
+  <h1>IA³ 与其他低成本方法：VeRA / LoHa / LoKr / OFT / BOFT</h1>
+  <div class="meta">
+    <span>📌 commit <code>a106ff4c7061</code></span>
+    <span>当 LoRA 的 2dr 还嫌多时，能再小一个量级的方法</span>
+  </div>
+</div>
+
+<p class="lead">
+  LoRA 的参数已经够少了（约 0.5% base），但部分场景还想更小——多任务时每个任务挂一个、移动端推理减体积、
+  多 adapter 共存省 GPU 内存。本章讲一组比 LoRA 更"省"的方法。
+</p>
+
+<h2 class="section"><span class="secnum">8.1</span>IA³（最便宜的开关）</h2>
+
+<p>IA³（Infused Adapter by Inhibiting and Amplifying Inner Activations）只学三个向量缩放 attention 的 K / V / FFN：</p>
+
+<p>$$h_K = K \odot l_K,\;\; h_V = V \odot l_V,\;\; h_{FFN} = \text{FFN}(x) \odot l_{FFN}$$</p>
+
+<p>每个 $l$ 是 dim-sized vector，参数量极小：</p>
+
+<table>
+  <thead><tr><th>方法</th><th>典型 trainable%（7B 模型）</th><th>论文同名</th></tr></thead>
+  <tbody>
+    <tr><td>LoRA r=8</td>    <td>~0.10%</td>     <td>LoRA</td></tr>
+    <tr><td>LoRA r=16</td>   <td>~0.20%</td>     <td>LoRA</td></tr>
+    <tr><td>IA³</td>         <td><strong>~0.02%</strong></td>     <td>(IA)³</td></tr>
+    <tr><td>VeRA</td>        <td>~0.03%</td>     <td>VeRA</td></tr>
+  </tbody>
+</table>
+
+<h3>启用 IA³</h3>
+
+<pre><code>from peft import IA3Config, get_peft_model, TaskType
+
+cfg = IA3Config(
+    task_type=TaskType.CAUSAL_LM,
+    target_modules=["k_proj", "v_proj", "down_proj"],
+    feedforward_modules=["down_proj"],     # ★ 哪些是 FFN（用乘法门控）
+)
+model = get_peft_model(model, cfg)</code></pre>
+
+<p>实现：<code>src/peft/tuners/ia3/layer.py::IA3Layer</code>。forward 简化版：</p>
+
+<pre><code>def forward(self, x):
+    if self.is_feedforward:
+        # FFN：先经过 base，再乘 l
+        result = self.base_layer(x) * self.ia3_l.unsqueeze(0)
+    else:
+        # K / V：先乘 l，再走 base（这样能合并进 base weight）
+        x = x * self.ia3_l.unsqueeze(0)
+        result = self.base_layer(x)
+    return result</code></pre>
+
+<h3>IA³ 适用场景</h3>
+
+<ul>
+  <li><strong>多任务 / 多语言</strong>：每个语言挂一个 IA³ adapter（5 MB/个）；</li>
+  <li><strong>风格调整</strong>：客户专属语气、品牌口吻；</li>
+  <li><strong>移动端</strong>：100+ adapter 共存可行。</li>
+</ul>
+
+<p><strong>不适合</strong>：领域知识增强（容量太小学不到新信息）、数学/代码（需要参数空间大）。</p>
+
+<h2 class="section"><span class="secnum">8.2</span>VeRA：共享 A、B，只学缩放 vector</h2>
+
+<p>VeRA（Vector-based Random Adaptation）的洞察：LoRA 的 $A, B$ 矩阵其实没必要每层都不同，跨层<strong>共享一对随机冻结的 A, B</strong>，只学两个小 vector：</p>
+
+<p>$$\Delta W = \Lambda_b\, B\,\Lambda_d\, A,\quad \Lambda_b, \Lambda_d \;\text{是 diag vector}$$</p>
+
+<p>所有 layer 共享同一个 $A, B$（随机初始化后冻结），每层只有 $2d$ 个可训参数。</p>
+
+<pre><code>from peft import VeraConfig
+
+cfg = VeraConfig(
+    r=256,            # ★ 比 LoRA 大得多（共享所以可以）
+    target_modules=["q_proj", "v_proj"],
+    vera_dropout=0.0,
+    d_initial=0.1,    # Λ_d 初始化值
+)
+model = get_peft_model(model, cfg)</code></pre>
+
+<p>实现：<code>src/peft/tuners/vera/</code>。注意 VeRA 因为<strong>共享 A, B</strong>，<code>save_pretrained</code> 默认不保存 A, B（推理时按种子重生成）；如果需要可设 <code>save_projection=True</code>。</p>
+
+<h2 class="section"><span class="secnum">8.3</span>LoHa / LoKr：换分解形式</h2>
+
+<p>两者都是把 LoRA 的"加性低秩"换成更紧凑的形式：</p>
+
+<table>
+  <thead><tr><th>方法</th><th>$\Delta W$ 形式</th><th>参数量</th></tr></thead>
+  <tbody>
+    <tr><td>LoRA</td>    <td>$BA$（rank-r 矩阵）</td>                              <td>$2dr$</td></tr>
+    <tr><td>LoHa</td>    <td>$(B_1 A_1) \odot (B_2 A_2)$（Hadamard 乘）</td>      <td>$4dr$，但等效秩 $r^2$</td></tr>
+    <tr><td>LoKr</td>    <td>$B \otimes A$（Kronecker 积）</td>                   <td>$d_1 r + d_2 r$，等效维度 $d_1 d_2$</td></tr>
+  </tbody>
+</table>
+
+<p>LoHa 适合<strong>需要捕捉非线性交互</strong>的任务（如图像生成）；LoKr 适合<strong>权重矩阵能自然拆分为两个维度</strong>（如 attention 的 multi-head × head_dim）。SD/SDXL 微调（Stable Diffusion）的 lycoris 库就是 LoHa/LoKr 思路。</p>
+
+<h2 class="section"><span class="secnum">8.4</span>OFT / BOFT / HRA：正交家族</h2>
+
+<p>这一系列方法的思路完全不同：<strong>不加 $\Delta W$，而是用正交矩阵 $R$ 旋转 base weight</strong>：</p>
+
+<p>$$W' = R W_0,\;\; R^\top R = I$$</p>
+
+<p>正交保证训练前等价于 base、且不破坏 base 的"几何结构"。三种实现：</p>
+
+<table>
+  <thead><tr><th>方法</th><th>$R$ 怎么参数化</th><th>参数量</th></tr></thead>
+  <tbody>
+    <tr><td>OFT</td>     <td>块对角正交矩阵</td>                             <td>$d \cdot b / 2$（b 是块大小）</td></tr>
+    <tr><td>BOFT</td>    <td>蝶形分解：$R = R_1 R_2 \cdots R_K$</td>          <td>$d \log_2 d$</td></tr>
+    <tr><td>HRA</td>     <td>Householder 反射：$R = I - 2 v v^\top$（链式）</td><td>$kd$（k = 反射数）</td></tr>
+  </tbody>
+</table>
+
+<p>正交家族在<strong>视觉生成模型（Stable Diffusion）</strong>上效果好，原因是正交不破坏 base 学到的几何先验。NLP 上不如 LoRA。</p>
+
+<h2 class="section"><span class="secnum">8.5</span>各方法实测对照（GLUE 基线）</h2>
+
+<table>
+  <thead><tr><th>方法</th><th>trainable%</th><th>GLUE</th><th>典型适用</th></tr></thead>
+  <tbody>
+    <tr><td>全参 FT</td>      <td>100%</td>    <td>87.5</td>   <td>有钱有显存</td></tr>
+    <tr><td>LoRA</td>         <td>0.3%</td>    <td>86.4</td>   <td>通用</td></tr>
+    <tr><td>DoRA</td>         <td>0.3%</td>    <td>87.0</td>   <td>+1pp，慢 30%</td></tr>
+    <tr><td>AdaLoRA</td>      <td>0.3%</td>    <td>87.1</td>   <td>+1pp，慢 30%</td></tr>
+    <tr><td>IA³</td>          <td>0.02%</td>   <td>83.5</td>   <td>多 adapter / 风格调</td></tr>
+    <tr><td>VeRA</td>         <td>0.03%</td>   <td>84.1</td>   <td>共享 A,B 的 LoRA</td></tr>
+    <tr><td>OFT</td>          <td>0.5%</td>    <td>85.8</td>   <td>视觉生成</td></tr>
+  </tbody>
+</table>
+
+<p>NLP 的甜点是 LoRA / DoRA / AdaLoRA，IA³ / VeRA 是"我极度计较参数量"时的特例。</p>
+
+<h2 class="section"><span class="secnum">8.6</span>给方法做"二选一"的简化决策</h2>
+
+<table>
+  <thead><tr><th>你的需求</th><th>选</th></tr></thead>
+  <tbody>
+    <tr><td>第一次跑 / 不确定</td>                              <td>LoRA r=16, alpha=32</td></tr>
+    <tr><td>显存紧</td>                                          <td>QLoRA (LoRA + bnb 4bit)</td></tr>
+    <tr><td>想再多 1-2 pp</td>                                   <td>+ DoRA 或 AdaLoRA</td></tr>
+    <tr><td>多 adapter 共存（&gt;= 10 个）</td>                  <td>IA³ 或 VeRA</td></tr>
+    <tr><td>SD/SDXL 微调</td>                                    <td>LoHa / LoKr / OFT</td></tr>
+    <tr><td>论文实验对比 / 探索</td>                              <td>剩下的（VeRA / FourierFT / HRA…）</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">8.7</span>能不能多种方法一起上</h2>
+
+<p>同一个 base 上同时挂多种 tuner（如 LoRA + IA³）<strong>需要用 MixedModel</strong>。看 <code>src/peft/mixed_model.py</code>：</p>
+
+<pre><code>from peft import PeftMixedModel, LoraConfig, IA3Config
+
+model = PeftMixedModel(base_model, lora_cfg, adapter_name="lora_a")
+model.add_adapter("ia3_a", ia3_cfg)
+model.set_adapter(["lora_a", "ia3_a"])     # 两个一起激活</code></pre>
+
+<p>注意 MixedModel 不支持 save_pretrained 的统一接口，需要每个 adapter 分别保存。</p>
+
+<h2 class="section"><span class="secnum">8.8</span>近期 LoRA cousins 全表（2024–2026 新增）</h2>
+
+<p>本章前面提到 IA³ / VeRA / LoHa / LoKr / OFT。2024 以后还有大量新方法被并入 PEFT，全表覆盖这本书可能用得到的：</p>
+
+<table>
+  <thead><tr><th style="width:140px">方法</th><th>位置</th><th>核心数学</th><th>关键字段</th><th>typical 用</th></tr></thead>
+  <tbody>
+    <tr><td><code>BOFT</code></td>             <td><code>tuners/boft/</code></td>             <td>Butterfly 正交分解</td>                    <td><code>boft_block_size / boft_block_num</code></td>      <td>diffusion ControlNet</td></tr>
+    <tr><td><code>HRA</code></td>              <td><code>tuners/hra/</code></td>              <td>Householder 反射组合</td>                  <td><code>r</code>（偶数）/ <code>apply_GS</code></td>       <td>OFT 的稳定版</td></tr>
+    <tr><td><code>HIRA</code></td>             <td><code>tuners/hira/</code></td>             <td>Hadamard 高秩适配</td>                     <td><code>r</code></td>                                      <td>需要 expressive 但参数预算紧</td></tr>
+    <tr><td><code>FourierFT</code></td>         <td><code>tuners/fourierft/</code></td>        <td>DFT 频谱学习</td>                          <td><code>n_frequency / scaling</code></td>                  <td>极小参数（&lt; LoRA 10×）</td></tr>
+    <tr><td><code>WaveFT</code></td>            <td><code>tuners/waveft/</code></td>           <td>小波域</td>                                <td>—</td>                                                   <td>FourierFT 升级</td></tr>
+    <tr><td><code>ShiRA</code></td>             <td><code>tuners/shira/</code></td>            <td>Sparse High-Rank Adaptation</td>           <td><code>r / mask_type / mask_fn</code></td>                <td>稀疏高秩</td></tr>
+    <tr><td><code>RandLora</code></td>          <td><code>tuners/randlora/</code></td>         <td>共享稀疏随机基 + 对角缩放</td>              <td><code>r / sparse / very_sparse / randlora_alpha</code></td><td>VeRA 的稀疏版</td></tr>
+    <tr><td><code>DeLoRA</code></td>            <td><code>tuners/delora/</code></td>           <td>decorrelated LoRA</td>                     <td><code>r</code></td>                                      <td>解耦 A B 相关性</td></tr>
+    <tr><td><code>GraLoRA</code></td>           <td><code>tuners/gralora/</code></td>          <td>Gradient-Regularized LoRA</td>             <td>—</td>                                                   <td>梯度正则</td></tr>
+    <tr><td><code>C3A</code></td>               <td><code>tuners/c3a/</code></td>              <td>Channel-wise Circular Convolution</td>     <td><code>block_size</code></td>                             <td>分块循环卷积</td></tr>
+    <tr><td><code>Bone</code></td>              <td><code>tuners/bone/</code></td>             <td>Block Affine</td>                          <td>—</td>                                                   <td>block-diag 仿射变换</td></tr>
+    <tr><td><code>Poly</code></td>              <td><code>tuners/poly/</code></td>             <td>多技能路由（Polytropon）</td>                <td><code>r / n_tasks / n_skills / n_splits</code></td>      <td>多任务共享 + per-task router</td></tr>
+    <tr><td><code>Trainable Tokens</code></td>  <td><code>tuners/trainable_tokens/</code></td> <td>选择性 embedding 训练</td>                 <td><code>token_indices</code></td>                          <td>扩词表只训新 token</td></tr>
+    <tr><td><code>Cartridge</code></td>         <td><code>tuners/cartridge/</code></td>        <td>模块化 adapter 系统</td>                   <td>—</td>                                                   <td>多 adapter 路由（实验）</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">8.9</span>三类"极小参数"方法对比（VeRA / FourierFT / IA³）</h2>
+
+<p>这三类是<strong>"参数比 LoRA 还少 5-10×"</strong> 的代表，但路线完全不同：</p>
+
+<table>
+  <thead><tr><th style="width:120px">方法</th><th>共享什么</th><th>每层学什么</th><th>典型参数比例</th></tr></thead>
+  <tbody>
+    <tr><td><code>VeRA</code></td>          <td>全局随机 A、B 矩阵（fixed）</td>                  <td>per-layer 对角缩放 λ_b, λ_d</td>        <td>~0.05% 全模型</td></tr>
+    <tr><td><code>FourierFT</code></td>      <td>—</td>                                            <td>n_frequency 个频谱系数</td>              <td>LoRA 的 1/10–1/16</td></tr>
+    <tr><td><code>IA³</code></td>            <td>—</td>                                            <td>k_proj / v_proj / ffn 各一个缩放向量</td><td>~0.02%</td></tr>
+  </tbody>
+</table>
+
+<p>"什么时候选哪个？"</p>
+
+<ul>
+  <li>多 adapter / 风格切换 → <strong>IA³</strong>（参数太少效果有限但 cheap）；</li>
+  <li>需要 high expressivity 但参数预算紧 → <strong>VeRA</strong>（shared random basis 比 IA³ 表达力强）；</li>
+  <li>追求论文级最小参数 → <strong>FourierFT</strong>（频域稀疏，几千参数）。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">8.10</span><code>PromptTuningInit</code> / <code>MultitaskPromptTuningInit</code> 枚举</h2>
+
+<p>Prompt 系算法在 ch09 详细讲。本节先把<strong>初始化方式枚举</strong>放这里，方便选型时一并查：</p>
+
+<table>
+  <thead><tr><th style="width:240px">枚举</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>PromptTuningInit.TEXT</code></td>                              <td>从一段文字初始化虚拟 token；要求 <code>prompt_tuning_init_text</code> + <code>tokenizer_name_or_path</code></td></tr>
+    <tr><td><code>PromptTuningInit.SAMPLE_VOCAB</code></td>                      <td>从词表随机抽 token</td></tr>
+    <tr><td><code>PromptTuningInit.RANDOM</code></td>                            <td>纯随机 soft token（可能 off-manifold）</td></tr>
+    <tr><td><code>MultitaskPromptTuningInit.TEXT</code></td>                     <td>同上</td></tr>
+    <tr><td><code>MultitaskPromptTuningInit.AVERAGE_SOURCE_TASKS</code></td>     <td>用多个源任务 prompt 的均值</td></tr>
+    <tr><td><code>MultitaskPromptTuningInit.EXACT_SOURCE_TASK</code></td>        <td>复制某个具体源任务的 prompt（用 <code>prompt_tuning_init_task</code> 指定 task ID）</td></tr>
+    <tr><td><code>MultitaskPromptTuningInit.ONLY_SOURCE_SHARED</code></td>       <td>只用源任务共享的 embedding</td></tr>
+    <tr><td><code>MultitaskPromptTuningInit.RANDOM</code></td>                   <td>随机</td></tr>
+  </tbody>
+</table>
+
+<p>Multitask Prompt Tuning 的额外字段：<code>prompt_tuning_init_state_dict_path</code>（源 checkpoint）+ <code>prompt_tuning_init_task</code>（task ID）+ <code>num_ranks</code> + <code>num_tasks</code>。</p>
+
+<h2 class="section"><span class="secnum">8.11</span>这章你需要带走的</h2>
+
+<ul>
+  <li><strong>IA³</strong> 参数量 ~0.02%，适合多 adapter / 风格调整，不适合知识增强；</li>
+  <li><strong>VeRA</strong> 跨层共享 A, B 矩阵，只学缩放 vector；</li>
+  <li><strong>LoHa / LoKr</strong> 用 Hadamard / Kronecker 分解 ΔW，视觉生成常用；</li>
+  <li><strong>OFT / BOFT / HRA</strong> 是"正交旋转"派，不加 ΔW 而是 W' = R W₀；</li>
+  <li>NLP 95% 场景 LoRA / DoRA / AdaLoRA 够用，其他方法多是论文实验；</li>
+  <li>同时用多种方法要走 <code>PeftMixedModel</code>。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch07.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">AdaLoRA / DoRA</div>
+  </a>
+  <a class="next" href="ch09.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">Prompt / Prefix / P-Tuning</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

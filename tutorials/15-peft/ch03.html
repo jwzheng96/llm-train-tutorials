@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 3 章 · QLoRA 4bit 最小例子 · PEFT</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">PEFT</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与最小 LoRA 例子</a></li>
+      <li class="current"><a data-num="03" href="ch03.html">QLoRA 4bit 最小例子</a></li>
+      <li><a data-num="04" href="ch04.html">三大抽象</a></li>
+      <li><a data-num="05" href="ch05.html">LoRA 深挖</a></li>
+      <li><a data-num="06" href="ch06.html">QLoRA</a></li>
+      <li><a data-num="07" href="ch07.html">AdaLoRA / DoRA</a></li>
+      <li><a data-num="08" href="ch08.html">IA³ 与其他低成本方法</a></li>
+      <li><a data-num="09" href="ch09.html">Prompt / Prefix / P-Tuning</a></li>
+      <li><a data-num="10" href="ch10.html">多 adapter 高级用法</a></li>
+      <li><a data-num="11" href="ch11.html">调试与踩坑</a></li>
+      <li><a data-num="12" href="ch12.html">写一个新的 PEFT 方法</a></li>
+      <li><a data-num="13" href="ch13.html">源码走读路线图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">PEFT</a>
+  <span class="sep">›</span>
+  第 3 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 03</div>
+  <h1>QLoRA：在 24GB 卡上微调 7B</h1>
+  <div class="meta">
+    <span>📌 commit <code>a106ff4c7061</code></span>
+    <span>4bit 量化加载 + LoRA = 单卡训大模型</span>
+  </div>
+</div>
+
+<p class="lead">
+  QLoRA 是把 LoRA 从"省参数"扩展到"省显存"的关键一步——
+  base 模型以 4bit 量化加载（占 1/8 显存），只在 LoRA 上保留 bf16 梯度。
+  本章给一个能在 RTX 4090（24GB）上跑通的 Llama-7B 微调例子。
+</p>
+
+<h2 class="section"><span class="secnum">3.1</span>QLoRA 关键三件套</h2>
+
+<table>
+  <thead><tr><th>组件</th><th>角色</th><th>来源</th></tr></thead>
+  <tbody>
+    <tr><td>NF4 量化</td>        <td>把 base 权重压到 4bit（NormalFloat4，正态分布优化）</td><td>bitsandbytes</td></tr>
+    <tr><td>双重量化</td>         <td>对 quantization constants 再量化一次，省 0.4 bit/param</td><td>bitsandbytes</td></tr>
+    <tr><td>分页 optimizer</td>   <td>optimizer state 超时换到 CPU，应对 spike</td><td>bitsandbytes paged Adam</td></tr>
+  </tbody>
+</table>
+
+<p>显存占比对照（Llama-7B）：</p>
+
+<table>
+  <thead><tr><th>项</th><th>fp32</th><th>bf16</th><th>QLoRA (NF4)</th></tr></thead>
+  <tbody>
+    <tr><td>Base model 权重</td>    <td>28 GB</td>    <td>14 GB</td>   <td><strong>3.7 GB</strong></td></tr>
+    <tr><td>梯度</td>               <td>28 GB</td>    <td>14 GB</td>   <td>~30 MB（只有 LoRA）</td></tr>
+    <tr><td>Adam state</td>         <td>56 GB</td>    <td>—</td>       <td>~60 MB（只有 LoRA）</td></tr>
+    <tr><td>Activation</td>         <td>~8 GB</td>    <td>~8 GB</td>   <td>~8 GB</td></tr>
+    <tr><td><strong>总计</strong></td><td>OOM</td>    <td>OOM</td>     <td><strong>~14 GB</strong></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">3.2</span>装额外依赖</h2>
+
+<pre><code>pip install -U bitsandbytes accelerate
+# bitsandbytes 在 Linux + CUDA 11.7+ 上工作良好
+# macOS/Windows 用 bitsandbytes-foundation/bitsandbytes 的对应分支</code></pre>
+
+<p>验证：</p>
+
+<pre><code>python -c "import bitsandbytes as bnb; print(bnb.__version__)"</code></pre>
+
+<h2 class="section"><span class="secnum">3.3</span>最小代码（QLoRA + LoRA 训练）</h2>
+
+<pre><code>import torch
+from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training, TaskType
+from transformers import (AutoModelForCausalLM, AutoTokenizer,
+                          BitsAndBytesConfig, TrainingArguments, Trainer)
+from datasets import load_dataset
+
+MODEL = "meta-llama/Llama-2-7b-hf"
+
+# 1) 4bit 量化配置
+bnb_cfg = BitsAndBytesConfig(
+    load_in_4bit=True,
+    bnb_4bit_quant_type="nf4",          # ★ NormalFloat4
+    bnb_4bit_compute_dtype=torch.bfloat16,
+    bnb_4bit_use_double_quant=True,     # ★ 双重量化
+)
+
+model = AutoModelForCausalLM.from_pretrained(MODEL, quantization_config=bnb_cfg,
+                                             device_map="auto")
+tok = AutoTokenizer.from_pretrained(MODEL)
+tok.pad_token = tok.eos_token
+
+# 2) 给量化模型做训练前处理（很关键）
+model = prepare_model_for_kbit_training(model)
+
+# 3) LoRA
+peft_cfg = LoraConfig(
+    task_type=TaskType.CAUSAL_LM,
+    r=16, lora_alpha=32,
+    target_modules=["q_proj", "k_proj", "v_proj", "o_proj",
+                    "gate_proj", "up_proj", "down_proj"],
+    lora_dropout=0.05,
+)
+model = get_peft_model(model, peft_cfg)
+model.print_trainable_parameters()
+
+# 4) 数据
+ds = load_dataset("databricks/databricks-dolly-15k", split="train[:1000]")
+def to_text(x):
+    p = f"### Instruction\n{x['instruction']}\n\n### Response\n{x['response']}"
+    return tok(p, truncation=True, max_length=512)
+ds = ds.map(to_text, remove_columns=ds.column_names)
+
+# 5) 训
+args = TrainingArguments(
+    output_dir="./qlora_out",
+    per_device_train_batch_size=4,
+    gradient_accumulation_steps=4,
+    optim="paged_adamw_8bit",        # ★ 分页 8bit AdamW
+    learning_rate=2e-4,
+    num_train_epochs=1,
+    bf16=True,
+    logging_steps=10,
+    save_strategy="epoch",
+)
+Trainer(model=model, args=args, train_dataset=ds,
+        data_collator=lambda d: tok.pad(d, return_tensors="pt")).train()
+
+model.save_pretrained("./qlora_out/final")</code></pre>
+
+<h2 class="section"><span class="secnum">3.4</span>关键调用：prepare_model_for_kbit_training</h2>
+
+<p>这个函数在 <code>src/peft/utils/other.py</code> 实现，干 3 件事：</p>
+
+<ol>
+  <li>把所有非 4bit 的层（layernorm 等）<strong>升回 fp32</strong>——这些层数值范围小，fp32 才稳；</li>
+  <li>开 <code>gradient_checkpointing</code> 并把 input embedding 设为 <code>require_grad=True</code>（gradient checkpointing 需要至少一个输入参数有梯度）；</li>
+  <li>关闭 use_cache（与 gradient_checkpointing 不兼容）。</li>
+</ol>
+
+<p>不调用这个函数的话 backward 经常 NaN。<strong>QLoRA 必须调</strong>。</p>
+
+<h2 class="section"><span class="secnum">3.5</span>NF4 是什么</h2>
+
+<p>普通的 INT4 量化把范围 [-1, 1] 等分成 16 个 bin。对正态分布权重，这浪费了 bin。NF4 的 16 个分位点是用标准正态分布的<strong>分位数函数</strong>反推的：</p>
+
+<p>$$q_i = \text{quantile}\!\left(\tfrac{i+0.5}{16}\right),\;\; i=0,1,\ldots,15$$</p>
+
+<p>结果是每个 bin 在大概率密度区域更密、低密度区域更疏，重建误差比 INT4 小约 1.5×（原论文 Table 2）。</p>
+
+<h3>双重量化</h3>
+
+<p>NF4 量化时每个 block（默认 64 个元素）需要一个 fp32 的 absmax 缩放因子，存储成本 32/64 = 0.5 bit/param。双重量化把这些 absmax 自己再 8bit 量化一次，开销降到 0.125 bit/param——一台 7B 模型省 ~150 MB。</p>
+
+<h2 class="section"><span class="secnum">3.6</span>训练 + 推理性能</h2>
+
+<table>
+  <thead><tr><th>项</th><th>QLoRA</th><th>FP16 LoRA</th><th>全参微调</th></tr></thead>
+  <tbody>
+    <tr><td>显存（7B / RTX 4090）</td>   <td>~14 GB</td>   <td>~22 GB</td>   <td>OOM</td></tr>
+    <tr><td>训练速度 (tok/s)</td>        <td>~3,800</td>   <td>~5,400</td>   <td>—</td></tr>
+    <tr><td>推理速度 (tok/s)</td>        <td>~25 (4bit)</td><td>~50 (bf16)</td><td>~50</td></tr>
+    <tr><td>效果（MMLU 上）</td>          <td>~99% of LoRA</td><td>baseline</td><td>baseline + 0.5pp</td></tr>
+  </tbody>
+</table>
+
+<p>结论：QLoRA 显存省 35-40%，速度损失约 30%，效果损失 ≤ 1%。<strong>显存吃紧场景的首选</strong>。</p>
+
+<h2 class="section"><span class="secnum">3.7</span>QLoRA 与 fp4 / int8 的关系</h2>
+
+<table>
+  <thead><tr><th>方法</th><th>位宽</th><th>用法</th><th>典型场景</th></tr></thead>
+  <tbody>
+    <tr><td>QLoRA NF4</td>     <td>4bit</td>  <td><code>load_in_4bit + nf4</code></td>  <td>训练（推荐）</td></tr>
+    <tr><td>QLoRA FP4</td>     <td>4bit</td>  <td><code>load_in_4bit + fp4</code></td>  <td>稍快但效果次于 NF4</td></tr>
+    <tr><td>LLM.int8()</td>    <td>8bit</td>  <td><code>load_in_8bit</code></td>        <td>推理为主，训练也可以</td></tr>
+    <tr><td>HQQ / AWQ / GPTQ</td><td>2-4bit</td><td>独立量化工具</td>                  <td>推理</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">3.8</span>推理 / merge 的特殊处理</h2>
+
+<p>QLoRA 训完后 base 是 4bit 量化的，<strong>不能直接 <code>merge_and_unload</code></strong>（会拒绝）。两条路：</p>
+
+<ol>
+  <li><strong>保持 4bit base + 挂 LoRA</strong>：推理快、显存省；</li>
+  <li><strong>dequantize 回 bf16 再 merge</strong>：用 vLLM / TGI 部署：
+    <pre><code>base = AutoModelForCausalLM.from_pretrained(MODEL, torch_dtype=torch.bfloat16)
+model = PeftModel.from_pretrained(base, "./qlora_out/final")
+model = model.merge_and_unload()
+model.save_pretrained("./merged_bf16")</code></pre>
+  </li>
+</ol>
+
+<h2 class="section"><span class="secnum">3.9</span>QLoRA 在 PEFT 内的真实实现锚</h2>
+
+<p>"4bit base + LoRA"这个组合在 PEFT 里靠的是 <code>src/peft/tuners/lora/bnb.py</code>。两个真实的类：</p>
+
+<table>
+  <thead><tr><th style="width:200px">类</th><th>位置</th><th>负责</th></tr></thead>
+  <tbody>
+    <tr><td><code>Linear8bitLt</code></td>    <td><code>lora/bnb.py:35–100</code></td>     <td>包 <code>bnb.nn.Linear8bitLt</code>，加 LoRA 旁支；merge 时 <code>dequantize_bnb_weight()</code> + delta + 再量化</td></tr>
+    <tr><td><code>Linear4bit</code></td>      <td><code>lora/bnb.py:100+</code></td>       <td>包 <code>bnb.nn.Linear4bit</code>（NF4 / FP4）；同上 merge 路径</td></tr>
+  </tbody>
+</table>
+
+<p>触发：<code>LoraModel</code> 在扫描 <code>base.named_modules()</code> 时（<code>lora/model.py:51–61</code> 的 dispatch），检测到 base_layer 是 <code>bnb.nn.Linear8bitLt / Linear4bit</code> 就<strong>自动</strong>用上面这两个 LoRA wrapper 而不是普通 <code>LoraLinear</code>。<strong>用户不写任何 if-bnb 分支</strong>——这就是"<code>get_peft_model</code> 一行套上 QLoRA"的真相。</p>
+
+<h2 class="section"><span class="secnum">3.10</span>LoftQ 初始化：4bit base + LoRA 不掉精度</h2>
+
+<p>QLoRA 4bit base 直接初始化 LoRA 时，B = 0 → 一开始 forward 等价于 4bit base，<strong>数值已经掉精度</strong>。<a href="https://arxiv.org/abs/2310.08659">LoftQ</a>（2310.08659）的解法：用 SVD 把"4bit base 与 fp16 base 的差"近似分解成 LoRA 旁支，<strong>让 base + LoRA ≈ 原 fp16 base</strong>。</p>
+
+<p>在 PEFT 里启用：</p>
+
+<pre><code>from peft import LoraConfig, LoftQConfig
+
+cfg = LoraConfig(
+    r=16,
+    target_modules="all-linear",
+    init_lora_weights="loftq",                    # ★ 触发 LoftQ
+    loftq_config=LoftQConfig(loftq_bits=4),       # 量化位数
+)</code></pre>
+
+<p>真实路径（<code>utils/loftq_utils.py</code> 的 <code>loftq_init</code>）：</p>
+
+<ol>
+  <li>对每个目标层的 fp16 权重做 SVD：<code>U, S, V = svd(W)</code>；</li>
+  <li>把 top-r 截断当 LoRA 旁支：<code>A = sqrt(S[:r]) * V[:r]</code>，<code>B = U[:, :r] * sqrt(S[:r])</code>；</li>
+  <li>剩下的近似当作 base：把 fp16 base 量化到 4bit；</li>
+  <li>迭代多次（<code>loftq_iter</code>）让残差收敛。</li>
+</ol>
+
+<p>实测：LoftQ 让 4bit QLoRA 训完精度<strong>接近 fp16 LoRA</strong>，把 QLoRA 跟全精度 LoRA 之间的 gap 缩到 1% 以内（论文数字）。</p>
+
+<h2 class="section"><span class="secnum">3.11</span>这章你需要带走的</h2>
+
+<ul>
+  <li>QLoRA 三件套：<strong>NF4 量化 + 双重量化 + paged optimizer</strong>；</li>
+  <li>必须先调 <code>prepare_model_for_kbit_training(model)</code> 再 <code>get_peft_model</code>；</li>
+  <li>选 <code>nf4</code> 比 <code>fp4</code> 效果更好；compute_dtype 用 bf16；</li>
+  <li>训练时 base 是 4bit，<strong>不能 merge</strong>；要 merge 先 dequantize 回 bf16；</li>
+  <li>单 RTX 4090 跑 Llama-7B QLoRA 显存 ~14 GB，速度 ~3.8k tok/s。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch02.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">安装与最小 LoRA 例子</div>
+  </a>
+  <a class="next" href="ch04.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">三大抽象</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

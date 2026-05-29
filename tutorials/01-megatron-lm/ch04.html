@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 4 章 · 核心概念 · Megatron-LM</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({
+  startOnLoad: true,
+  theme: 'neutral',
+  themeVariables: {
+    fontFamily: '-apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", sans-serif',
+    fontSize: '14px',
+    primaryColor: '#fbfaf6',
+    primaryTextColor: '#2a2723',
+    primaryBorderColor: '#8b1538',
+    lineColor: '#4d4a44',
+    secondaryColor: '#f3f1e8',
+    tertiaryColor: '#e9e6d9',
+    background: '#fbfaf6',
+    mainBkg: '#fbfaf6',
+    secondBkg: '#f3f1e8',
+    tertiaryTextColor: '#2a2723',
+    nodeBorder: '#c2bea9',
+    clusterBkg: '#f6f4eb',
+    clusterBorder: '#d6d3c4',
+    titleColor: '#8b1538',
+    edgeLabelBackground: '#fbfaf6',
+    textColor: '#2a2723'
+  },
+  flowchart: { htmlLabels: true, curve: 'basis' }
+});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Megatron-LM</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">环境准备与安装</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：跑通最小可见的训练循环</a></li>
+      <li class="current"><a data-num="04" href="ch04.html">核心概念：rank / parallel state …</a></li>
+      <li><a data-num="05" href="ch05.html">配置系统：arguments.py 全字段拆解</a></li>
+      <li><a data-num="06" href="ch06.html">数据流水线：indexed dataset 与 mmap</a></li>
+      <li><a data-num="07" href="ch07.html">张量并行 TP 与列并行 / 行并行的实现</a></li>
+      <li><a data-num="08" href="ch08.html">流水线并行 PP 与 interleaved sche…</a></li>
+      <li><a data-num="09" href="ch09.html">序列并行 SP / 上下文并行 CP</a></li>
+      <li><a data-num="10" href="ch10.html">性能优化：fused kernel / flash-a…</a></li>
+      <li><a data-num="11" href="ch11.html">OOM、NCCL hang、loss spike 排查…</a></li>
+      <li><a data-num="12" href="ch12.html">Checkpoint：Megatron ↔ Huggi…</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：从 pretrain_gpt.py 顺藤摸瓜</a></li>
+      <li><a data-num="A" href="appendix-a.html">论文与延伸阅读</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">Megatron-LM</a>
+  <span class="sep">›</span>
+  第 4 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 04</div>
+  <h1>核心概念：rank / parallel state / micro-batch</h1>
+  <div class="meta"><span>📌 本章引用的所有源码路径与符号名均基于 NVIDIA/Megatron-LM · commit 432d76b2b8bf 。</span></div>
+</div>
+
+<p>阅读 Megatron 源码或调试它的训练任务，必须先把下面这一组"词汇表"内化掉。这一章不教你"怎么做"，而是给你一份<strong>字典</strong>，后续 5–10 章会反复用到它们。</p>
+
+<h2>4.1 rank 一族：global / dp / tp / pp / ep / cp</h2>
+<p>PyTorch 原生只有一个 rank（全局编号），Megatron 把它拆成了一组：</p>
+
+<table>
+  <thead>
+    <tr><th style="width:180px">名字</th><th style="width:280px">含义</th><th>从哪取</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><strong>global rank</strong></td>           <td>这张卡在整个集群里的编号，$0 \sim W{-}1$</td>                <td><code>torch.distributed.get_rank()</code></td></tr>
+    <tr><td><strong>data parallel rank</strong></td>    <td>在 DP group 内的位置</td>                                  <td><code>parallel_state.get_data_parallel_rank()</code></td></tr>
+    <tr><td><strong>tensor parallel rank</strong></td>  <td>在 TP group 内的位置</td>                                  <td><code>parallel_state.get_tensor_model_parallel_rank()</code></td></tr>
+    <tr><td><strong>pipeline parallel rank</strong></td><td>在 PP group 内的位置（即第几个 pipeline stage）</td>     <td><code>parallel_state.get_pipeline_model_parallel_rank()</code></td></tr>
+    <tr><td><strong>expert parallel rank</strong></td>  <td>在 MoE expert group 内的位置</td>                          <td><code>parallel_state.get_expert_model_parallel_rank()</code></td></tr>
+    <tr><td><strong>context parallel rank</strong></td> <td>在 CP group 内的位置（沿 sequence 维切分）</td>           <td><code>parallel_state.get_context_parallel_rank()</code></td></tr>
+  </tbody>
+</table>
+
+<div class="callout">
+  <span class="label">提示</span>
+  源码里有时会用别名 <code>mpu</code>（model parallel utility）—— 它是 <code>from megatron.core import mpu</code>，等价于 <code>parallel_state</code>。<code>pretrain_gpt.py</code> 顶部就 import 了 <code>mpu</code>。
+</div>
+
+<p><strong>为什么要拆这么细？</strong> 因为一张物理 GPU 同时属于多个 group：它既是某个 DP group 的一员（要做梯度 all-reduce），又是某个 TP group 的一员（要做参数 all-gather），还是某个 PP group 的一员（要把激活值传给下一个 stage）。每种 group 都有自己独立的通信拓扑，所以 rank 必须分别记。</p>
+
+<p>举个具体例子。8 卡机，配 $\mathrm{TP}=2,\;\mathrm{PP}=2,\;\mathrm{DP}=2$：</p>
+
+<div class="mermaid">
+flowchart LR
+  subgraph PP0 [pipeline stage 0]
+    subgraph DP00 [dp_rank=0]
+      R0(("R0<br/>tp=0"))
+      R1(("R1<br/>tp=1"))
+    end
+    subgraph DP01 [dp_rank=1]
+      R2(("R2<br/>tp=0"))
+      R3(("R3<br/>tp=1"))
+    end
+  end
+  subgraph PP1 [pipeline stage 1]
+    subgraph DP10 [dp_rank=0]
+      R4(("R4<br/>tp=0"))
+      R5(("R5<br/>tp=1"))
+    end
+    subgraph DP11 [dp_rank=1]
+      R6(("R6<br/>tp=0"))
+      R7(("R7<br/>tp=1"))
+    end
+  end
+  R0 -. all-reduce TP .- R1
+  R2 -. all-reduce TP .- R3
+  R4 -. all-reduce TP .- R5
+  R6 -. all-reduce TP .- R7
+  R0 ==> R4
+  R1 ==> R5
+  R2 ==> R6
+  R3 ==> R7
+</div>
+
+<ul>
+  <li>卡 R0：global rank=0, tp_rank=0, pp_rank=0, dp_rank=0</li>
+  <li>卡 R3：global rank=3, tp_rank=1, pp_rank=0, dp_rank=1</li>
+  <li>卡 R6：global rank=6, tp_rank=0, pp_rank=1, dp_rank=1</li>
+</ul>
+
+<p>掌握"一张卡同时持有多个身份"是后面读所有并行代码的前提。</p>
+
+<h2>4.2 parallel state：那个全局对象</h2>
+<p><code>megatron/core/parallel_state.py</code> 维护一组 module-level 全局变量，记录上面这些 group。初始化它的入口是：</p>
+<pre><code>parallel_state.initialize_model_parallel(
+    tensor_model_parallel_size=2,
+    pipeline_model_parallel_size=2,
+    # virtual_pipeline_model_parallel_size=None,
+    # context_parallel_size=1,
+    # expert_model_parallel_size=1,
+)</code></pre>
+
+<p>这一个调用之后，整个进程后续所有 <code>get_xxx_rank()</code>、<code>get_xxx_world_size()</code>、<code>get_xxx_group()</code> 才有意义。在你的最小例子 <code>examples/run_simple_mcore_train_loop.py</code> 里，<code>initialize_distributed()</code> 就在干这件事。</p>
+
+<div class="callout warn">
+  <span class="label">陷阱</span>
+  <code>parallel_state</code> 是<strong>进程级单例</strong>。一旦初始化，想换一套并行配置必须先 <code>parallel_state.destroy_model_parallel()</code>。在多次启动 / 测试场景容易出错。
+</div>
+
+<h2>4.3 micro-batch vs global-batch</h2>
+<p>Megatron 里"batch"有两层含义，记混就理解不了 PP：</p>
+
+<table>
+  <thead>
+    <tr><th style="width:180px">名字</th><th>含义</th><th style="width:240px">CLI flag</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><strong>micro batch</strong></td> <td>一次 forward 实际进 GPU 的样本数</td>          <td><code>--micro-batch-size</code></td></tr>
+    <tr><td><strong>global batch</strong></td><td>一次 optimizer step 累计的样本数</td>           <td><code>--global-batch-size</code></td></tr>
+  </tbody>
+</table>
+
+<p>三者关系（设 micro batch 为 $b$，micro batch 数为 $m$，数据并行度为 $d$）：</p>
+<p>$$B_\text{global} = b \times m \times d$$</p>
+
+<p><strong>关键变量 $m$（<code>num_micro_batches</code>）</strong>：一次 optimizer step 内塞进 pipeline 的小批次数量。它对 pipeline bubble 影响巨大——越大 bubble 占比越小，但单步显存越紧。</p>
+
+<p>$$\mathrm{Bubble\ Ratio} \approx \frac{\mathrm{PP}-1}{m + \mathrm{PP}-1}$$</p>
+
+<p>典型例子（175B 配置）：<code>--global-batch-size 1536</code>，<code>--micro-batch-size 1</code>，$\mathrm{DP}=12$ →</p>
+<p>$$m = \frac{1536}{1 \times 12} = 128$$</p>
+
+<p>记忆口诀：<strong>micro 是显存维度，global 是收敛维度，二者通过 pipeline depth × DP 联系起来</strong>。</p>
+
+<h2>4.4 sequence_length / context_parallel / virtual pipeline</h2>
+<p>这些是稍后才会用到、但概念要早知道的：</p>
+
+<table>
+  <thead>
+    <tr><th style="width:240px">名字</th><th>定义</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>--seq-length</code></td>                            <td>训练时每条样本的固定 token 长度。Megatron 默认要求所有样本同长，靠 padding / packing 实现。</td></tr>
+    <tr><td><code>context_parallel_size</code>（CP）</td>              <td>沿 sequence 维度切分。用于长文本（32K / 128K / 1M）训练，避免一张卡装不下 attention 矩阵。CP=4 表示一条 64K 序列被切成 4 份，每张卡处理 16K，attention 跨卡做 ring。</td></tr>
+    <tr><td><code>virtual_pipeline_model_parallel_size</code>（interleaved PP）</td><td>在物理 PP 之上再做一层"虚拟切分"，让每张卡持有多个不连续的 transformer layer，减少 pipeline bubble。</td></tr>
+  </tbody>
+</table>
+
+<p>第 8、9 章会详细讲，这里只要知道这些词在说什么维度即可。</p>
+
+<h2>4.5 model providers 和 forward step：你需要传给框架的两个函数</h2>
+<p>Megatron 的训练入口本质上是一个泛型循环，它要求你提供两件东西：</p>
+
+<ol>
+  <li><strong><code>model_provider(pre_process, post_process)</code></strong>：告诉框架"给定这个 stage 上应不应该有 embedding 和 output layer，请构造对应 module"。<code>pretrain_gpt.py</code> 里这个函数在 <code>gpt_builders.gpt_builder()</code> 里实现。</li>
+  <li><strong><code>forward_step(data_iterator, model) -&gt; (output, loss_func)</code></strong>：定义"拿一份 micro batch 跑一次 forward 应该做什么、loss 怎么算"。<code>examples/run_simple_mcore_train_loop.py</code> 第 ~140 行附近就是教科书式范本。</li>
+</ol>
+
+<p>框架自身（<code>pretrain_gpt.py</code> 的 main 函数）只负责调度、optimizer step、checkpoint。<strong>算法可变的部分（模型 / 数据 / loss）通过这两个 callback 注入</strong>。这种"框架 + 用户回调"的关系一旦内化，后面读源码就知道每个文件的角色。</p>
+
+<h2>4.6 dataset config：BlendedMegatronDatasetBuilder 与 mock</h2>
+<p>预训练的 dataset 抽象比微调复杂：</p>
+<pre><code>from megatron.core.datasets.blended_megatron_dataset_builder import BlendedMegatronDatasetBuilder
+from megatron.core.datasets.gpt_dataset import GPTDatasetConfig, MockGPTDataset
+
+config = GPTDatasetConfig(
+    random_seed=0,
+    sequence_length=2048,
+    reset_position_ids=False,
+    reset_attention_mask=False,
+    eod_mask_loss=False,
+    tokenizer=...,
+    ...
+)
+train_ds, val_ds, test_ds = BlendedMegatronDatasetBuilder(
+    GPTDataset,                         # 或 MockGPTDataset 走假数据
+    [train_samples, val_samples, test_samples],
+    is_built_on_this_rank=lambda: True,
+    config=config,
+).build()</code></pre>
+
+<table>
+  <thead>
+    <tr><th style="width:280px">类</th><th>角色</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>BlendedMegatronDatasetBuilder</code></td><td>"按权重混合多个数据源"的工厂</td></tr>
+    <tr><td><code>GPTDatasetConfig</code></td>             <td>控制 padding、attention mask、文档分隔</td></tr>
+    <tr><td><code>MockGPTDataset</code></td>               <td>测试用的随机数据源</td></tr>
+  </tbody>
+</table>
+
+<p>第 6 章讲得更细，这里先认识它们的名字。</p>
+
+<h2>4.7 一张图把这章串起来</h2>
+
+<div class="mermaid">
+flowchart TB
+  S["torchrun 启动 N 个进程"] --> A["① parallel_state.<br/>initialize_model_parallel(TP, PP, ...)"]
+  A --> B["② 拿到 tp_rank, pp_rank,<br/>dp_rank, cp_rank, ep_rank"]
+  B --> C["③ TransformerConfig 描述模型"]
+  C --> D["④ model_provider() 在<br/>每个 stage 构造对应部分"]
+  B --> E["⑤ BlendedMegatronDatasetBuilder<br/>准备数据"]
+  D --> F["⑥ 训练循环:<br/>forward_backward_func(<br/>forward_step, data, model,<br/>num_micro_batches)"]
+  E --> F
+  F --> G["optimizer.step()"]
+  G --> H{"达到 max_steps?"}
+  H -- 否 --> F
+  H -- 是 --> I["save_distributed_checkpoint()"]
+</div>
+
+<p>后面所有章节都在拆这个流程里的某一格。</p>
+
+<h2>4.8 TransformerConfig 字段分类速览</h2>
+
+<p>第 5 章会讲 CLI；这里看一下<strong>底层 dataclass</strong>。<code>megatron/core/transformer/transformer_config.py:52</code> 起的 <code>TransformerConfig</code> 有 <strong>208 个字段</strong>，分八类：</p>
+
+<table>
+  <thead><tr><th style="width:160px">类别</th><th>代表字段</th></tr></thead>
+  <tbody>
+    <tr><td>架构</td>           <td><code>num_layers / hidden_size / num_attention_heads / ffn_hidden_size / kv_channels</code></td></tr>
+    <tr><td>注意力</td>          <td><code>attention_dropout / num_query_groups (GQA) / attention_backend</code></td></tr>
+    <tr><td>MLA（新）</td>       <td><code>multi_latent_attention / kv_lora_rank / qk_nope_head_dim / qk_rope_head_dim</code></td></tr>
+    <tr><td>归一 / 激活</td>     <td><code>normalization (RMSNorm/LayerNorm) / activation_func / gated_linear_unit</code></td></tr>
+    <tr><td>并行</td>             <td><code>tensor_model_parallel_size / pipeline_model_parallel_size / context_parallel_size / expert_model_parallel_size</code></td></tr>
+    <tr><td>精度</td>             <td><code>fp16 / bf16 / fp8_recipe / params_dtype</code></td></tr>
+    <tr><td>MoE</td>              <td><code>num_moe_experts / moe_router_topk / moe_token_dispatcher_type / moe_aux_loss_coeff</code></td></tr>
+    <tr><td>2025+ 新</td>        <td><code>mtp_num_layers / use_packed_sequences / heterogeneous_mode / use_context_parallel</code></td></tr>
+  </tbody>
+</table>
+
+<p>查字段最快：<code>grep -n "^    [a-z_]*:" megatron/core/transformer/transformer_config.py</code>。CLI flag 对应字段名通常 dash → underscore（<code>--num-layers</code> ↔ <code>num_layers</code>）。</p>
+
+<h2>4.9 ParallelState 全表：12 种并行维度</h2>
+
+<p><code>megatron/core/parallel_state.py</code>（1790 行）提供 53 个 <code>get_*_world_size / get_*_rank</code> 函数，覆盖如下并行维度：</p>
+
+<table>
+  <thead><tr><th style="width:140px">维度</th><th>简称</th><th>典型 group 函数</th></tr></thead>
+  <tbody>
+    <tr><td>Tensor Parallel</td>        <td>TP</td>   <td><code>get_tensor_model_parallel_group()</code></td></tr>
+    <tr><td>Pipeline Parallel</td>      <td>PP</td>   <td><code>get_pipeline_model_parallel_group()</code></td></tr>
+    <tr><td>Data Parallel</td>          <td>DP</td>   <td><code>get_data_parallel_group()</code></td></tr>
+    <tr><td>Virtual Pipeline</td>       <td>VP</td>   <td><code>get_virtual_pipeline_model_parallel_rank()</code></td></tr>
+    <tr><td>Context Parallel</td>       <td>CP</td>   <td><code>get_context_parallel_group()</code> (line 1503)</td></tr>
+    <tr><td>Expert Parallel</td>        <td>EP</td>   <td><code>get_expert_model_parallel_group()</code></td></tr>
+    <tr><td>Expert Data Parallel</td>   <td>ExpDP</td><td><code>get_expert_data_parallel_group()</code></td></tr>
+    <tr><td>Tensor & Expert Parallel</td><td>TP×EP</td><td><code>get_tensor_and_expert_parallel_group()</code></td></tr>
+    <tr><td>Hybrid DP × CP</td>          <td>—</td>    <td><code>get_hybrid_data_context_parallel_groups()</code> (line 1526)</td></tr>
+    <tr><td>Embedding（PP 头尾两 stage）</td><td>—</td><td><code>get_embedding_group()</code></td></tr>
+    <tr><td>Pos Embedding</td>           <td>—</td>    <td><code>get_position_embedding_group()</code></td></tr>
+    <tr><td>Inter-Partial DP（DistOpt）</td><td>—</td> <td><code>get_data_parallel_group_gloo()</code></td></tr>
+  </tbody>
+</table>
+
+<p>初始化入口：<code>parallel_state.initialize_model_parallel(tp, pp, vp, cp, ep, ...)</code>，按笛卡尔积生成所有 group 并存到 module-global 变量里。<strong>所有并行的"分卡逻辑"都从这一个函数出发</strong>。</p>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch03.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">快速上手：跑通最小可见的训练循环</div>
+  </a>
+  <a class="next" href="ch05.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">配置系统：arguments.py 全字段拆解</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 9 章 · 算法 PPO / GRPO / DAPO · verl</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">verl</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：单机 GRPO 例子</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：Controller / WorkerGro…</a></li>
+      <li><a data-num="05" href="ch05.html">HybridFlow 架构详解</a></li>
+      <li><a data-num="06" href="ch06.html">训练后端：FSDP / Megatron 两条路</a></li>
+      <li><a data-num="07" href="ch07.html">采样后端：vLLM / SGLang / Tensor…</a></li>
+      <li><a data-num="08" href="ch08.html">配置系统：Hydra YAML</a></li>
+      <li class="current"><a data-num="09" href="ch09.html">算法：PPO / GRPO / DAPO 及变体</a></li>
+      <li><a data-num="10" href="ch10.html">自定义算法与 reward</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与性能调优</a></li>
+      <li><a data-num="12" href="ch12.html">案例：长思考链 GRPO（R1 风格）</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：调用栈与文件地图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">verl</a>
+  <span class="sep">›</span>
+  第 9 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 09</div>
+  <h1>算法：PPO / GRPO / DAPO 及变体</h1>
+  <div class="meta"><span>📌 源码引用基于 verl/trainer/ppo/core_algos.py 、 examples/&lt;algo&gt;_trainer/ · commit 9c38b8bb1876 。</span></div>
+</div>
+
+<h2>9.1 verl 算法谱系</h2>
+
+<p>verl 把所有 PPO 家族算法通过 <strong>不同的 <code>algorithm.adv_estimator</code> + 不同的 loss</strong> 实现。<code>examples/</code> 下每个 trainer 都对应一种算法：</p>
+
+<table>
+  <thead><tr><th style="width:200px">examples 目录</th><th>算法</th><th>关键 override</th></tr></thead>
+  <tbody>
+    <tr><td><code>ppo_trainer/</code></td>                  <td>经典 PPO</td>            <td><code>adv_estimator=gae</code></td></tr>
+    <tr><td><code>grpo_trainer/</code></td>                 <td>GRPO（DeepSeek-R1 同款）</td><td><code>adv_estimator=grpo</code></td></tr>
+    <tr><td><code>dppo_trainer/</code></td>                  <td>Decoupled PPO</td>       <td><code>adv_estimator=gae</code> + decouple</td></tr>
+    <tr><td><code>gdpo_trainer/</code></td>                  <td>GDPO</td>                <td>—</td></tr>
+    <tr><td><code>gmpo_trainer/</code></td>                  <td>GMPO</td>                <td>—</td></tr>
+    <tr><td><code>gspo_trainer/</code></td>                  <td>GSPO (group sequence PO)</td><td>—</td></tr>
+    <tr><td><code>gpg_trainer/</code></td>                   <td>Group Policy Gradient</td><td>—</td></tr>
+    <tr><td><code>reinforce_plus_plus_trainer/</code></td>   <td>REINFORCE++</td>         <td><code>adv_estimator=reinforce_plus_plus</code></td></tr>
+    <tr><td><code>rloo_trainer/</code></td>                  <td>RLOO（leave-one-out）</td><td><code>adv_estimator=rloo</code></td></tr>
+    <tr><td><code>remax_trainer/</code></td>                 <td>ReMax</td>               <td>—</td></tr>
+    <tr><td><code>cispo_trainer/</code></td>                  <td>CISPO</td>               <td>—</td></tr>
+    <tr><td><code>sapo_trainer/</code></td>                  <td>SAPO</td>                <td>—</td></tr>
+    <tr><td><code>otb_trainer/</code></td>                   <td>OTB</td>                 <td>—</td></tr>
+    <tr><td><code>mtp_trainer/</code></td>                   <td>Multi-Token Prediction</td><td>—</td></tr>
+  </tbody>
+</table>
+
+<p>看着多，<strong>本质都是 PPO 的变体</strong>，区别在 advantage 估计、KL 项、ratio 计算这三件事上。</p>
+
+<h2>9.2 PPO（最经典）</h2>
+
+<p>$$
+\mathcal{L}_\text{PPO}(\theta) = -\mathbb{E}_t\!\left[\min\!\big(\rho_t \hat A_t,\;\mathrm{clip}(\rho_t,\,1{-}\epsilon,\,1{+}\epsilon)\hat A_t\big)\right] - c_v \mathcal{L}_v + c_e \mathcal{H}[\pi_\theta]
+$$</p>
+
+<ul>
+  <li>$\rho_t = \pi_\theta(a_t|s_t) / \pi_{\theta_\text{old}}(a_t|s_t)$ —— importance ratio；</li>
+  <li>$\hat A_t$ —— 由 critic 给的 GAE advantage；</li>
+  <li>$\epsilon$ —— clip 阈值，对应 <code>actor.clip_ratio</code>，默认 0.2。</li>
+</ul>
+
+<p>verl 中 PPO 启动：</p>
+
+<pre><code>algorithm.adv_estimator=gae \
+algorithm.gamma=1.0 \
+algorithm.lam=0.95 \
+critic.optim.lr=1e-5</code></pre>
+
+<h2>9.3 GRPO（DeepSeek-R1 同款）</h2>
+
+<p>GRPO 的招牌操作：<strong>用同一 prompt 采样 $G$ 个 response，组内归一化做 advantage</strong>。不再需要 critic。</p>
+
+<p>$$
+\hat A_i = \frac{r_i - \mathrm{mean}(\{r_j\}_{j=1}^G)}{\mathrm{std}(\{r_j\}_{j=1}^G)}
+$$</p>
+
+<p>$$
+\mathcal{L}_\text{GRPO}(\theta) = -\mathbb{E}\!\left[\tfrac{1}{G}\sum_{i=1}^G \min\!\big(\rho_i \hat A_i,\;\mathrm{clip}(\rho_i, 1{-}\epsilon, 1{+}\epsilon)\hat A_i\big)\right] - \beta\,\mathrm{KL}(\pi_\theta \| \pi_\text{ref})
+$$</p>
+
+<p>关键配置：</p>
+
+<pre><code>algorithm.adv_estimator=grpo
+algorithm.norm_adv_by_std_in_grpo=true     # 启用 std 归一
+algorithm.use_kl_in_reward=false            # KL 走 loss，不走 reward
+actor_rollout_ref.actor.use_kl_loss=true
+actor_rollout_ref.actor.kl_loss_coef=0.001
+actor_rollout_ref.rollout.n=5               # 每 prompt 采样 5 个</code></pre>
+
+<h2>9.4 DAPO（高效 R1 风格）</h2>
+
+<p>DAPO 是 ByteDance 提出的 GRPO 升级版，主要改动：</p>
+
+<ol>
+  <li><strong>动态采样</strong>：动态判断每个 prompt 需要多少 response；</li>
+  <li><strong>clip-higher</strong>：clip 上下界非对称，缓解 entropy collapse；</li>
+  <li><strong>token-level loss</strong>：对长 sequence 的每 token 单独算 loss，避免长 response 主导梯度。</li>
+</ol>
+
+<p>verl 通过 GRPO + 特殊参数实现 DAPO 风格：</p>
+
+<pre><code>algorithm.adv_estimator=grpo
+algorithm.use_dapo_clip_higher=true
+algorithm.clip_ratio_low=0.2
+algorithm.clip_ratio_high=0.28
+algorithm.use_token_level_loss=true</code></pre>
+
+<p>具体 recipe 在子仓 <a href="https://github.com/verl-project/verl-recipe">verl-recipe</a> 的 <code>dapo/</code> 目录。</p>
+
+<h2>9.5 REINFORCE++</h2>
+
+<p>简化版无 critic 算法：</p>
+
+<p>$$
+\hat A_t = r - \tau \cdot \mathrm{normalize}(r)
+$$</p>
+
+<p>等同于"reward 归一化 + REINFORCE 梯度"。优点：实现极简、显存最省。缺点：方差大，需要更多样本。</p>
+
+<pre><code>algorithm.adv_estimator=reinforce_plus_plus</code></pre>
+
+<h2>9.6 RLOO（Leave-One-Out）</h2>
+
+<p>RLOO 给同一 prompt 采 $G$ 个 response，每个 response 的 advantage = 自己的 reward 减<strong>其他 $G-1$ 个的平均</strong>：</p>
+
+<p>$$
+\hat A_i = r_i - \frac{1}{G-1}\sum_{j\neq i} r_j
+$$</p>
+
+<p>$$\Leftrightarrow\; \hat A_i = \frac{G}{G-1}\big(r_i - \bar r\big)$$</p>
+
+<p>与 GRPO 区别：不做 std 归一。更稳定但 sample efficiency 略低。</p>
+
+<pre><code>algorithm.adv_estimator=rloo
+actor_rollout_ref.rollout.n=4</code></pre>
+
+<h2>9.7 KL 项的三种放法</h2>
+
+<table>
+  <thead><tr><th style="width:230px">配置</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>algorithm.use_kl_in_reward=true</code></td><td>把 $-\beta\,\mathrm{KL}$ 加到 reward 上（OpenAI 经典）</td></tr>
+    <tr><td><code>actor.use_kl_loss=true</code></td>          <td>把 KL 作为 loss 的额外项</td></tr>
+    <tr><td>两个都 false</td>                                  <td>不做 KL 约束（仅 clip 限制策略漂移）</td></tr>
+  </tbody>
+</table>
+
+<p>GRPO / DAPO 默认走第二种（KL 进 loss），更稳。</p>
+
+<h2>9.8 KL 估计的几种方式</h2>
+
+<p>实际计算 $\mathrm{KL}(\pi_\theta \| \pi_\text{ref})$ 在 token level，verl 提供：</p>
+
+<table>
+  <thead><tr><th><code>algorithm.kl_penalty</code></th><th>公式</th><th>特点</th></tr></thead>
+  <tbody>
+    <tr><td><code>kl</code></td>             <td>$\log\pi_\theta - \log\pi_\text{ref}$</td>                                     <td>无偏但方差大</td></tr>
+    <tr><td><code>abs</code></td>            <td>$|\log\pi_\theta - \log\pi_\text{ref}|$</td>                                  <td>稳定但有偏</td></tr>
+    <tr><td><code>mse</code></td>            <td>$\tfrac{1}{2}(\log\pi_\theta - \log\pi_\text{ref})^2$</td>                    <td>常用</td></tr>
+    <tr><td><code>low_var_kl</code></td>     <td>$r - \log r - 1,\; r = \pi_\text{ref}/\pi_\theta$</td>                          <td>无偏 + 低方差（推荐）</td></tr>
+    <tr><td><code>full</code></td>           <td>所有词表上的 KL（不需要采样）</td>                                              <td>精确但贵</td></tr>
+  </tbody>
+</table>
+
+<p>推荐 <code>low_var_kl</code>，这是 John Schulman 博客提出的<strong>无偏低方差估计</strong>。</p>
+
+<h2>9.9 选哪个算法</h2>
+
+<table>
+  <thead><tr><th style="width:300px">业务诉求</th><th>推荐</th></tr></thead>
+  <tbody>
+    <tr><td>"我有可信打分（编译通过 / 单测 / GSM8K 答案）"</td><td>GRPO</td></tr>
+    <tr><td>"我训长思考链 R1 风格"</td>                          <td>GRPO + DAPO 改进</td></tr>
+    <tr><td>"我已有 reward model + 偏好数据"</td>               <td>经典 PPO</td></tr>
+    <tr><td>"显存极紧 / 不想训 critic"</td>                       <td>REINFORCE++ 或 RLOO</td></tr>
+    <tr><td>"想要最 SOTA 的算法"</td>                              <td>看 verl-recipe 的最新 recipe</td></tr>
+    <tr><td>"想做学术对比"</td>                                    <td>跑 GRPO / RLOO / REINFORCE++ 各一遍</td></tr>
+  </tbody>
+</table>
+
+<h2>9.10 多种算法在同一 verl 入口下的切换</h2>
+
+<p>四种算法的切换：</p>
+
+<pre><code># PPO
+algorithm.adv_estimator=gae
+
+# GRPO
+algorithm.adv_estimator=grpo
+actor_rollout_ref.rollout.n=8
+
+# RLOO
+algorithm.adv_estimator=rloo
+actor_rollout_ref.rollout.n=4
+
+# REINFORCE++
+algorithm.adv_estimator=reinforce_plus_plus</code></pre>
+
+<p>verl 在 <code>core_algos.py</code> 里把 advantage 估计抽成一个 dispatch 函数，<strong>新增算法只要加一个 case</strong>。</p>
+
+<h2>9.11 完整的 <code>AdvantageEstimator</code> 枚举</h2>
+
+<p><code>verl/trainer/ppo/core_algos.py</code> 的 <code>AdvantageEstimator</code>（line 88–111）现在已经 13 项。逐个简介，配公式：</p>
+
+<table>
+  <thead><tr><th style="width:230px">estimator</th><th>函数（core_algos.py 行号）</th><th>核心公式 / 特征</th><th>是否需要 critic</th></tr></thead>
+  <tbody>
+    <tr><td><code>gae</code></td>                                <td><code>compute_gae_advantage_return</code> (216)</td>     <td>$A_t = \sum_l (\gamma\lambda)^l \delta_{t+l}$，标准 GAE</td><td>是</td></tr>
+    <tr><td><code>grpo</code></td>                                <td><code>compute_grpo_outcome_advantage</code> (268)</td>    <td>$A_i = (r_i - \mu_\text{group}) / (\sigma_\text{group}+\varepsilon)$，组内归一</td><td>否</td></tr>
+    <tr><td><code>grpo_vectorized</code></td>                     <td>335</td>                                                <td>GPU 友好版 grpo（无 Python 循环）</td><td>否</td></tr>
+    <tr><td><code>gdpo</code></td>                                <td><code>compute_gdpo_outcome_advantage</code> (362)</td>    <td>每维 reward 各自归一后加权聚合，再 batch-level whitening</td><td>否</td></tr>
+    <tr><td><code>grpo_passk</code></td>                          <td>472</td>                                                <td>只有 group 内最好的一条拿非零 advantage：$r_\max - r_\text{2nd}$</td><td>否</td></tr>
+    <tr><td><code>rloo</code></td>                                <td><code>compute_rloo_outcome_advantage</code> (588)</td>   <td>$A_i = \tfrac{n}{n-1}(r_i - \mu_{-i})$，leave-one-out 无偏估计</td><td>否</td></tr>
+    <tr><td><code>rloo_vectorized</code></td>                     <td>—</td>                                                  <td>同 rloo，向量化版</td><td>否</td></tr>
+    <tr><td><code>opo</code></td>                                 <td><code>compute_opo_outcome_advantage</code> (640)</td>    <td>length-normalized advantage（arXiv:2505.23585）</td><td>否</td></tr>
+    <tr><td><code>reinforce_plus_plus</code></td>                  <td>694</td>                                                <td>$G_t = \sum_{t'\geq t}\gamma^{t'-t} r_{t'}$ + batch-level whitening</td><td>否</td></tr>
+    <tr><td><code>reinforce_plus_plus_baseline</code></td>         <td>—</td>                                                  <td>R++ 但减去 group baseline</td><td>否</td></tr>
+    <tr><td><code>remax</code></td>                                <td><code>compute_remax_outcome_advantage</code> (733)</td>  <td>cumulative reward - 贪心 baseline 的 cumulative reward</td><td>否（但要并行 greedy rollout）</td></tr>
+    <tr><td><code>gpg</code></td>                                  <td><code>compute_gpg_outcome_advantage</code> (769)</td>    <td>group-relative + f-norm 加权 + α 缩放</td><td>否</td></tr>
+    <tr><td><code>optimal_token_baseline</code></td>               <td>870</td>                                                <td>token-level 最优 baseline（长 horizon）</td><td>否</td></tr>
+    <tr><td><code>tir_optimal_token_baseline</code></td>           <td>989</td>                                                <td>同上但 multi-turn / tool-in-reasoning 版本</td><td>否</td></tr>
+  </tbody>
+</table>
+
+<p>注册机制：<code>ADV_ESTIMATOR_REGISTRY</code>（line 113）+ <code>@register_adv_est(name_or_enum)</code> 装饰器（line 116）。新增自定义算法只要写一个函数 + 一行装饰器，<strong>不用动主循环</strong>。</p>
+
+<h2>9.12 完整的 <code>POLICY_LOSS_REGISTRY</code></h2>
+
+<p>同文件的 <code>POLICY_LOSS_REGISTRY</code>（line 50）注册了 11 种 policy loss。这是 ch08.12 那张 YAML 表的算法侧对应：</p>
+
+<table>
+  <thead><tr><th style="width:160px">名字</th><th>函数 (行号)</th><th>核心思路</th></tr></thead>
+  <tbody>
+    <tr><td><code>vanilla</code></td>     <td>1278</td>    <td>标准 PPO clip：$\min(rA, \text{clip}(r)A)$，带 dual-clip 下界</td></tr>
+    <tr><td><code>dppo_tv</code></td>     <td>1372</td>    <td>DPPO + Total Variation 正则</td></tr>
+    <tr><td><code>dppo_kl</code></td>     <td>1453</td>    <td>DPPO + KL 正则</td></tr>
+    <tr><td><code>gspo</code></td>        <td>1539</td>    <td>序列级 IS × token 级 ratio；seq-mean-token-mean 聚合（2025-11）</td></tr>
+    <tr><td><code>sapo</code></td>        <td>1614</td>    <td>$\text{sigmoid}(\tau(r-1))\cdot\tfrac{4}{\tau}$ soft-clip（2025-11，arXiv:2511.20347）</td></tr>
+    <tr><td><code>gpg</code></td>         <td>1699</td>    <td>group PG + 选择性 clip</td></tr>
+    <tr><td><code>clip_cov</code></td>    <td>1735</td>    <td>PPO + 协方差正则</td></tr>
+    <tr><td><code>kl_cov</code></td>      <td>1840</td>    <td>KL + 协方差跟踪</td></tr>
+    <tr><td><code>geo_mean</code></td>    <td>1920</td>    <td>$\exp(\text{mean}(\log r))$ 几何均值，数值更稳</td></tr>
+    <tr><td><code>cispo</code></td>       <td>2007</td>    <td>Clipped IS PPO，rollout IS 直接进 ratio</td></tr>
+    <tr><td><code>bypass_mode</code></td>  <td>2351</td>    <td>off-policy 矫正路径：REINFORCE-style 或 PPO-clip with IS 重加权</td></tr>
+  </tbody>
+</table>
+
+<p>注册装饰器：<code>@register_policy_loss(name)</code>（line 53）；检索：<code>get_policy_loss_fn(name)</code>（line 70）。ch10 会讲怎么自己写一个。</p>
+
+<h2>9.13 KL 函数细节</h2>
+
+<p>9.4 列了几种 KL 估计名字，对应函数都在 <code>core_algos.py:2126</code> 的 <code>kl_penalty()</code> 里 dispatch：</p>
+
+<table>
+  <thead><tr><th style="width:200px">名字</th><th>公式</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>"kl"</code></td>          <td>$\log p - \log q$</td>                                          <td>定义式，有正负</td></tr>
+    <tr><td><code>"abs"</code></td>         <td>$|\log p - \log q|$</td>                                       <td>绝对值，单调正</td></tr>
+    <tr><td><code>"mse"</code></td>          <td>$(\log p - \log q)^2$</td>                                     <td>平方</td></tr>
+    <tr><td><code>"low_var_kl"</code></td>   <td>$\exp(\log q - \log p) - (\log q - \log p) - 1$</td>           <td>低方差近似（Schulman），实战默认</td></tr>
+    <tr><td><code>"full"</code></td>         <td>full distribution KL（需要完整 logits）</td>                    <td>计算贵但精确</td></tr>
+  </tbody>
+</table>
+
+<h2>9.14 GDPO：多维 reward 的归一</h2>
+
+<p>2026-Q1 引入的 GDPO 解决的是<strong>多 reward 来源信号互相淹没</strong>的问题。比如同时要 reward = 0.5·正确性 + 0.3·简洁性 + 0.2·安全性，三个维度的量纲完全不同。GRPO 直接聚合后归一会让小维度信号被大维度淹掉。</p>
+
+<p>GDPO 的做法（<code>compute_gdpo_outcome_advantage()</code>, line 362）：</p>
+
+<ol>
+  <li>对每一维 reward<strong>单独</strong>做 group 归一化；</li>
+  <li>按 <code>gdpo_reward_weights</code> 加权聚合归一化后的 advantage；</li>
+  <li>最后做一次 batch-level whitening 控制整体方差。</li>
+</ol>
+
+<p>YAML 写法：</p>
+
+<pre><code>algorithm:
+  adv_estimator: gdpo
+  gdpo_reward_keys: [accuracy, brevity, safety]    # 三维 reward 字段名
+  gdpo_reward_weights: [0.5, 0.3, 0.2]</code></pre>
+
+<p>对应 reward 函数要返回 <code>non_tensor_batch</code> 里有这三个字段而不是只返回 scalar。</p>
+
+<h2>9.15 DAPO 的两个具体改进</h2>
+
+<p>9.7 简单提了 DAPO 的两个 idea，这里给真实落地字段：</p>
+
+<table>
+  <thead><tr><th style="width:280px">字段（algorithm 段）</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>filter_groups.enabled</code></td>          <td>开 group 过滤</td></tr>
+    <tr><td><code>filter_groups.metric</code></td>           <td>过滤准则："std"（reward 方差太小=无信号）/ "all_correct"（全对/全错 group 不学）</td></tr>
+    <tr><td><code>filter_groups.max_num_gen_batches</code></td><td>每个 prompt 最多重采样多少次直到能产生有信号 group</td></tr>
+  </tbody>
+</table>
+
+<p>"Clip-Higher" 在 vanilla policy_loss 里通过 <code>clip_ratio_high / clip_ratio_low</code> 两个字段控制（非对称 PPO clip）。GRPO 的 Dr.GRPO 变体只要把 <code>algorithm.norm_adv_by_std_in_grpo: false</code> 即可。</p>
+
+<h2>9.16 rollout correction 的三个预设</h2>
+
+<p>训练和 rollout 一旦不在同一 forward pass（off-policy），就要校正。看 <code>verl/trainer/config/algorithm.py</code> 的 <code>RolloutCorrectionConfig</code>：</p>
+
+<table>
+  <thead><tr><th style="width:260px">预设</th><th>构成</th><th>适用</th></tr></thead>
+  <tbody>
+    <tr><td><code>decoupled_token_is()</code></td>      <td>3 策略（actor / old / rollout）+ token-level IS</td><td>常规 off-policy</td></tr>
+    <tr><td><code>decoupled_seq_is()</code></td>        <td>3 策略 + sequence-level IS</td>                   <td>长序列，token IS 方差太大</td></tr>
+    <tr><td><code>bypass_ppo_clip_geo_rs()</code></td>  <td>2 策略 + PPO clip + 几何拒绝采样</td>              <td>rollout / training 偏离巨大时</td></tr>
+  </tbody>
+</table>
+
+<p>没开 correction 时（默认）算法本质是 on-policy（同步 rollout-training）；开了 correction 才能放心做 fully_async / one_step_off_policy。</p>
+
+<h2>9.17 这章你需要带走什么</h2>
+
+<ul>
+  <li>知道 verl 算法谱系 ≈ "PPO 加上不同的 advantage / KL / clip 变体"；</li>
+  <li>GRPO / DAPO 是当前主流，<code>algorithm.adv_estimator=grpo</code> 一键切换；</li>
+  <li>KL 项有 reward-side 与 loss-side 两种放法，主流走 loss-side；</li>
+  <li>KL 估计推荐 <code>low_var_kl</code>；</li>
+  <li>选算法的核心是"reward 信号怎么来"——可验证 reward 走 GRPO 系，神经 reward 走 PPO 系；</li>
+  <li>13 个 AdvantageEstimator + 11 个 PolicyLoss + 5 个 KL 估计可以排列组合，但 90% 的项目用 <code>grpo + vanilla + low_var_kl</code>。</li>
+</ul>
+
+
+<div class="chapter-foot">
+  <a class="prev" href="ch08.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">配置系统：Hydra YAML</div>
+  </a>
+  <a class="next" href="ch10.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">自定义算法与 reward</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

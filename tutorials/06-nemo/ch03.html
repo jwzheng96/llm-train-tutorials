@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 3 章 · 快速上手 · NeMo</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">NeMo</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装：Docker 是首选</a></li>
+    <li class="current"><a data-num="03" href="ch03.html">快速上手</a></li>
+    <li><a data-num="04" href="ch04.html">NeMo Megatron 与 Megatron-Core</a></li>
+    <li><a data-num="05" href="ch05.html">Hydra 配置系统</a></li>
+    <li><a data-num="06" href="ch06.html">数据准备</a></li>
+    <li><a data-num="07" href="ch07.html">PEFT in NeMo</a></li>
+    <li><a data-num="08" href="ch08.html">NeMo Aligner</a></li>
+    <li><a data-num="09" href="ch09.html">多模态</a></li>
+    <li><a data-num="10" href="ch10.html">TensorRT-LLM 集成</a></li>
+    <li><a data-num="11" href="ch11.html">调试与调优</a></li>
+    <li><a data-num="12" href="ch12.html">Checkpoint 转换</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">NeMo</a><span class="sep">›</span>第 3 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 03</div>
+  <h1>快速上手：跑一个 NeMo Megatron 预训练</h1>
+  <div class="meta"><span>📌 commit <code>2ea3e0f</code></span><span>从 LLM 配方到一次 100M 模型预训</span></div>
+</div>
+
+<p class="lead">NeMo 2.x 引入了 <code>nemo.collections.llm</code> 子包和 <code>nemo run</code> CLI，预训练比以前简洁很多。本章在 8×A100 上预训一个 GPT-100M 作为最小可复现例子。</p>
+
+<h2 class="section"><span class="secnum">3.1</span>NeMo 2.x 的"recipe" 范式</h2>
+
+<p>NeMo 2.x 把"全套训练配置"抽象成 <code>recipe</code>：一个 Python 函数返回 LightningTrainer + Model + Data + Optim 的组装。你不再写 YAML，直接调函数。</p>
+
+<pre><code># 找到一个内置 recipe
+from nemo.collections.llm.recipes import gpt3_5b
+recipe = gpt3_5b.pretrain_recipe(
+    dir="./pretrain_out",
+    name="my_gpt_run",
+    num_nodes=1, num_gpus_per_node=8,
+)
+print(recipe)            # 返回一个完整的训练配方</code></pre>
+
+<p>看 <code>nemo/collections/llm/recipes/</code>，已有 GPT-3 / Llama-2/3 / Mixtral / Mistral / Nemotron / Qwen2 等几十个 recipe 文件。</p>
+
+<h2 class="section"><span class="secnum">3.2</span>30 行最小预训练脚本</h2>
+
+<pre><code>import nemo_run as run
+import nemo.collections.llm as nl
+from nemo.collections.llm.gpt.model import GPTConfig, GPTModel
+from nemo.lightning import Trainer, MegatronStrategy
+
+# 1) 模型配置（小号 GPT）
+cfg = GPTConfig(
+    num_layers=12, hidden_size=768, ffn_hidden_size=3072,
+    num_attention_heads=12, seq_length=2048,
+    init_method_std=0.02,
+)
+model = GPTModel(config=cfg)
+
+# 2) 数据
+data = nl.MockDataModule(
+    seq_length=2048, global_batch_size=64, micro_batch_size=2,
+)
+
+# 3) Trainer
+trainer = Trainer(
+    devices=8, accelerator="gpu", num_nodes=1,
+    strategy=MegatronStrategy(
+        tensor_model_parallel_size=2,
+        pipeline_model_parallel_size=1,
+    ),
+    max_steps=1000, val_check_interval=200, log_every_n_steps=10,
+)
+
+# 4) 训
+nl.train(model=model, data=data, trainer=trainer,
+         tokenizer="data", optim=nl.adam.distributed_fused_adam_with_cosine_annealing())</code></pre>
+
+<h2 class="section"><span class="secnum">3.3</span>用 nemo run 启动</h2>
+
+<p>NeMo 2.x 的 <code>nemo_run</code> 工具支持"声明 recipe + executor"两段式启动：</p>
+
+<pre><code>import nemo_run as run
+
+recipe = gpt3_5b.pretrain_recipe(num_nodes=1, num_gpus_per_node=8, dir="./out")
+
+# Local executor（单机）
+executor = run.LocalExecutor(ntasks_per_node=8, launcher="torchrun")
+run.run(recipe, executor=executor)
+
+# 或 Slurm executor（多机）
+slurm_exec = run.SlurmExecutor(
+    account="my_account",
+    partition="gpu",
+    nodes=4, ntasks_per_node=8,
+    time="06:00:00",
+)
+run.run(recipe, executor=slurm_exec)</code></pre>
+
+<h2 class="section"><span class="secnum">3.4</span>训练过程中看什么</h2>
+
+<pre><code># tensorboard 默认开
+tensorboard --logdir ./pretrain_out/tb_logs
+
+# 或 wandb（recipe 里默认配了）
+export WANDB_API_KEY=...</code></pre>
+
+<p>观察指标：</p>
+<ul>
+  <li><strong>train_loss</strong>：100M 模型应在前 500 step 降到 ~5；</li>
+  <li><strong>tflops_per_gpu</strong>：A100 上应 &gt; 100；</li>
+  <li><strong>tokens_per_sec_per_gpu</strong>：100M 模型应 &gt; 50k tok/s/GPU。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">3.5</span>跟旧版 NeMo（1.x）的差别</h2>
+
+<table>
+  <thead><tr><th></th><th>NeMo 1.x</th><th>NeMo 2.x</th></tr></thead>
+  <tbody>
+    <tr><td>配置</td><td>Hydra + YAML</td><td>Python 函数 / dataclass</td></tr>
+    <tr><td>启动</td><td><code>python train.py ...</code></td><td><code>nemo run</code> + Executor</td></tr>
+    <tr><td>核心库</td><td>nemo.core</td><td>nemo.lightning + nemo.collections.llm</td></tr>
+    <tr><td>底层</td><td>PT-Lightning</td><td>同上 + Megatron-Core</td></tr>
+  </tbody>
+</table>
+
+<p>2.x 的 Python recipe 比 YAML 灵活很多（可以编程 override）；但本书也会在 ch05 讲 Hydra YAML 路径，因为旧项目还有大量用。</p>
+
+<h2 class="section"><span class="secnum">3.6</span>常见错误</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>tensor_model_parallel_size &gt; num_gpus</td><td>调小 TP；TP × PP × DP ≤ num_gpus</td></tr>
+    <tr><td>OOM 第 0 步</td><td>降 micro_batch；开 activation_checkpointing</td></tr>
+    <tr><td>找不到 tokenizer</td><td>下载 sentencepiece 模型，或用 HF tokenizer</td></tr>
+    <tr><td>Megatron-Core 版本冲突</td><td>用 NGC 镜像里预装的版本</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">3.7</span>这章你需要带走的</h2>
+<ul>
+  <li>NeMo 2.x 用 <strong>Python recipe + nemo run</strong> 启动训练；</li>
+  <li>核心抽象：<code>Model + Data + Trainer + MegatronStrategy</code>；</li>
+  <li><code>recipes/</code> 目录有数十个开箱即用配方（GPT-3 / Llama / Mixtral）；</li>
+  <li>本地用 LocalExecutor、集群用 SlurmExecutor。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch02.html"><div class="direction">← 上一章</div><div class="title">安装：Docker 是首选</div></a>
+  <a class="next" href="ch04.html"><div class="direction">下一章 →</div><div class="title">NeMo Megatron 与 Megatron-Core</div></a>
+</div>
+</main></div></body></html>

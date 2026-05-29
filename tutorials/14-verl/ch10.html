@@ -1,0 +1,438 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 10 章 · 自定义算法与 reward · verl</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">verl</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：单机 GRPO 例子</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：Controller / WorkerGro…</a></li>
+      <li><a data-num="05" href="ch05.html">HybridFlow 架构详解</a></li>
+      <li><a data-num="06" href="ch06.html">训练后端：FSDP / Megatron 两条路</a></li>
+      <li><a data-num="07" href="ch07.html">采样后端：vLLM / SGLang / Tensor…</a></li>
+      <li><a data-num="08" href="ch08.html">配置系统：Hydra YAML</a></li>
+      <li><a data-num="09" href="ch09.html">算法：PPO / GRPO / DAPO 及变体</a></li>
+      <li class="current"><a data-num="10" href="ch10.html">自定义算法与 reward</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与性能调优</a></li>
+      <li><a data-num="12" href="ch12.html">案例：长思考链 GRPO（R1 风格）</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：调用栈与文件地图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">verl</a>
+  <span class="sep">›</span>
+  第 10 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 10</div>
+  <h1>自定义算法与 reward</h1>
+  <div class="meta"><span>📌 源码引用基于 verl/workers/reward_manager/ 与 verl/trainer/ppo/core_algos.py · commit 9c38b8bb1876 。</span></div>
+</div>
+
+<h2>10.1 三种 reward 来源</h2>
+
+<p>verl 把 reward 抽象成三种"风格"，通过 <code>reward_model.style</code> 选择：</p>
+
+<table>
+  <thead><tr><th style="width:140px">style</th><th>来源</th><th>典型场景</th></tr></thead>
+  <tbody>
+    <tr><td><code>rule</code></td>      <td>规则 / 可验证打分函数</td>          <td>数学 / 代码 / 单测通过</td></tr>
+    <tr><td><code>model</code></td>     <td>神经 Reward Model（一个 LM + value head）</td><td>对话偏好 / 人类标签</td></tr>
+    <tr><td><code>api</code></td>       <td>外部 HTTP 服务</td>                  <td>GPT-4 评分 / 内部 LLM judge</td></tr>
+  </tbody>
+</table>
+
+<p>verl 的 <code>verl/workers/reward_manager/</code> 下针对每种风格都有对应实现。</p>
+
+<h2>10.2 rule reward：可验证奖励</h2>
+
+<p>R1 / DAPO 风格训练的关键。verl 自带几种内置 rule reward，通过 <code>data_source</code> 字段路由：</p>
+
+<table>
+  <thead><tr><th style="width:240px">data_source</th><th>判分逻辑</th></tr></thead>
+  <tbody>
+    <tr><td><code>openai/gsm8k</code></td>            <td>提取 <code>\boxed{}</code> 内数字与 ground truth 对比</td></tr>
+    <tr><td><code>lighteval/MATH</code></td>          <td>用 <code>math_verify</code> 库做符号等价</td></tr>
+    <tr><td><code>codecontests / livecodebench</code></td><td>执行单测</td></tr>
+    <tr><td>用户自定义</td>                            <td>注册新 data_source</td></tr>
+  </tbody>
+</table>
+
+<h3>怎么自定义 rule reward</h3>
+
+<p>verl 的 reward 在 <code>verl/utils/reward_score/</code> 下，每种 data_source 一个 Python 函数：</p>
+
+<pre><code># verl/utils/reward_score/my_task.py
+def compute_score(solution_str: str, ground_truth: str) -&gt; float:
+    """
+    Return a float reward in [0, 1].
+    """
+    if my_validator(solution_str, ground_truth):
+        return 1.0
+    return 0.0</code></pre>
+
+<p>然后在 <code>verl/utils/reward_score/__init__.py</code> 里注册：</p>
+
+<pre><code>SCORE_FN_REGISTRY = {
+    "openai/gsm8k":      gsm8k.compute_score,
+    "lighteval/MATH":    math.compute_score,
+    "codecontests":      codecontests.compute_score,
+    "my-org/my-task":    my_task.compute_score,        # ★ 新加
+}</code></pre>
+
+<p>数据集预处理时把 <code>data_source = "my-org/my-task"</code> 写进 parquet，训练时就会路由到你写的函数。</p>
+
+<h2>10.3 多 reward 加权组合</h2>
+
+<p>常见诉求：</p>
+
+<p>$$ r = w_1 \cdot r_\text{correctness} + w_2 \cdot r_\text{format} + w_3 \cdot r_\text{length penalty} $$</p>
+
+<p>在 <code>compute_score</code> 里直接组合：</p>
+
+<pre><code>def compute_score(solution_str, ground_truth):
+    r_correct = 1.0 if check_answer(solution_str, ground_truth) else 0.0
+    r_format  = 0.1 if has_proper_format(solution_str) else -0.1
+    r_length  = -0.001 * max(0, len(solution_str) - 2048)
+    return r_correct + r_format + r_length</code></pre>
+
+<h2>10.4 model reward：神经 RM</h2>
+
+<p>用神经 RM 时，配置长这样：</p>
+
+<pre><code>reward_model.style=model
+reward_model.model.path=/path/to/reward_model     # 训好的 RM 路径
+reward_model.micro_batch_size_per_gpu=4
+reward_model.use_remove_padding=true</code></pre>
+
+<p>verl 会起一组 <code>RewardModelWorker</code>（参见第 4 章），每 step 把 rollouts 送进去拿 scalar reward。</p>
+
+<p>注意：</p>
+
+<ul>
+  <li>RM 必须是<strong>带 value head 的 LM</strong>，不是普通 chat 模型；</li>
+  <li>RM 的 tokenizer / template 必须和 actor 一致；</li>
+  <li>多机训练时 RM 也要分配 ResourcePool。</li>
+</ul>
+
+<h2>10.5 api reward：外部服务</h2>
+
+<p>把 reward 计算放在 verl 外部，verl 用 HTTP 调：</p>
+
+<pre><code>reward_model.style=api
+reward_model.api.url=http://reward-server:8000/score
+reward_model.api.timeout=30</code></pre>
+
+<p>这种模式特别适合：</p>
+
+<ul>
+  <li>用 GPT-4 / Claude 当 judge；</li>
+  <li>reward 计算依赖外部资源（编译器、数据库）；</li>
+  <li>团队内已有的内部 LLM judge。</li>
+</ul>
+
+<h2>10.6 RewardManager：把所有 reward 串起来</h2>
+
+<p><code>verl/workers/reward_manager/naive.py · NaiveRewardManager</code> 是 reward 处理的"枢纽"。它的工作：</p>
+
+<ol>
+  <li>从每条 rollout 里读 <code>data_source</code>；</li>
+  <li>按 <code>data_source</code> 路由到对应 <code>compute_score</code>；</li>
+  <li>把 scalar reward 写回 DataProto；</li>
+  <li>可选：处理 long sequence 的 token-level reward / process reward。</li>
+</ol>
+
+<p>想换 reward 处理逻辑，<strong>新写一个 RewardManager 子类</strong>，比如同时跑规则 reward + 神经 RM 加权：</p>
+
+<pre><code>class HybridRewardManager(NaiveRewardManager):
+    def __init__(self, rule_weight=0.7, rm_weight=0.3, **kw):
+        super().__init__(**kw)
+        self.rule_weight = rule_weight
+        self.rm_weight = rm_weight
+
+    def __call__(self, data):
+        rule_scores = self._compute_rule(data)
+        rm_scores   = self._compute_rm(data)
+        data.batch["token_level_rewards"] = (
+            self.rule_weight * rule_scores +
+            self.rm_weight * rm_scores
+        )
+        return data</code></pre>
+
+<h2>10.7 process reward / step reward</h2>
+
+<p>对于多步推理任务，可以给中间 step 单独评分（PRM / Process Reward Model）。verl 通过<strong>token-level reward</strong> 机制支持：</p>
+
+<pre><code>reward_model.reward_kwargs.process_reward=true
+reward_model.reward_kwargs.step_score_path=/path/to/prm</code></pre>
+
+<p>在 <code>verl/utils/reward_score/</code> 里实现 step 拆分 + 评分逻辑。</p>
+
+<h2>10.8 自定义算法：从 GRPO 改出新算法</h2>
+
+<p>verl 算法核心都在 <code>verl/trainer/ppo/core_algos.py</code>。新增算法的最小路径：</p>
+
+<h3>步骤 1：写自己的 advantage 估计</h3>
+
+<pre><code># verl/trainer/ppo/core_algos.py
+def compute_my_advantage(token_level_rewards, response_mask, ...):
+    """
+    Args:
+        token_level_rewards: [B, T] tensor
+        response_mask: [B, T]
+    Returns:
+        advantages: [B, T]
+        returns: [B, T]
+    """
+    # 你的算法
+    return advantages, returns</code></pre>
+
+<h3>步骤 2：在 dispatch 处加 case</h3>
+
+<pre><code># verl/trainer/ppo/core_algos.py
+def compute_advantage(data, adv_estimator, gamma, lam, **kw):
+    if adv_estimator == "gae":
+        ...
+    elif adv_estimator == "grpo":
+        ...
+    elif adv_estimator == "my_algo":             # ★ 新加
+        return compute_my_advantage(...)</code></pre>
+
+<h3>步骤 3：可选改 loss</h3>
+
+<p>如果只动 advantage，PPO loss 不用改。如果要改 loss，到 <code>verl/workers/actor/dp_actor.py</code> 改 <code>compute_loss</code>。</p>
+
+<h3>步骤 4：在 Hydra 里启用</h3>
+
+<pre><code>algorithm.adv_estimator=my_algo</code></pre>
+
+<p>这就完了。<strong>新增一个算法可以只动一份代码 + 一行配置</strong>，这是 hybrid controller 设计的回报。</p>
+
+<h2>10.9 case 学习：DAPO 是怎么从 GRPO 改出来的</h2>
+
+<table>
+  <thead><tr><th>改动</th><th>动哪里</th></tr></thead>
+  <tbody>
+    <tr><td>不对称 clip</td>          <td><code>core_algos.py · compute_policy_loss</code> 加 <code>clip_ratio_low / high</code></td></tr>
+    <tr><td>token-level loss</td>     <td><code>workers/actor/dp_actor.py</code> 改 reduction</td></tr>
+    <tr><td>动态采样</td>             <td><code>verl/trainer/ppo/ray_trainer.py</code> 改 rollout 调度</td></tr>
+    <tr><td>新数据集</td>             <td><code>examples/data_preprocess/dapo.py</code></td></tr>
+  </tbody>
+</table>
+
+<p>大致 4 个文件改动就能落地一个新算法。verl-recipe 仓库里的 <code>dapo/</code> 就是这种实战例子。</p>
+
+<h2>10.10 把 reward 调试好的一组技巧</h2>
+
+<ol>
+  <li><strong>先小批样本 dry run</strong>：<code>data.train_batch_size=8</code>、<code>trainer.test_freq=1</code>，看 reward 分布；</li>
+  <li><strong>打印 score 分布</strong>：每 step 看 reward 直方图，<code>trainer.logger=[console]</code> + 加 print；</li>
+  <li><strong>用 sft 模型当 baseline</strong>：rule reward 在 sft 后模型上应该有 baseline 分（GSM8K 大约 0.5+），如果 0.0 说明数据 / 模板有问题；</li>
+  <li><strong>reward hacking 自检</strong>：训练后期 reward 飙升但生成质量降，多是 reward 设计漏洞，要补 format / length 惩罚；</li>
+  <li><strong>kl 失控自检</strong>：kl 飙升说明策略走偏，调大 <code>kl_loss_coef</code> 或降 lr。</li>
+</ol>
+
+<h2>10.12 verl 的三套注册表：advantage / policy_loss / reward_manager</h2>
+
+<p>10.8 那段"步骤 1-4 加新算法"其实就是用 verl 的<strong>注册表机制</strong>。一份完整的"自定义"工作流要碰三个注册表，一一对照：</p>
+
+<table>
+  <thead><tr><th style="width:240px">注册表</th><th>位置</th><th>注册装饰器</th><th>检索函数</th></tr></thead>
+  <tbody>
+    <tr><td><code>ADV_ESTIMATOR_REGISTRY</code></td>      <td><code>trainer/ppo/core_algos.py:113</code></td>             <td><code>@register_adv_est(name)</code> (line 116)</td>      <td><code>compute_advantage()</code> 内 dispatch</td></tr>
+    <tr><td><code>POLICY_LOSS_REGISTRY</code></td>         <td><code>trainer/ppo/core_algos.py:50</code></td>              <td><code>@register_policy_loss(name)</code> (line 53)</td>   <td><code>get_policy_loss_fn(name)</code> (line 70)</td></tr>
+    <tr><td><code>REWARD_MANAGER_REGISTRY</code></td>       <td><code>workers/reward_manager/registry.py:21</code></td>     <td><code>@register(name)</code> (line 24)</td>                <td><code>get_reward_manager_cls(name)</code> (line 43)</td></tr>
+  </tbody>
+</table>
+
+<p>典型的"自定义新算法"工作：</p>
+
+<pre><code># my_algos.py
+from verl.trainer.ppo.core_algos import register_adv_est, register_policy_loss
+
+@register_adv_est("my_grpo_variant")
+def compute_my_advantage(token_level_rewards, response_mask, index, **kwargs):
+    # 计算并返回 (advantages, returns)
+    ...
+    return advantages, returns
+
+@register_policy_loss("my_loss")
+def compute_my_loss(old_log_prob, log_prob, advantages, response_mask, ...):
+    # 返回 (loss, metrics_dict)
+    ...
+    return loss, metrics</code></pre>
+
+<p>然后 YAML：</p>
+
+<pre><code>algorithm:
+  adv_estimator: my_grpo_variant
+actor_rollout_ref:
+  actor:
+    policy_loss:
+      mode: my_loss</code></pre>
+
+<p>仅此而已——<strong>不需要改 ray_trainer.py、不需要碰 worker 代码</strong>。前提是把 <code>my_algos.py</code> 在训练入口前 import 一次（让装饰器执行）。</p>
+
+<h2>10.13 自定义 reward manager：完整脚手架</h2>
+
+<p>规则 reward 写到顶之后，下一步通常是写"组合 reward manager"——能在不同样本上用不同 reward 函数。<code>verl/workers/reward_manager/abstract.py</code> 的 <code>AbstractRewardManager</code> 定义了接口：</p>
+
+<pre><code># my_reward_manager.py
+from verl.workers.reward_manager.abstract import AbstractRewardManager
+from verl.workers.reward_manager.registry import register
+
+@register("hybrid_v2")
+class HybridV2RewardManager(AbstractRewardManager):
+    def __init__(self, tokenizer, **kwargs):
+        self.tokenizer = tokenizer
+        # 这里建你的 reward 函数列表 / 规则映射
+
+    def __call__(self, data: DataProto, return_dict: bool = False):
+        # 1. 遍历 data.batch / data.non_tensor_batch
+        # 2. 给每条样本算一个标量 reward 或多维 reward
+        # 3. 返回带 reward 字段的 DataProto，或 (reward_tensor, info_dict) 二元组
+        ...</code></pre>
+
+<p>YAML 启用：</p>
+
+<pre><code>reward_model:
+  manager: hybrid_v2          # 走你刚注册的名字</code></pre>
+
+<p>仓库自带的几个参考实现就在 <code>workers/reward_manager/</code>：</p>
+
+<ul>
+  <li><code>naive.py</code>——单一 reward 函数，按 <code>data_source</code> 字段 dispatch；</li>
+  <li><code>batch.py</code>——批量 reward（一次算一批样本，对模型类 reward 友好）；</li>
+  <li><code>dapo.py</code>——按 DAPO 论文做 group-level overshoot 惩罚；</li>
+  <li><code>prime.py</code>——PrIME（基于 prompt 重要性）reward 重加权。</li>
+</ul>
+
+<h2>10.14 <code>BaseTool</code>：写一个工具给 RL agent 调用</h2>
+
+<p>R1 类训练越来越多用到"工具增强 reasoning"——agent 在 CoT 里调用 calculator / code interpreter / web search。verl 的工具框架在 <code>verl/tools/</code>：</p>
+
+<pre><code># verl/tools/base_tool.py:24
+class BaseTool:
+    @property
+    def get_openai_tool_schema(self) -&gt; dict:
+        """返回 OpenAI 兼容的 tool schema，模型 prompt 里会看到"""
+
+    async def create(self, instance_id=None, **kwargs):
+        """工具实例化（多轮对话里需要持久化状态时用）"""
+
+    async def execute(self, instance_id, parameters: dict) -&gt; (ToolResponse, float, dict):
+        """真正调用，返回 (输出文本, reward 分数, metrics)"""
+
+    async def calc_reward(self, instance_id) -&gt; float:
+        """收尾时再要一次 reward 分数"""
+
+    async def release(self, instance_id):
+        """释放实例资源"""</code></pre>
+
+<p>注意所有方法都是 <code>async</code>——sandbox 调用、网络请求都不能阻塞 worker。<code>execute()</code> 返回的二元 reward (分数 + metrics) 会被聚合到 <code>compute_reward</code> 路径。</p>
+
+<h3>工具的 YAML 装配</h3>
+
+<p><code>verl/tools/tool_registry.py</code> 提供两条加载路径：</p>
+
+<table>
+  <thead><tr><th style="width:260px">入口</th><th>行号</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>initialize_tools_from_config(tools_config_file)</code></td><td>55</td>   <td>从 YAML 加载工具列表，动态 import 类 + 传 config 实例化</td></tr>
+    <tr><td><code>load_all_tools(tool_config_path, function_tool_path)</code></td><td>83</td><td>native（类）+ function（纯函数）两类工具合并加载，同名时报错</td></tr>
+  </tbody>
+</table>
+
+<p>典型 <code>tools_config.yaml</code>：</p>
+
+<pre><code>tools:
+  - class_name: verl.tools.python_executor.PythonExecutorTool
+    config:
+      timeout_sec: 5
+      sandbox_url: http://localhost:8080
+  - class_name: my_tools.calculator.CalculatorTool
+    config:
+      precision: 10</code></pre>
+
+<p>启用：训练 YAML 的 <code>actor_rollout_ref.rollout.multi_turn.tools_config_file=tools_config.yaml</code> 这一段。Rollout 时 vLLM/SGLang 会把这些工具 schema 注入 system prompt，agent 生成 tool_call → 客户端解析 → 调你写的工具 → 把工具输出回灌为下一轮 user message。
+
+<h2>10.15 Sandbox tool：让 RL 学会写代码</h2>
+
+<p>verl 自带几个 sandbox 集成（<code>verl/tools/</code>），是 R1 / DAPO 类训练的核心组件：</p>
+
+<table>
+  <thead><tr><th style="width:280px">工具</th><th>能做什么</th></tr></thead>
+  <tbody>
+    <tr><td><code>PythonExecutorTool</code></td>          <td>本地 docker / subprocess 跑 Python，timeout 控制</td></tr>
+    <tr><td><code>SandboxFusionTool</code></td>            <td>火山引擎 Sandbox Fusion（公司内或商业版）</td></tr>
+    <tr><td><code>MathVerifyTool</code></td>               <td><code>math_verify</code> 库验证数学答案（GSM8K / MATH / AIME）</td></tr>
+    <tr><td><code>SearchTool</code></td>                   <td>Web search（自配 endpoint）</td></tr>
+  </tbody>
+</table>
+
+<p>这些工具不只是"加 reward"——它们是 agent 在 inference 时<strong>真正调用</strong>的。一个 R1 风格训练里，模型在 CoT 中写 <code>&lt;tool_call name="python"&gt;...&lt;/tool_call&gt;</code>，verl 拿到这段就调 <code>PythonExecutorTool.execute()</code>，把 stdout 回灌成下一轮上下文。最终 reward 看模型最后给出的答案对不对。</p>
+
+<h2>10.16 整套自定义工作流的"四个 grep"</h2>
+
+<p>第一次给 verl 加东西时常迷失方向。下面这 4 个 grep 命令是最有效的"哪里改？"问题答案：</p>
+
+<table>
+  <thead><tr><th style="width:280px">grep</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>grep -rn "@register_adv_est" verl/</code></td>               <td>看所有已注册的 advantage 估计函数</td></tr>
+    <tr><td><code>grep -rn "@register_policy_loss" verl/</code></td>           <td>看所有已注册的 policy loss</td></tr>
+    <tr><td><code>grep -rn "@register(" verl/workers/reward_manager/</code></td><td>看所有 reward manager</td></tr>
+    <tr><td><code>grep -rn "class.*BaseTool" verl/tools/</code></td>            <td>看所有已实现的工具</td></tr>
+  </tbody>
+</table>
+
+<p>新加东西时<strong>先 grep 一遍</strong>看有没有重复——verl 的注册表里同名会覆盖，不会报错。</p>
+
+<h2>10.17 这章你需要带走什么</h2>
+
+<ul>
+  <li>知道 reward 有 rule / model / api 三种，业务任务首选 rule；</li>
+  <li>会注册新 <code>data_source</code> 到 <code>compute_score</code> 映射；</li>
+  <li>会写 <code>HybridRewardManager</code> 组合多个 reward 源；</li>
+  <li>会用 <code>core_algos.py</code> + 4 个文件改动落地新算法；</li>
+  <li>知道 reward hacking / kl 失控这两类常见 bug 怎么自检；</li>
+  <li>记得 verl 的三套注册表（advantage / policy_loss / reward_manager）和 BaseTool 接口；</li>
+  <li>新功能开发都以"装饰器注册 → YAML 启用"为标准 PR 形态。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch09.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">算法：PPO / GRPO / DAPO 及变体</div>
+  </a>
+  <a class="next" href="ch11.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">常见错误与性能调优</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

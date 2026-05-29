@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 8 章 · train.py 拆解 · TorchTitan</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">TorchTitan</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 Llama-3 8B</a></li>
+    <li><a data-num="04" href="ch04.html">DTensor / DeviceMesh / ParallelStyle</a></li>
+    <li><a data-num="05" href="ch05.html">FSDP2 vs FSDP1</a></li>
+    <li><a data-num="06" href="ch06.html">TP/PP 原生实现</a></li>
+    <li><a data-num="07" href="ch07.html">配置：toml + ArgumentParser</a></li>
+    <li class="current"><a data-num="08" href="ch08.html">train.py 拆解</a></li>
+    <li><a data-num="09" href="ch09.html">性能优化</a></li>
+    <li><a data-num="10" href="ch10.html">Checkpoint dcp/HF</a></li>
+    <li><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">自定义架构</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读 + 路线图</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">TorchTitan</a><span class="sep">›</span>第 8 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 08</div>
+  <h1>训练循环：从 train.py 拆解每一步</h1>
+  <div class="meta"><span>📌 commit <code>af33f76</code></span><span>500 行包了一个完整训练循环</span></div>
+</div>
+
+<p class="lead">TorchTitan 的精髓全在 <code>torchtitan/train.py</code>（约 500 行）。本章逐段拆解。</p>
+
+<h2 class="section"><span class="secnum">8.1</span>train.py 主流程</h2>
+
+<pre><code>def main():
+    # 1) 读 config
+    config = JobConfig.from_args()
+
+    # 2) 初始化分布式
+    init_distributed(config)
+
+    # 3) 构造 mesh
+    parallel_dims = ParallelDims(...)
+    mesh = parallel_dims.build_mesh(device_type="cuda")
+
+    # 4) 模型 + tokenizer
+    model = build_model(config.model, parallel_dims)
+    tokenizer = build_tokenizer(config.model.tokenizer_path)
+
+    # 5) 应用并行
+    parallelize_llama(model, mesh, parallel_dims, config)
+
+    # 6) Optimizer / Scheduler
+    optimizer = build_optimizer(model, config.optimizer)
+    scheduler = build_lr_scheduler(optimizer, config.lr_scheduler)
+
+    # 7) Data loader
+    data_loader = build_data_loader(config.training, tokenizer, parallel_dims)
+
+    # 8) Checkpoint
+    ckpt_mgr = CheckpointManager(model, optimizer, scheduler, ...)
+    if config.checkpoint.enable:
+        ckpt_mgr.load()
+
+    # 9) 训练循环
+    for step in range(start_step, config.training.steps):
+        train_step(model, optimizer, scheduler, data_loader)
+        if step % config.checkpoint.interval == 0:
+            ckpt_mgr.save(step)</code></pre>
+
+<h2 class="section"><span class="secnum">8.2</span>训练一步：train_step()</h2>
+
+<pre><code>def train_step(model, optimizer, scheduler, data_loader):
+    batch = next(data_loader)
+    input_ids, labels = batch["input_ids"], batch["labels"]
+
+    # CP context（如果开了）
+    cp_ctx = context_parallel(mesh["cp"], buffers=[input_ids, labels]) \
+             if cp_degree &gt; 1 else nullcontext()
+
+    # PP path
+    if pp_degree &gt; 1:
+        # 走 pipeline schedule
+        loss = pp_schedule.step(input_ids, target=labels)
+    else:
+        with cp_ctx:
+            logits = model(input_ids)
+            loss = cross_entropy_loss(logits, labels)
+            loss.backward()
+
+    # 梯度 clip + step
+    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+    optimizer.step()
+    scheduler.step()
+    optimizer.zero_grad()
+
+    return loss</code></pre>
+
+<h2 class="section"><span class="secnum">8.3</span>关键模块对应文件</h2>
+
+<table>
+  <thead><tr><th>函数</th><th>文件</th></tr></thead>
+  <tbody>
+    <tr><td>JobConfig</td><td><code>torchtitan/config_manager.py</code></td></tr>
+    <tr><td>ParallelDims / build_mesh</td><td><code>torchtitan/distributed/parallel_dims.py</code></td></tr>
+    <tr><td>build_model（Llama 系）</td><td><code>torchtitan/models/llama/__init__.py</code></td></tr>
+    <tr><td>parallelize_llama</td><td><code>torchtitan/distributed/parallelize_llama.py</code></td></tr>
+    <tr><td>build_optimizer</td><td><code>torchtitan/components/optimizer.py</code></td></tr>
+    <tr><td>build_lr_scheduler</td><td><code>torchtitan/components/lr_scheduler.py</code></td></tr>
+    <tr><td>build_data_loader</td><td><code>torchtitan/datasets/hf_datasets.py</code></td></tr>
+    <tr><td>CheckpointManager</td><td><code>torchtitan/components/checkpoint.py</code></td></tr>
+    <tr><td>train_step / loss</td><td><code>torchtitan/train.py</code></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">8.3</span>parallelize_llama 内部</h2>
+
+<pre><code>def parallelize_llama(model, mesh, parallel_dims, config):
+    # 1) TP / SP（如开启）
+    if parallel_dims.tp_enabled:
+        apply_tp(model, mesh["tp"],
+                 loss_parallel=config.training.enable_loss_parallel,
+                 enable_async_tp=config.experimental.enable_async_tensor_parallel)
+
+    # 2) Float8（如开启）
+    if config.float8.enable_float8_linear:
+        convert_to_float8_linear(model, ...)
+
+    # 3) Activation checkpoint
+    if config.activation_checkpoint.mode != "none":
+        apply_ac(model, config.activation_checkpoint)
+
+    # 4) Compile（如开启）
+    if config.compile.enable:
+        apply_compile(model)
+
+    # 5) FSDP2
+    if parallel_dims.dp_shard_enabled:
+        apply_fsdp(model, mesh["dp_shard"], ...)
+
+    # 6) PP（如开启，会改变 model 结构）
+    if parallel_dims.pp_enabled:
+        model = apply_pp(model, mesh["pp"], config)
+
+    return model</code></pre>
+
+<p>顺序很重要：先 TP（改 weight 切法），再 float8，再 ac，再 compile，最后 FSDP2 包外层。PP 因为切层，放最后。</p>
+
+<h2 class="section"><span class="secnum">8.4</span>compute / comm overlap</h2>
+
+<p>TorchTitan 不显式管 overlap，全靠 PyTorch 自身：</p>
+
+<ul>
+  <li>FSDP2 自动 prefetch 下一层 weight；</li>
+  <li>TP allreduce 跟下一个 op overlap；</li>
+  <li>async TP（experimental.enable_async_tensor_parallel）把通信切成微块跟计算 overlap。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">8.5</span>train.py 与 Trainer 类源码定位</h2>
+
+<p>TorchTitan v2026 的 train 入口已经从单一 <code>train.py</code> 拆为 "<code>torchtitan/train.py</code> + <code>torchtitan/trainer.py</code> + <code>torchtitan/config/manager.py</code>" 三件套：</p>
+
+<table>
+  <thead><tr><th style="width:300px">文件 / 类</th><th>位置</th><th>职责</th></tr></thead>
+  <tbody>
+    <tr><td><code>torchtitan/train.py</code> <code>main()</code></td>           <td>line 17-79</td>  <td><code>ConfigManager().parse_args()</code> → <code>config.build()</code> → <code>Trainer()</code> → <code>trainer.train()</code></td></tr>
+    <tr><td><code>ConfigManager</code></td>                                       <td><code>config/manager.py:19-80</code></td>     <td>解析 <code>--module</code>/<code>--config</code>，合 CLI 覆盖 + registry 默认</td></tr>
+    <tr><td><code>Trainer</code> class</td>                                       <td><code>trainer.py:56+</code>（~900 行）</td>     <td>分布式初始化、构造 model/optim/dataloader、控制 train_step</td></tr>
+    <tr><td><code>Trainer.__init__</code></td>                                    <td><code>trainer.py:150-400</code></td>            <td>读 config → init_distributed → 装 model → wrap parallelism → build dataloader / optimizer</td></tr>
+    <tr><td><code>Trainer.train_step</code></td>                                  <td><code>trainer.py:709-818</code></td>            <td>zero_grad → microbatch 循环 → forward_backward_step → optim.step</td></tr>
+    <tr><td><code>Trainer.train</code></td>                                       <td><code>trainer.py:820-896</code></td>            <td>load_checkpoint → step loop → 周期性 save_checkpoint</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">8.6</span>启动脚本与 dry-run 模式</h2>
+
+<p><code>run_train.sh</code>（line 28-47）使用 <code>torchrun ... -m torchtitan.train --module ... --config ...</code>。两个调试模式：</p>
+
+<ul>
+  <li><code>COMM_MODE=fake_backend</code>：完全跳过通信，单进程跑通流程（验证逻辑）；</li>
+  <li><code>COMM_MODE=local_tensor</code>：单 GPU 模拟多卡（验证 sharding 语义）。</li>
+</ul>
+
+<p>这两个模式跟 v2026 之前不一样——以前要改源码自己 mock，现在<strong>原生支持</strong>。</p>
+
+<h2 class="section"><span class="secnum">8.7</span>这章你需要带走的</h2>
+<ul>
+  <li>train.py ≈ 500 行，9 步主流程；</li>
+  <li>核心是 build_* 系列 + parallelize_llama + train_step；</li>
+  <li>parallelize_llama 顺序：TP → Float8 → AC → Compile → FSDP → PP；</li>
+  <li>compute/comm overlap 全由 PyTorch 自身做。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch07.html"><div class="direction">← 上一章</div><div class="title">配置：toml + ArgumentParser</div></a>
+  <a class="next" href="ch09.html"><div class="direction">下一章 →</div><div class="title">性能优化</div></a>
+</div>
+</main></div></body></html>

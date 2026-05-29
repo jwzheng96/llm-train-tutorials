@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 7 章 · DeepSpeed 训练后端 · OpenRLHF</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">OpenRLHF</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：单机 PPO demo</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：四个角色</a></li>
+      <li><a data-num="05" href="ch05.html">Ray 在 OpenRLHF 里做什么</a></li>
+      <li><a data-num="06" href="ch06.html">vLLM rollout 采样后端</a></li>
+      <li class="current"><a data-num="07" href="ch07.html">DeepSpeed 训练后端</a></li>
+      <li><a data-num="08" href="ch08.html">三种部署模式</a></li>
+      <li><a data-num="09" href="ch09.html">算法：PPO / GRPO / RLOO / REINFORCE++</a></li>
+      <li><a data-num="10" href="ch10.html">自定义 Reward 与数据</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与排查</a></li>
+      <li><a data-num="12" href="ch12.html">案例：70B PPO 全流程</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">OpenRLHF</a>
+  <span class="sep">›</span>
+  第 7 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 07</div>
+  <h1>DeepSpeed 训练后端配置</h1>
+  <div class="meta">
+    <span>📌 commit <code>6c6056daa522</code></span>
+    <span>DeepspeedStrategy + ZeRO 与 RLHF 适配</span>
+  </div>
+</div>
+
+<p class="lead">
+  OpenRLHF 的训练后端选了 DeepSpeed，actor / critic / ref / reward 四个角色每个都跑在独立的 <code>DeepspeedStrategy</code> 上。
+  本章拆解 <code>--ds.*</code> 系列参数，讲清楚 ZeRO 阶段怎么选、offload 怎么用、packing samples 是什么。
+  对 DeepSpeed 本身不熟可以先翻 <a href="../02-deepspeed/index.html">DeepSpeed 那本书</a>。
+</p>
+
+<h2 class="section"><span class="secnum">7.1</span>训练后端的工作划分</h2>
+
+<table>
+  <thead><tr><th>角色</th><th>DeepSpeed 配置</th><th>关键考虑</th></tr></thead>
+  <tbody>
+    <tr><td>Actor</td>       <td>ZeRO-3 + Adam + bf16</td>                      <td>每步训练，要省显存</td></tr>
+    <tr><td>Critic</td>      <td>同上</td>                                       <td>同上</td></tr>
+    <tr><td>Reference</td>   <td>ZeRO-3 + 冻结 + bf16，无 optimizer</td>          <td>只 forward，能 offload</td></tr>
+    <tr><td>Reward</td>      <td>同上（如果是 RM）</td>                           <td>同上</td></tr>
+  </tbody>
+</table>
+
+<p>OpenRLHF 把这套配置封装在 <code>openrlhf/utils/deepspeed/</code> 里，对外暴露 <code>--ds.*</code> 参数。</p>
+
+<h2 class="section"><span class="secnum">7.2</span>核心 <code>--ds.*</code> 参数</h2>
+
+<table>
+  <thead>
+    <tr><th>flag</th><th>说明</th><th>默认</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>--ds.zero_stage</code></td>             <td>ZeRO 阶段 (0/1/2/3)</td>             <td>3</td></tr>
+    <tr><td><code>--ds.param_dtype</code></td>            <td>参数精度 (bf16 / fp16 / fp32)</td>     <td>bf16</td></tr>
+    <tr><td><code>--ds.adam_offload</code></td>           <td>把 Adam 优化器状态卸到 CPU</td>        <td>关</td></tr>
+    <tr><td><code>--ds.zpg</code></td>                    <td>ZeRO++ partition group 大小</td>      <td>—</td></tr>
+    <tr><td><code>--ds.tensor_parallel_size</code></td>   <td>开 DS Tensor Parallel</td>              <td>1</td></tr>
+    <tr><td><code>--ds.ring_attn_size</code></td>         <td>Ring Attention 度</td>                  <td>1</td></tr>
+    <tr><td><code>--ds.ring_attn_head_stride</code></td>  <td>Ring Attention head 步长</td>            <td>—</td></tr>
+    <tr><td><code>--ds.packing_samples</code></td>        <td>把短样本拼成长 sequence（必开）</td>     <td>关</td></tr>
+    <tr><td><code>--ds.enable_sleep</code></td>           <td>训练 actor offload 到 CPU（colocate）</td><td>关</td></tr>
+    <tr><td><code>--ds.gradient_accumulation_steps</code></td><td>梯度累积步数</td>                  <td>1</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">7.3</span>ZeRO 阶段怎么选</h2>
+
+<table>
+  <thead><tr><th>场景</th><th>推荐</th><th>原因</th></tr></thead>
+  <tbody>
+    <tr><td>7B PPO + 8 卡</td>           <td>ZeRO-2</td>                <td>显存够，stage 越低通信越少</td></tr>
+    <tr><td>13B PPO + 8 卡</td>          <td>ZeRO-3</td>                <td>必须切参数</td></tr>
+    <tr><td>70B PPO + 16 卡</td>         <td>ZeRO-3 + adam_offload</td> <td>显存极紧</td></tr>
+    <tr><td>70B PPO + 32 卡</td>          <td>ZeRO-3</td>                <td>16 卡足够时不开 offload，速度更好</td></tr>
+    <tr><td>GRPO（无 critic）</td>         <td>同 PPO 但能开一档低 stage</td><td>少一个角色显存</td></tr>
+    <tr><td>colocate_all</td>             <td>ZeRO-3 + enable_sleep</td><td>必须配 sleep 才装得下</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">7.4</span>关键开关：packing_samples</h2>
+
+<p><code>--ds.packing_samples</code> 是 OpenRLHF<strong>非常关键的开关</strong>。它做的事：</p>
+
+<div class="callout">
+  <span class="label">为什么要 packing</span>
+  <p>RLHF 训练里每个 batch 的样本长度差异极大（短的 100 token、长的 4K token）。</p>
+  <p>不 packing：每个 batch 都按最长样本 padding → 计算大量在 padding 上浪费。</p>
+  <p>packing：把短样本拼接到同一 sequence 里，用 attention mask 隔开 → 利用率拉到 90%+。</p>
+</div>
+
+<p>实现细节：</p>
+
+<ul>
+  <li>用 cumulative sequence lengths 标记每条样本的边界；</li>
+  <li>flash-attn 原生支持这种"variable-length packed sequence"；</li>
+  <li>反向时 loss 按原样本边界 mask。</li>
+</ul>
+
+<p><strong>大模型 RLHF 几乎必开。</strong></p>
+
+<h2 class="section"><span class="secnum">7.5</span>adam_offload：把优化器换到 CPU</h2>
+
+<p>当 ZeRO-3 + bf16 都开了仍然显存不够，可以开 <code>--ds.adam_offload</code>：</p>
+
+<table>
+  <thead><tr><th>位置</th><th>不开 offload</th><th>开 offload</th></tr></thead>
+  <tbody>
+    <tr><td>fp32 master 参数</td>   <td>GPU</td>      <td>CPU</td></tr>
+    <tr><td>Adam 一阶矩 $m$</td>    <td>GPU</td>      <td>CPU</td></tr>
+    <tr><td>Adam 二阶矩 $v$</td>    <td>GPU</td>      <td>CPU</td></tr>
+    <tr><td>bf16 参数 / 梯度</td>   <td>GPU</td>      <td>GPU</td></tr>
+  </tbody>
+</table>
+
+<p>显存收益（占总参数倍数）：</p>
+
+<p>$$ \Delta M_\text{adam offload} = -12 \Psi / \mathrm{DP}\ \text{(每张卡)} $$</p>
+
+<p>13B 模型 DP=8 时省下 $12 \times 13 / 8 = 19.5$ GB。代价是<strong>每步 optimizer.step 慢 20-40%</strong>，因为参数要在 CPU 和 GPU 之间搬运。</p>
+
+<p><strong>建议</strong>：除非 OOM，不要轻易开 offload。</p>
+
+<h2 class="section"><span class="secnum">7.6</span>Ring Attention：长上下文必备</h2>
+
+<p>当 sequence length &gt; 8K，attention 的 $O(L^2)$ 内存开始爆炸。OpenRLHF 集成了 <strong>Ring Attention</strong>：</p>
+
+<pre><code>--ds.ring_attn_size 4 \             # 沿 seq 维切 4 张卡
+--ds.ring_attn_head_stride 2</code></pre>
+
+<p>实现：</p>
+
+<ul>
+  <li>序列沿时间维切到 N 张卡上；</li>
+  <li>attention 用 ring 通信，每张卡轮流给邻居发自己的 KV；</li>
+  <li>$N-1$ 步后每张卡都见过完整 KV；</li>
+  <li>因果 mask 下能省一半通信。</li>
+</ul>
+
+<p>使用条件：</p>
+
+<table>
+  <thead><tr><th>seq 长度</th><th>推荐 ring_attn_size</th></tr></thead>
+  <tbody>
+    <tr><td>≤ 4K</td>          <td>1（关）</td></tr>
+    <tr><td>4K - 16K</td>      <td>2</td></tr>
+    <tr><td>16K - 64K</td>     <td>4</td></tr>
+    <tr><td>≥ 64K</td>          <td>8</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">7.7</span>Tensor Parallel：DeepSpeed 自己的 TP</h2>
+
+<p>DeepSpeed 0.15+ 加入了自家 TP（不依赖 Megatron）。OpenRLHF 通过 <code>--ds.tensor_parallel_size 2</code> 启用：</p>
+
+<pre><code>--ds.tensor_parallel_size 2</code></pre>
+
+<p>使用场景：</p>
+
+<ul>
+  <li>≥ 70B 模型，ZeRO-3 单独不够省；</li>
+  <li>训练速度对吞吐敏感（TP 通信比 ZeRO 通信效率高）；</li>
+  <li>有 NVLink 集群。</li>
+</ul>
+
+<p>TP × DP × ZeRO 关系：</p>
+
+<p>$$\text{总卡数} = \text{TP} \times \text{DP},\quad \text{ZeRO 切的是 DP 维度}$$</p>
+
+<h2 class="section"><span class="secnum">7.8</span>actor.optim 与 critic.optim 分开调</h2>
+
+<p>OpenRLHF 默认 actor 和 critic 用不同学习率（PPO 经验值）：</p>
+
+<pre><code>--actor.adam.lr 5e-7 \      # actor：因为基座大、对扰动敏感，lr 必须小
+--critic.adam.lr 9e-6 \      # critic：value head 是新初始化的，lr 大一些</code></pre>
+
+<p>每个角色都能单独配 Adam：</p>
+
+<table>
+  <thead><tr><th>flag</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>--actor.adam.lr</code></td>          <td>actor 学习率</td></tr>
+    <tr><td><code>--actor.adam.betas</code></td>        <td>Adam beta1 beta2</td></tr>
+    <tr><td><code>--actor.adam.eps</code></td>          <td>Adam epsilon</td></tr>
+    <tr><td><code>--actor.adam.weight_decay</code></td><td>权重衰减</td></tr>
+    <tr><td><code>--critic.adam.lr</code></td>          <td>同上，critic 的</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">7.9</span>gradient_checkpointing：用时间换显存</h2>
+
+<pre><code>--actor.gradient_checkpointing_enable
+--critic.gradient_checkpointing_enable</code></pre>
+
+<p>原理：前向不存中间激活，反向时重算。代价是训练时间 +25-35%，但显存能省 50%+。<strong>大模型 RLHF 几乎必开。</strong></p>
+
+<h2 class="section"><span class="secnum">7.10</span>常见 <code>--ds.*</code> 配置示例</h2>
+
+<h3>13B PPO 在 8 × A100 80G 上</h3>
+
+<pre><code>--ds.zero_stage 3 \
+--ds.param_dtype bf16 \
+--ds.packing_samples \
+--actor.gradient_checkpointing_enable \
+--critic.gradient_checkpointing_enable</code></pre>
+
+<h3>70B PPO 在 8 × A100 80G 上（极限）</h3>
+
+<pre><code>--ds.zero_stage 3 \
+--ds.adam_offload \                  # ★ 优化器卸 CPU
+--ds.tensor_parallel_size 2 \         # ★ 加 TP
+--ds.param_dtype bf16 \
+--ds.packing_samples \
+--ds.enable_sleep \                    # ★ colocate 时必开
+--actor.gradient_checkpointing_enable \
+--critic.gradient_checkpointing_enable</code></pre>
+
+<h3>32K 长上下文 GRPO 在 8 × H100 上</h3>
+
+<pre><code>--ds.zero_stage 3 \
+--ds.ring_attn_size 4 \                # ★ 沿 seq 切 4 张卡
+--ds.ring_attn_head_stride 2 \
+--ds.param_dtype bf16 \
+--ds.packing_samples \
+--data.max_len 32768 \
+--rollout.max_new_tokens 32000 \
+--algo.advantage_estimator group_norm \
+--rollout.n_samples_per_prompt 8</code></pre>
+
+<h2 class="section"><span class="secnum">7.11</span>checkpoint 保存与恢复</h2>
+
+<table>
+  <thead><tr><th>flag</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>--ckpt.output_dir</code></td>       <td>最终 HF 模型导出目录</td></tr>
+    <tr><td><code>--ckpt.path</code></td>             <td>DS shard ckpt 中间目录</td></tr>
+    <tr><td><code>--ckpt.save_hf</code></td>          <td>最后导出 HF 格式</td></tr>
+    <tr><td><code>--ckpt.save_steps</code></td>        <td>多少 step 保存一次</td></tr>
+    <tr><td><code>--ckpt.max_num</code></td>           <td>最多保留几份</td></tr>
+    <tr><td><code>--ckpt.load_enable</code></td>       <td>启动时尝试 resume</td></tr>
+  </tbody>
+</table>
+
+<p>DS shard 转 HF 用仓库工具：</p>
+
+<pre><code>bash examples/scripts/ckpt_ds_zero_to_universal.sh</code></pre>
+
+<h2 class="section"><span class="secnum">7.12</span><code>DeepspeedStrategy</code> 内部三件事</h2>
+
+<p>OpenRLHF 的训练后端不是直接调 DeepSpeed，而是过一层 <code>DeepspeedStrategy</code>（<code>openrlhf/utils/deepspeed/deepspeed.py:37</code>）。它做这三件事：</p>
+
+<table>
+  <thead><tr><th style="width:240px">职责</th><th>对应方法</th></tr></thead>
+  <tbody>
+    <tr><td>初始化分布式 + device mesh</td>      <td><code>setup_distributed(timeout=...)</code> 把 ring_attn / tp 组建好</td></tr>
+    <tr><td>动态生成 ds_config</td>             <td><code>get_ds_train_config(is_actor)</code> 按 <code>--ds.*</code> flag 拼出完整 JSON</td></tr>
+    <tr><td>统一的 backward / step API</td>      <td><code>strategy.backward(loss, model, optimizer)</code> + <code>strategy.optimizer_step(...)</code></td></tr>
+  </tbody>
+</table>
+
+<p>"为什么不直接调 DeepSpeed API？" → 训练过程中要支持 ring attention / sleep mode / muon 优化器，<strong>Strategy 是一个统一接入点</strong>，把这些扩展挂在上面。未来要换成 FSDP / Megatron 也是改 Strategy 子类，业务层无感。</p>
+
+<h2 class="section"><span class="secnum">7.13</span>3D device mesh (dp, sp, tp)</h2>
+
+<p>OpenRLHF 把每个 group 内部当成一个 3D 网格：</p>
+
+<table>
+  <thead><tr><th style="width:140px">维度</th><th>含义</th><th>YAML 字段</th></tr></thead>
+  <tbody>
+    <tr><td>dp</td>      <td>data parallel 数</td>                                 <td>自动 = world_size / (sp × tp)</td></tr>
+    <tr><td>sp</td>      <td>sequence parallel (Ring Attention) 数</td>           <td><code>--ds.ring_attn_size</code></td></tr>
+    <tr><td>tp</td>      <td>tensor parallel 数（DeepSpeed Tensor Parallel）</td> <td><code>--ds.tensor_parallel_size</code></td></tr>
+  </tbody>
+</table>
+
+<p>例如 8 卡机开 <code>ring_attn_size=2, tensor_parallel_size=2</code> → mesh 是 <code>(dp=2, sp=2, tp=2)</code>，每张卡同时是 1 个 DP 组里的、1 个 SP 组里的、1 个 TP 组里的。<strong>Tensor Parallel 必须 bf16</strong>（fp16 数值精度撑不住）；DS Tensor Parallel 是 0.18+ 才支持的相对新功能。</p>
+
+<h2 class="section"><span class="secnum">7.14</span>Muon 优化器（2025-Q4 新增）</h2>
+
+<p>DeepSpeed 0.18.9+ 集成了 Muon（Newton-Schulz 风格的二阶优化器）。OpenRLHF 通过 <code>--actor.optim_name muon</code> 启用：</p>
+
+<table>
+  <thead><tr><th style="width:200px">优化器</th><th>显存</th><th>收敛</th><th>什么时候用</th></tr></thead>
+  <tbody>
+    <tr><td>AdamW（默认）</td>             <td>2× params（m, v）</td>           <td>稳，最广用</td>            <td>常规</td></tr>
+    <tr><td>Muon</td>                       <td>1× params（无一阶矩）</td>      <td>初期慢，后期更稳</td>      <td>大模型长训练，省显存</td></tr>
+  </tbody>
+</table>
+
+<p>Muon 特别适合 2D 权重（Attention QKV / MLP），1D 权重（bias / LayerNorm）自动 fallback 到 AdamW。开启时<strong>显存约比 AdamW 省 33%</strong>。</p>
+
+<h2 class="section"><span class="secnum">7.15</span>Strategy 的 sleep 接口</h2>
+
+<p>colocate 模式下，Strategy 提供两个对称的接口让 DS 引擎"睡觉"：</p>
+
+<table>
+  <thead><tr><th style="width:240px">方法</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>strategy.offload_states()</code></td>      <td>把 optimizer state / gradient / params 都搬到 CPU 内存（保留 ZeRO 切片信息）</td></tr>
+    <tr><td><code>strategy.reload_states()</code></td>        <td>从 CPU 搬回 GPU，继续训练</td></tr>
+  </tbody>
+</table>
+
+<p>YAML 字段 <code>--ds.enable_sleep</code>。每个训练 step 末尾 controller 调 <code>offload</code>，rollout 前调 <code>reload</code>。配合 vLLM 的 <code>sleep_level=2</code>，actor 训练显存和 vLLM 推理显存<strong>不重叠</strong> —— 这就是 Hybrid Engine 真正省显存的地方。</p>
+
+<h2 class="section"><span class="secnum">7.16</span>这章你需要带走的</h2>
+
+<ul>
+  <li>每个角色都跑在独立的 <code>DeepspeedStrategy</code> 上；</li>
+  <li>ZeRO-3 是大模型 PPO 的标配，<code>packing_samples</code> 是必开；</li>
+  <li>显存不够才上 <code>adam_offload</code>，代价是 step 慢 20-40%；</li>
+  <li>长上下文用 <code>ring_attn_size</code>；超大模型用 <code>tensor_parallel_size</code>；</li>
+  <li>actor / critic 学习率分开调（5e-7 / 9e-6 是经验值起点）；</li>
+  <li>colocate 模式必须配 <code>--ds.enable_sleep + --vllm.enable_sleep</code> 才装得下。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch06.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">vLLM rollout 采样后端</div>
+  </a>
+  <a class="next" href="ch08.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">三种部署模式</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

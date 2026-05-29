@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>OpenRLHF · 中文 Tutorial 入门书</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">OpenRLHF</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：单机 PPO demo</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：四个角色</a></li>
+      <li><a data-num="05" href="ch05.html">Ray 在 OpenRLHF 里做什么</a></li>
+      <li><a data-num="06" href="ch06.html">vLLM rollout 采样后端</a></li>
+      <li><a data-num="07" href="ch07.html">DeepSpeed 训练后端</a></li>
+      <li><a data-num="08" href="ch08.html">三种部署模式</a></li>
+      <li><a data-num="09" href="ch09.html">算法：PPO / GRPO / RLOO / REINFORCE++</a></li>
+      <li><a data-num="10" href="ch10.html">自定义 Reward 与数据</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与排查</a></li>
+      <li><a data-num="12" href="ch12.html">案例：70B PPO 全流程</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  OpenRLHF
+</div>
+
+<div class="hero">
+  <h1>OpenRLHF</h1>
+  <p class="tagline">中文 Tutorial 入门书 · 千亿模型 PPO/GRPO 工业级 RLHF</p>
+  <div class="author">
+    📌 <code>OpenRLHF/OpenRLHF</code> · <code>main</code> · commit <code>6c6056daa522</code> (2026-05-26) · v0.10.3 ·
+    详见 <a href="../../VERSIONS.html">版本基线表</a>
+  </div>
+</div>
+
+<p class="lead">
+  OpenRLHF 是开源社区维护的、<strong>主打"千亿模型 PPO/GRPO 工业级 RLHF"的高性能分布式框架</strong>。
+  把 Ray + DeepSpeed + vLLM 三件套拼成统一架构，让 RLHF 中最慢的 rollout 阶段跑在 vLLM 上，吞吐 2-10× 提升。
+</p>
+
+<blockquote>
+  <p><strong>面向</strong>：想做"千亿模型 PPO/GRPO 工业级 RLHF"的工程师；对 Ray + vLLM 异构架构感兴趣的研究者。</p>
+  <p><strong>前置</strong>：理解 RLHF 基本三阶段（SFT/RM/PPO）；用过 Ray 或愿意学。</p>
+</blockquote>
+
+<h2 class="section"><span class="secnum">·</span>完整目录</h2>
+
+<table>
+  <thead>
+    <tr><th style="width:78px">章节</th><th>标题</th><th style="width:90px">状态</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>序</td>      <td>千亿模型 PPO 怎么训得动</td><td>✅</td></tr>
+    <tr><td>第 1 章</td> <td><a href="ch01.html">项目背景与定位</a></td><td>✅</td></tr>
+    <tr><td>第 2 章</td> <td><a href="ch02.html">安装与依赖（Ray / DeepSpeed / vLLM 三件套）</a></td><td>✅</td></tr>
+    <tr><td>第 3 章</td> <td><a href="ch03.html">快速上手：单机 PPO demo</a></td><td>✅</td></tr>
+    <tr><td>第 4 章</td> <td><a href="ch04.html">核心概念：Actor / Critic / Reference / Reward 四个角色</a></td><td>✅</td></tr>
+    <tr><td>第 5 章</td> <td><a href="ch05.html">Ray 在 OpenRLHF 里做什么</a></td><td>✅</td></tr>
+    <tr><td>第 6 章</td> <td><a href="ch06.html">vLLM rollout：采样为什么放在 vLLM</a></td><td>✅</td></tr>
+    <tr><td>第 7 章</td> <td><a href="ch07.html">DeepSpeed 训练后端配置</a></td><td>✅</td></tr>
+    <tr><td>第 8 章</td> <td><a href="ch08.html">三种部署模式：colocated / hybrid / fully distributed</a></td><td>✅</td></tr>
+    <tr><td>第 9 章</td> <td><a href="ch09.html">算法：PPO / GRPO / RLOO / REINFORCE++ / DAPO</a></td><td>✅</td></tr>
+    <tr><td>第 10 章</td><td><a href="ch10.html">自定义 Reward 函数与数据</a></td><td>✅</td></tr>
+    <tr><td>第 11 章</td><td><a href="ch11.html">常见错误：Ray 死锁、显存爆、KL 失控</a></td><td>✅</td></tr>
+    <tr><td>第 12 章</td><td><a href="ch12.html">案例：从 SFT 模型到 70B PPO</a></td><td>✅</td></tr>
+    <tr><td>第 13 章</td><td><a href="ch13.html">源码导读：Trainer / Strategy / Engine</a></td><td>✅</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">·</span>怎么读这本书</h2>
+
+<ul>
+  <li><strong>顺序读</strong>：第 1-4 章建立概念框架，5-8 章拆解技术栈，9 章选算法，10-12 章实战。</li>
+  <li><strong>实战派</strong>：直接看第 2-3 章把环境搭起来，遇到不理解的概念再回查第 4 章；第 12 章给出完整 70B PPO 案例。</li>
+  <li><strong>研究者</strong>：从第 4-5 章理解四角色 + Ray 编排，然后第 9 章看算法谱系，第 10 章看自定义 reward 怎么写。</li>
+</ul>
+
+<div class="callout tip">
+  <span class="label">配套源码</span>
+  <p><code>../../repos/openrlhf/</code> 已克隆好（commit <code>6c6056daa522</code>），书中所有源码引用都基于该 commit 精确成立。</p>
+</div>
+
+</main>
+</div>
+</body>
+</html>

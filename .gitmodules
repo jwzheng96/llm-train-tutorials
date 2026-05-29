@@ -1,0 +1,45 @@
+[submodule "tutorials/01-megatron-lm/megatron-lm"]
+	path = tutorials/01-megatron-lm/megatron-lm
+	url = https://github.com/NVIDIA/Megatron-LM.git
+[submodule "tutorials/02-deepspeed/deepspeed"]
+	path = tutorials/02-deepspeed/deepspeed
+	url = https://github.com/deepspeedai/DeepSpeed.git
+[submodule "tutorials/03-colossalai/colossalai"]
+	path = tutorials/03-colossalai/colossalai
+	url = https://github.com/hpcaitech/ColossalAI.git
+[submodule "tutorials/04-torchtitan/torchtitan"]
+	path = tutorials/04-torchtitan/torchtitan
+	url = https://github.com/pytorch/torchtitan.git
+[submodule "tutorials/05-nanotron/nanotron"]
+	path = tutorials/05-nanotron/nanotron
+	url = https://github.com/huggingface/nanotron.git
+[submodule "tutorials/06-nemo/nemo"]
+	path = tutorials/06-nemo/nemo
+	url = https://github.com/NVIDIA/NeMo.git
+[submodule "tutorials/07-llama-factory/llama-factory"]
+	path = tutorials/07-llama-factory/llama-factory
+	url = https://github.com/hiyouga/LLaMA-Factory.git
+[submodule "tutorials/08-ms-swift/ms-swift"]
+	path = tutorials/08-ms-swift/ms-swift
+	url = https://github.com/modelscope/ms-swift.git
+[submodule "tutorials/09-axolotl/axolotl"]
+	path = tutorials/09-axolotl/axolotl
+	url = https://github.com/axolotl-ai-cloud/axolotl.git
+[submodule "tutorials/10-unsloth/unsloth"]
+	path = tutorials/10-unsloth/unsloth
+	url = https://github.com/unslothai/unsloth.git
+[submodule "tutorials/11-xtuner/xtuner"]
+	path = tutorials/11-xtuner/xtuner
+	url = https://github.com/InternLM/xtuner.git
+[submodule "tutorials/12-trl/trl"]
+	path = tutorials/12-trl/trl
+	url = https://github.com/huggingface/trl.git
+[submodule "tutorials/13-openrlhf/openrlhf"]
+	path = tutorials/13-openrlhf/openrlhf
+	url = https://github.com/OpenRLHF/OpenRLHF.git
+[submodule "tutorials/14-verl/verl"]
+	path = tutorials/14-verl/verl
+	url = https://github.com/volcengine/verl.git
+[submodule "tutorials/15-peft/peft"]
+	path = tutorials/15-peft/peft
+	url = https://github.com/huggingface/peft.git

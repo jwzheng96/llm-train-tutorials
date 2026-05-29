@@ -1,0 +1,537 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 9 章 · Pipeline / 3D 并行 / MoE · DeepSpeed</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({
+  startOnLoad: true,
+  theme: 'neutral',
+  themeVariables: {
+    fontFamily: '-apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", sans-serif',
+    fontSize: '14px',
+    primaryColor: '#fbfaf6',
+    primaryTextColor: '#2a2723',
+    primaryBorderColor: '#8b1538',
+    lineColor: '#4d4a44',
+    secondaryColor: '#f3f1e8',
+    tertiaryColor: '#e9e6d9',
+    background: '#fbfaf6',
+    mainBkg: '#fbfaf6',
+    secondBkg: '#f3f1e8',
+    tertiaryTextColor: '#2a2723',
+    nodeBorder: '#c2bea9',
+    clusterBkg: '#f6f4eb',
+    clusterBorder: '#d6d3c4',
+    titleColor: '#8b1538',
+    edgeLabelBackground: '#fbfaf6',
+    textColor: '#2a2723'
+  },
+  flowchart: { htmlLabels: true, curve: 'basis' }
+});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">DeepSpeed</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与版本矩阵</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：第一次跑通 DeepSpeed</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：DeepSpeedEngine 与初始化流程</a></li>
+      <li><a data-num="05" href="ch05.html">ZeRO 三阶段拆解：到底分了什么、什么时候 all-…</a></li>
+      <li><a data-num="06" href="ch06.html">Offload：CPU / NVMe 卸载的代价与收益</a></li>
+      <li><a data-num="07" href="ch07.html">DeepSpeed config 全字段词典</a></li>
+      <li><a data-num="08" href="ch08.html">与 HuggingFace Trainer 集成的源码…</a></li>
+      <li class="current"><a data-num="09" href="ch09.html">Pipeline 引擎 / 3D 并行 / MoE</a></li>
+      <li><a data-num="10" href="ch10.html">DeepSpeed-Inference 与 DeepS…</a></li>
+      <li><a data-num="11" href="ch11.html">性能调优：bucket size / overlap …</a></li>
+      <li><a data-num="12" href="ch12.html">常见错误与解决：cpu_adam、stage 3 ha…</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：从 deepspeed.initialize…</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">DeepSpeed</a>
+  <span class="sep">›</span>
+  第 9 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 09</div>
+  <h1>Pipeline 引擎 / 3D 并行 / MoE</h1>
+  <div class="meta"><span>📌 源码引用基于 deepspeed/pipe/ 、 deepspeed/runtime/pipe/ 、 deepspeed/moe/ · commit 510ebe58e4e4 。</span></div>
+</div>
+
+<h2>9.1 为什么除了 ZeRO 还需要别的并行</h2>
+
+<p>ZeRO 是"数据并行 + 切优化器/梯度/参数"。它的瓶颈是：</p>
+
+<ul>
+  <li><strong>不切计算图</strong>：每张卡仍然完整 forward 一份模型；万亿参数光 forward 内的激活就装不下；</li>
+  <li><strong>所有卡都参与所有层</strong>：跨机带宽不够时，all-gather 时间占比飞涨；</li>
+  <li><strong>MoE 专家路由</strong>不是 ZeRO 能直接表达的并行。</li>
+</ul>
+
+<p>所以工业训练在 ZeRO 之上还要叠：</p>
+
+<table>
+  <thead><tr><th style="width:130px">并行维度</th><th>切什么</th><th>DS 模块</th></tr></thead>
+  <tbody>
+    <tr><td>DP（数据并行）</td>      <td>batch</td>                  <td>ZeRO（runtime/zero）</td></tr>
+    <tr><td>TP（张量并行）</td>      <td>权重矩阵列/行</td>           <td>runtime/tensor_parallel/（与 Megatron 互操作）</td></tr>
+    <tr><td>PP（流水线并行）</td>    <td>不同层放不同卡</td>           <td>deepspeed/pipe + runtime/pipe</td></tr>
+    <tr><td>EP（专家并行）</td>      <td>MoE 不同专家</td>             <td>deepspeed/moe</td></tr>
+    <tr><td>SP（序列并行）</td>      <td>长序列沿 seq 切</td>          <td>runtime/sequence_parallel</td></tr>
+  </tbody>
+</table>
+
+<h2>9.2 Pipeline 引擎：把模型切成 stage</h2>
+
+<p>Pipeline Parallel 的核心：把模型的层数 $L$ 分成 $S$ 段，每段放在一组 GPU 上。前向时数据像水管一样流过 stage 0 → 1 → ... → S-1。</p>
+
+<div class="mermaid">
+sequenceDiagram
+  participant S0 as Stage 0
+  participant S1 as Stage 1
+  participant S2 as Stage 2
+  S0->>S1: μbatch1 hidden
+  S0->>S1: μbatch2 hidden
+  S1->>S2: μbatch1 hidden
+  S0->>S1: μbatch3 hidden
+  S1->>S2: μbatch2 hidden
+  S2->>S2: μbatch1 loss
+  S2-->>S1: μbatch1 grad
+  S1->>S2: μbatch3 hidden
+  S2->>S2: μbatch2 loss
+</div>
+
+<p>关键效率指标——pipeline bubble 比例：</p>
+
+<p>$$\mathrm{bubble} = \frac{S - 1}{m + S - 1},\qquad m = \text{每步 micro batch 数}$$</p>
+
+<p>所以要让 PP 高效，必须把 micro batch 数 $m$ 设得远大于 stage 数 $S$。</p>
+
+<h3>怎么写 PP 训练脚本</h3>
+
+<p>DS 的 Pipeline 引擎需要你<strong>用 <code>PipelineModule</code> 重新组织模型</strong>：</p>
+
+<pre><code>from deepspeed.pipe import PipelineModule, LayerSpec
+
+# 把每层写成一个 LayerSpec（延迟实例化，节省显存）
+specs = [
+    LayerSpec(EmbeddingLayer, vocab_size, hidden_size),
+    *[LayerSpec(TransformerLayer, ...) for _ in range(num_layers)],
+    LayerSpec(LMHeadLayer, hidden_size, vocab_size),
+]
+
+model = PipelineModule(
+    layers=specs,
+    num_stages=8,                         # 分成 8 段
+    partition_method="uniform",           # 均匀分；其他：parameters / type:Transformer
+    loss_fn=lambda outputs, labels: ...,
+    activation_checkpoint_interval=1,
+)
+
+engine, _, _, _ = deepspeed.initialize(
+    args=args, model=model, model_parameters=model.parameters()
+)
+
+# 训练循环用 train_batch() 而不是手写 forward/backward
+loss = engine.train_batch(data_iter)</code></pre>
+
+<p>注意：</p>
+
+<ul>
+  <li><strong>不再调 <code>backward / step</code></strong>，而是 <code>train_batch()</code>，它会一次性塞 $m$ 个 micro batch；</li>
+  <li><strong>数据迭代器</strong>要在所有 stage 上都拿到对应 micro batch；</li>
+  <li><strong>loss 计算只在最后一个 stage 进行</strong>。</li>
+</ul>
+
+<h2>9.3 3D 并行：ZeRO × TP × PP</h2>
+
+<p>千亿模型训练几乎都是 3D 并行：</p>
+
+<table>
+  <thead><tr><th>例</th><th>WORLD</th><th>TP</th><th>PP</th><th>DP</th></tr></thead>
+  <tbody>
+    <tr><td>175B 训练（论文配置）</td><td>1024</td><td>8</td><td>16</td><td>8</td></tr>
+    <tr><td>70B 8 节点 × 8 卡</td>     <td>64</td>  <td>4</td><td>4</td>  <td>4</td></tr>
+    <tr><td>13B 单机 8 卡</td>          <td>8</td>   <td>2</td><td>2</td>  <td>2</td></tr>
+  </tbody>
+</table>
+
+<p>关系：</p>
+<p>$$W = \mathrm{TP} \times \mathrm{PP} \times \mathrm{DP}$$</p>
+
+<p>DS 自己只完整实现 PP + ZeRO；TP 通常借 Megatron 的实现。HF 内部的 Megatron-DeepSpeed fork 就是把两者拼起来训了 MT-NLG 530B。</p>
+
+<h3>DS 自带的 tensor parallel</h3>
+
+<p><code>deepspeed/runtime/tensor_parallel/</code> 是 DS 近几年的新模块。比起 Megatron-LM 的 TP 更轻量，能配合 ZeRO 用。配置举例：</p>
+
+<pre><code>{
+  "tensor_parallel": {
+    "tp_size": 4,
+    "tp_grain_size": 8
+  },
+  "zero_optimization": {
+    "stage": 2
+  }
+}</code></pre>
+
+<p>仓库 <code>examples/deepspeed/ds_z2_autotp_config.json</code>（如 LLaMA-Factory 也带了一份）就是 ZeRO-2 + 自动 TP 的实验性配置。</p>
+
+<h2>9.4 MoE：专家并行</h2>
+
+<p>MoE（Mixture of Experts）每层有 $E$ 个 expert，每个 token 路由到 top-$k$ 个 expert。问题：</p>
+
+<ul>
+  <li>$E$ 通常很大（8/16/64/256），不可能每张卡都存所有 expert；</li>
+  <li>需要把 expert 切到不同卡，token 跨卡通信完成。</li>
+</ul>
+
+<p>DS 在 <code>deepspeed/moe/</code> 提供 <code>MoE</code> layer：</p>
+
+<pre><code>from deepspeed.moe.layer import MoE
+
+class MoEBlock(nn.Module):
+    def __init__(self, dim, num_experts, ep_size):
+        super().__init__()
+        self.moe = MoE(
+            hidden_size=dim,
+            expert=Expert(dim),
+            num_experts=num_experts,
+            ep_size=ep_size,          # expert 并行度
+            k=2,                       # top-2 路由
+            min_capacity=4,
+            use_residual=False,
+        )
+    def forward(self, x):
+        out, l_aux, exp_counts = self.moe(x)
+        return out, l_aux</code></pre>
+
+<p><code>l_aux</code> 是负载均衡辅助 loss，要加到主 loss 上：</p>
+
+<pre><code>loss = main_loss + 0.01 * l_aux</code></pre>
+
+<p>在 ds_config 中相关字段：</p>
+
+<pre><code>{
+  "zero_optimization": {
+    "stage": 2,
+    "moe_layer_size_threshold": 0,
+    "moe_min_capacity": 4
+  }
+}</code></pre>
+
+<h2>9.5 Sequence Parallel：长上下文必备</h2>
+
+<p>当 sequence length $L$ 很长（32K / 128K / 1M），单卡装不下 attention 矩阵（$O(L^2)$）。SP 把序列沿 seq 维度切到不同卡：</p>
+
+<table>
+  <thead><tr><th>策略</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td>Ulysses</td>           <td>DS 经典 SP；attention 沿 head 切，前后用 all-to-all</td></tr>
+    <tr><td>Arctic Long Sequence</td><td>Snowflake 与 DS 合作的 SP，能训 8M 上下文</td></tr>
+    <tr><td>Ring Attention</td>     <td>沿 seq 切，attention 跨卡做 ring；不是 DS 内置但相关</td></tr>
+  </tbody>
+</table>
+
+<p>DS 中开启：</p>
+
+<pre><code>{
+  "sequence_parallel_size": 4
+}</code></pre>
+
+<h2>9.6 实战层次推荐</h2>
+
+<table>
+  <thead><tr><th>模型规模 / 资源</th><th>推荐并行组合</th></tr></thead>
+  <tbody>
+    <tr><td>7B / 单机 4 卡</td>          <td>ZeRO-2</td></tr>
+    <tr><td>13B / 单机 8 卡</td>         <td>ZeRO-2 / 3</td></tr>
+    <tr><td>70B / 8 节点 × 8 卡</td>     <td>ZeRO-3 + 可能加 TP=2</td></tr>
+    <tr><td>175B / 64 节点 × 8 卡</td>   <td>Megatron-DeepSpeed：TP × PP × DP（用 mpu）</td></tr>
+    <tr><td>MoE 混合专家</td>            <td>EP + ZeRO-2</td></tr>
+    <tr><td>128K 长上下文 + 13B</td>     <td>ZeRO-3 + SP</td></tr>
+    <tr><td>万亿参数</td>                 <td>3D + MoE + SP，必须用 Megatron-DeepSpeed</td></tr>
+  </tbody>
+</table>
+
+<h2>9.7 与 Megatron-LM 的关系</h2>
+
+<p>第 1 章已经讲过 DS 和 Megatron 的对比。这里给一张实战上的"分工图"：</p>
+
+<div class="mermaid">
+flowchart LR
+  Train["训练任务"]
+  Train --> DP[ZeRO 切优化器/梯度/参数 - DeepSpeed]
+  Train --> TP[张量并行 - Megatron-LM mpu]
+  Train --> PP[流水线并行 - DeepSpeed 或 Megatron]
+  Train --> EP[专家并行 - DeepSpeed MoE]
+  Train --> SP[序列并行 - DS Ulysses / Arctic]
+
+  DP --> Engine[DeepSpeedEngine]
+  TP --> Engine
+  PP --> Engine
+  EP --> Engine
+  SP --> Engine
+</div>
+
+<p>它们通过 <strong>mpu（model parallel utility）</strong> 互相握手——你在 <code>deepspeed.initialize(..., mpu=mpu)</code> 时传入 Megatron 的 mpu 对象，DS 就能知道哪几张卡属于同一个 TP/PP 组，从而正确处理 ZeRO。</p>
+
+<h2>9.9 <code>PipelineModule</code> 的构造细节</h2>
+
+<p>9.2 提到 PP 训练要"用 <code>PipelineModule</code> 重新组织模型"。这一节展开看里面长什么样。源码在 <code>deepspeed/runtime/pipe/module.py</code>。</p>
+
+<h3>9.9.1 <code>LayerSpec</code>（延迟实例化）</h3>
+
+<pre><code># pipe/module.py:30–75
+class LayerSpec:
+    def __init__(self, typename, *module_args, **module_kwargs):
+        self.typename     = typename
+        self.module_args  = module_args
+        self.module_kwargs= module_kwargs
+    def build(self):
+        return self.typename(*self.module_args, **self.module_kwargs)</code></pre>
+
+<p>为什么要延迟？因为 <code>PipelineModule</code> 是 N 张卡都跑同一份代码，每张只持有自己 stage 的层；如果在所有 rank 都先把全模型实例化一遍再扔掉别人那部分，<strong>峰值显存会等于完整模型</strong>，ZeRO-3 的省显存意义就没了。<code>LayerSpec</code> 让每张卡只 <code>build()</code> 自己负责的层。</p>
+
+<h3>9.9.2 <code>TiedLayerSpec</code>（权重 tying）</h3>
+
+<pre><code># pipe/module.py:77–84
+class TiedLayerSpec(LayerSpec):
+    def __init__(self, key, typename, *args, tied_weight_attr=['weight'], forward_fn=None, **kwargs):
+        ...</code></pre>
+
+<p>典型场景：embedding 和 LM head 共享同一份权重，但它们位于 PP 的<strong>第一个 stage 和最后一个 stage</strong>——跨 stage tied。<code>key</code> 是 tying 的唯一标识，<code>tied_weight_attr</code> 列出要 tied 的 attr（默认 <code>['weight']</code>，bias 一般不 tied）。引擎会在 backward 时跨 stage 把 tied 梯度 all-reduce（对应 9.10 里的 <code>ReduceTiedGrads</code> 指令）。</p>
+
+<h3>9.9.3 <code>partition_method</code> 三种取值</h3>
+
+<table>
+  <thead><tr><th style="width:200px">取值</th><th>切法</th><th>什么时候用</th></tr></thead>
+  <tbody>
+    <tr><td><code>"parameters"</code>（默认）</td>      <td>按参数数量均分</td>     <td>大多数情况；自动平衡显存</td></tr>
+    <tr><td><code>"uniform"</code></td>                <td>按层数均分</td>          <td>每层同形（纯 Transformer）时</td></tr>
+    <tr><td><code>"type:Transformer"</code></td>       <td>只数指定类型层均分</td>   <td>有 embedding / LM head 这种"非均匀"层</td></tr>
+  </tbody>
+</table>
+
+<h2>9.10 Pipeline schedule 全表 & <code>PipeInstruction</code></h2>
+
+<p>9.2 那张 1F1B 示意图实际对应 <code>deepspeed/runtime/pipe/schedule.py</code> 的 <code>TrainSchedule</code>（line 189–299）。读这个文件能让 PP 的"为什么各 stage 做的事不一样"完全可视化。</p>
+
+<h3>9.10.1 三种 schedule</h3>
+
+<table>
+  <thead><tr><th style="width:200px">schedule</th><th>用途</th><th>关键特性</th></tr></thead>
+  <tbody>
+    <tr><td><code>TrainSchedule</code></td>             <td>训练（1F1B）</td>      <td>总步数 = <code>2*(μbatch + stages - 1)</code>；交错 forward / backward；buffer 数 = <code>max(2, min(stages - stage_id, μbatch))</code></td></tr>
+    <tr><td><code>InferenceSchedule</code></td>         <td>推理 / 验证</td>        <td>总步数 = <code>μbatch + stages - 1</code>；只 2 个 buffer；按 stage_id 奇偶错开 send/recv 避免死锁</td></tr>
+    <tr><td><code>DataParallelSchedule</code></td>       <td>退化态 / 单 stage</td>  <td>等价 DDP：load → fwd → bwd → reduce → step</td></tr>
+  </tbody>
+</table>
+
+<h3>9.10.2 10 种 <code>PipeInstruction</code>（schedule.py:327–495）</h3>
+
+<table>
+  <thead><tr><th style="width:230px">指令</th><th>做什么</th><th>由谁发起</th></tr></thead>
+  <tbody>
+    <tr><td><code>LoadMicroBatch(buf_id)</code></td>     <td>从 <code>data_iterator</code> 取下个 μbatch，存到 <code>pipe_buffers['inputs'][buf_id]</code></td><td>stage 0 拿 input；stage N-1 拿 label</td></tr>
+    <tr><td><code>ForwardPass(buf_id)</code></td>         <td>执行 <code>self.module[local_start:local_stop](inputs[buf_id])</code></td><td>所有 stage</td></tr>
+    <tr><td><code>BackwardPass(buf_id)</code></td>        <td><code>torch.autograd.backward(outputs[buf_id], grad_tensors=...)</code></td><td>所有 stage</td></tr>
+    <tr><td><code>SendActivation(buf_id)</code></td>      <td>把 outputs 发给下一 stage</td><td>非末尾 stage</td></tr>
+    <tr><td><code>RecvActivation(buf_id)</code></td>      <td>从上一 stage 收 input</td><td>非首 stage</td></tr>
+    <tr><td><code>SendGrad(buf_id)</code></td>            <td>反向 activation 梯度回上一 stage</td><td>非首 stage</td></tr>
+    <tr><td><code>RecvGrad(buf_id)</code></td>             <td>从下一 stage 收 activation 梯度</td><td>非末尾 stage</td></tr>
+    <tr><td><code>ReduceGrads()</code></td>                <td>本 stage 内 DP all-reduce 梯度</td><td>所有 stage</td></tr>
+    <tr><td><code>ReduceTiedGrads()</code></td>            <td>跨 stage all-reduce tied 权重（9.9.2）</td><td>含 tied 的 stage</td></tr>
+    <tr><td><code>OptimizerStep()</code></td>              <td>zero_grad + optimizer.step + lr_scheduler.step</td><td>所有 stage</td></tr>
+  </tbody>
+</table>
+
+<p><code>PipelineEngine._exec_schedule()</code>（engine.py:1364 附近）就是一个 <code>for cmd in schedule: _INSTRUCTION_MAP[type(cmd)](cmd)</code> 的 dispatch 循环。看 hang 时可以打印这个循环卡在哪条指令。</p>
+
+<div class="callout">
+  <span class="label">关键</span>
+  <code>train_batch()</code> 只在<strong>最后一个 stage</strong> 返回 loss（engine.py:425），别的 stage 返回 <code>None</code>。
+  如果你写 <code>print(loss.item())</code>，<strong>中间 stage 会报 NoneType</strong> —— 必须 <code>if engine.is_last_stage(): print(...)</code>。
+</div>
+
+<h2>9.11 <code>ProcessTopology</code>：3D 世界的笛卡尔坐标</h2>
+
+<p>当 DP × TP × PP × EP 同时存在时，"我是哪张卡"已经不能用一个全局 rank 说清楚——你属于某个 DP 组的第几个、某个 PP 段的第几个、某个 TP 内的第几个。<code>deepspeed/runtime/pipe/topology.py</code>（line 12–126）的 <code>ProcessTopology</code> 就是这套多维坐标系。</p>
+
+<pre><code># 形如：3D 训练 24 张卡，PP=4 / DP=3 / TP=2
+topo = ProcessTopology(
+    axes=['pipe', 'data', 'model'],
+    dims=[4, 3, 2]
+)
+# 拿到 (pipe=2, data=1, model=0) 对应的全局 rank
+g_rank = topo.get_rank(pipe=2, data=1, model=0)
+# 沿 data 轴的所有 rank（用来建 DP 通信组）
+dp_ranks = topo.get_axis_comm_lists('data')</code></pre>
+
+<p>关键方法：</p>
+
+<table>
+  <thead><tr><th style="width:230px">方法</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>get_rank(**kwargs)</code></td>            <td>多维坐标 → 全局 rank（行主序映射，line 49）</td></tr>
+    <tr><td><code>filter_match(**kwargs)</code></td>        <td>给定部分坐标，返回所有匹配的 rank（line 167）</td></tr>
+    <tr><td><code>get_axis_comm_lists(axis)</code></td>     <td>建 NCCL 通信组用，沿某轴的 rank 列表（line 127）</td></tr>
+  </tbody>
+</table>
+
+<p><code>PipelineParallelGrid</code> 是 <code>ProcessTopology</code> 的训练侧包装，提供 <code>get_stage_id() / get_data_parallel_group() / get_pipe_parallel_group()</code> 等便捷接口。多机调度的 P2P 通信靠 <code>deepspeed/runtime/pipe/p2p.py</code>，里面 <code>send(tensor, dest_stage)</code> / <code>recv(tensor, src_stage)</code> 是真正发收的两个函数。</p>
+
+<h2>9.12 MoE 关键参数源码解读</h2>
+
+<p>9.4 给出了 MoE layer 的用法，这里展开三个最容易踩坑的参数。源码在 <code>deepspeed/moe/sharded_moe.py</code> 与 <code>deepspeed/moe/layer.py</code>。</p>
+
+<h3>9.12.1 <code>capacity_factor</code></h3>
+
+<p>每个 expert 在一个 batch 内只接收固定数量的 token（avoid OOM）：</p>
+
+<pre><code># sharded_moe.py:168
+capacity = ceil((num_tokens / num_experts) * capacity_factor)</code></pre>
+
+<p><code>capacity_factor=1.0</code> 表示理想均匀分布——但路由器很难做到 100% 均匀，所以默认 1.0 一定会丢 token。常见取值 1.25–2.0。<code>drop_tokens=False</code> 时（line 216）capacity 自动扩到 <code>max(exp_counts)</code> 不丢任何 token，代价是显存峰值由最忙的 expert 决定。</p>
+
+<h3>9.12.2 Random Token Selection（RTS）</h3>
+
+<p>当某 expert 路由数 &gt; capacity 时，谁被丢？传统做法是按 router 分数排，分数低的丢。RTS（sharded_moe.py:233）改成<strong>随机选</strong>该 expert 容量内保留的 token，理由：避免路由器固化"偏爱某些位置"，提高负载均衡。打开 <code>use_rts=True</code> 即用。</p>
+
+<h3>9.12.3 <code>l_aux</code> 辅助损失的公式</h3>
+
+<pre><code># sharded_moe.py:231
+l_aux = sum_e( mean(gates[e]) * mean(mask1[e]) ) * num_experts</code></pre>
+
+<p><code>mean(gates[e])</code> 是 expert e 收到的平均路由概率，<code>mean(mask1[e])</code> 是 expert e 实际被选 top-1 的频率。两者乘积反映"概率分布与实际选择是否一致"，乘以 <code>num_experts</code> 归一到 [1, +∞)。<strong>训练时必须手动加进总 loss</strong>：</p>
+
+<pre><code>loss = main_loss + 0.01 * l_aux   # 0.01 是经验权重，论文常用范围 0.01–0.1</code></pre>
+
+<p>不加的话路由器没动力均衡，几步之后所有 token 都路由到同一个 expert，其余 expert 死掉。</p>
+
+<h3>9.12.4 <code>_AllToAll</code> autograd Function</h3>
+
+<p>MoE 的核心通信是 token 在 expert 之间跨卡重新分发，用的是自定义的 <code>_AllToAll</code>（sharded_moe.py:97–109）：</p>
+
+<pre><code>class _AllToAll(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, group, input): ...   # dist.all_to_all_single
+    @staticmethod
+    def backward(ctx, grad_output): ...   # 反方向再 all_to_all 一次</code></pre>
+
+<p>这个 Function 的存在让 MoE 的 backward 自动对齐 token 路由，不需要用户写任何通信代码。</p>
+
+<h2>9.13 AutoTP：怎么自动把 HF 模型切成 TP</h2>
+
+<p>2025-03 引入的 AutoTP（<code>deepspeed/module_inject/auto_tp.py</code>）的目标是让用户不写一行 policy 代码就能 TP。核心流程：</p>
+
+<div class="mermaid">
+flowchart LR
+  Model[HF 模型] --> Scan["AutoTP.tp_parser(model)<br/>auto_tp.py:288–340"]
+  Scan --> Match{"匹配 replace_policies registry<br/>(GPT/BERT/LLaMA/Falcon/...)"}
+  Match -- 命中 --> Pol["返回 (client_module, policy)<br/>列表"]
+  Pol --> Slice["ReplaceWithTensorSlicing.copy()<br/>或 strided_copy()"]
+  Slice --> Loaded["TP 分片后的 model"]
+</div>
+
+<table>
+  <thead><tr><th style="width:280px">组件</th><th>位置</th><th>作用</th></tr></thead>
+  <tbody>
+    <tr><td><code>AutoTP.tp_parser()</code></td>                     <td>auto_tp.py:288–340</td><td>扫模型树，识别可 TP 的层类型；不支持的（GPT2、XLNet 等）跳过</td></tr>
+    <tr><td><code>replace_policies</code> dict</td>                  <td>replace_policy.py</td>  <td>model family → TransformerPolicy 子类（定义 attention/mlp/layernorm 切法）</td></tr>
+    <tr><td><code>ReplaceWithTensorSlicing.copy()</code></td>        <td>auto_tp.py:99</td>      <td>1D / 2D 简单切片（按 outer 或 inner 维度）</td></tr>
+    <tr><td><code>ReplaceWithTensorSlicing.strided_copy()</code></td><td>auto_tp.py:50</td>      <td>QKV / 多头 fused weight 的"三路 stride 复制"</td></tr>
+    <tr><td><code>Loading.is_load_module()</code></td>                <td>auto_tp.py:135</td>     <td>白名单：<code>nn.Linear / nn.Embedding / nn.LayerNorm</code> + HF 的 <code>LlamaRMSNorm / FalconLinear</code> 等</td></tr>
+  </tbody>
+</table>
+
+<p>QKV fused 切法的麻烦在于：保存的 checkpoint 把 Q/K/V 三个矩阵<strong>按 hidden 维拼起来</strong>，TP 又要按 head 维切。<code>strided_copy</code> 的作用就是先按外维切 3 份 → 再在每份内部按 head 切 → 最后按 TP rank 重组。读这一段是理解 AutoTP 的难点也是它最聪明的地方。</p>
+
+<h2>9.14 Sequence Parallel：Ulysses 与 ALST</h2>
+
+<p>9.5 概述了 SP 的两种风格——这里展开 DS 自家 Ulysses 的实现细节。源码在 <code>deepspeed/sequence/</code>。</p>
+
+<h3>9.14.1 attention 沿 head 切 + 两次 all-to-all</h3>
+
+<p>Ulysses 的核心做法：在 attention 前后各做一次 <code>all_to_all_single</code>，前者把"seq 分布 / head 完整"变成"seq 完整 / head 分布"，后者反过来。这样 attention 计算用的是完整 sequence（normal attention 不变），但每张卡只算一部分 head。</p>
+
+<table>
+  <thead><tr><th style="width:280px">函数</th><th>位置</th><th>作用</th></tr></thead>
+  <tbody>
+    <tr><td><code>_generate_layout_params()</code></td>          <td>sequence/layer.py:19</td>   <td>计算前后两次 reshape/permute 的索引</td></tr>
+    <tr><td><code>pre_all2all_fun()</code></td>                   <td>sequence/layer.py:74</td>  <td>all_to_all 前的 reshape</td></tr>
+    <tr><td><code>post_all2all()</code></td>                      <td>sequence/layer.py:59</td>  <td>all_to_all 后的 reshape</td></tr>
+    <tr><td><code>uneven_heads_all2all()</code></td>              <td>sequence/layer.py:111</td> <td>head 数不能被 SP world 整除时的"补 0 + 再切"</td></tr>
+    <tr><td><code>apply_rotary_pos_emb()</code></td>              <td>sequence/layer.py:93</td>  <td>RoPE 在切了 head 之后的版本（rotate_half + cos/sin）</td></tr>
+  </tbody>
+</table>
+
+<h3>9.14.2 Arctic Long Sequence Training（ALST）</h3>
+
+<p>2025-06 上线的 ALST 把 Ulysses 推到百万 token 级别。新加了一个文件 <code>deepspeed/sequence/fpdt_layer.py</code>（约 60 KB），把 FlashAttention 风格的分块 attention、动态稀疏、激活分块下放到 sequence 子系统。同目录的 <code>auto_sp.py</code> 是 "auto sequence parallel"——在 model trace 时识别 attention 模块，自动插入 SP 包装，类似 AutoTP 的思路。</p>
+
+<p>开启入口：<code>ds_config.json</code> 顶层加 <code>"sequence_parallel_size": 4</code>（按你的 SP 度），DS 在 <code>deepspeed.initialize()</code> 时检测到非 1 就调 <code>auto_sp</code> 包模型。</p>
+
+<h2>9.15 Domino：把 TP 通信推到 backward 才同步</h2>
+
+<p>2024-11 引入的 Domino（<code>deepspeed/runtime/domino/</code>）解决一个具体问题：传统 TP 列并行的 forward 后必须 all-reduce，<strong>计算和通信是串行的</strong>。Domino 让 all-reduce 异步发出但<strong>不立刻 wait</strong>，等到 backward 第一次用到这块梯度时再 wait。</p>
+
+<table>
+  <thead><tr><th style="width:280px">类 / 函数</th><th>位置</th><th>作用</th></tr></thead>
+  <tbody>
+    <tr><td><code>DominoAsyncColumnParallelLinear</code></td> <td>domino/async_linear.py:11</td><td>异步列并行 Linear；返回 tensor + 暂存的 handle</td></tr>
+    <tr><td><code>RowParallelLinearNoComm</code></td>         <td>domino/async_linear.py</td>   <td>行并行 Linear 不在 forward 做通信；通信由 backward 触发</td></tr>
+    <tr><td><code>DominoUtil.HANDLE_DIC</code></td>            <td>domino/transformer.py:34–40</td><td>module → 待 wait 的通信 handle 字典</td></tr>
+    <tr><td><code>NoOper</code> autograd Function</td>         <td>domino/transformer.py:50–71</td><td>backward 时调 <code>handle.wait()</code> 把同步推迟到此处</td></tr>
+  </tbody>
+</table>
+
+<p>挂法：当前要用 Domino 必须改模型代码——把 <code>nn.Linear</code> 换成 <code>DominoAsyncColumnParallelLinear</code> / <code>RowParallelLinearNoComm</code>。DS 暂时<strong>不通过 config 一键启用</strong>，主要作为 "想要 TP 极致性能 + 不怕改代码" 的进阶选项。</p>
+
+<h2>9.16 这章你需要带走什么</h2>
+
+<ul>
+  <li>知道 ZeRO 只是数据并行，<strong>真正的 3D 训练还要 TP/PP/EP/SP</strong>；</li>
+  <li>知道 DS 的 Pipeline 用 <code>PipelineModule</code> 重写模型，<code>LayerSpec</code> / <code>TiedLayerSpec</code> 是延迟实例化的关键；</li>
+  <li>能在 hang / 性能问题时按 <code>PipeInstruction</code> 表对应到具体源码行；</li>
+  <li>知道 MoE 路由的 <code>l_aux</code> loss 不能忘加，<code>capacity_factor</code> / RTS 怎么取；</li>
+  <li>知道 AutoTP 的注入流程靠的是 <code>tp_parser</code> + <code>replace_policies</code> + <code>strided_copy</code>；</li>
+  <li>知道 Ulysses 是两次 all-to-all + head/seq 维度切换；Domino 是把 TP allreduce 推迟到 backward；</li>
+  <li>知道工业级千亿训练通常走 Megatron-DeepSpeed，而不是单纯 DS。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch08.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">与 HuggingFace Trainer 集成的源码路径</div>
+  </a>
+  <a class="next" href="ch10.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">DeepSpeed-Inference 与 DeepSpeed-MII</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

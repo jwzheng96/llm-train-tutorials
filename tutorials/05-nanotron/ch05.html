@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 5 章 · TP/PP/DP 实现 · nanotron</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">nanotron</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与最小依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 tiny GPT</a></li>
+    <li><a data-num="04" href="ch04.html">ParallelContext</a></li>
+    <li class="current"><a data-num="05" href="ch05.html">TP/PP/DP 实现</a></li>
+    <li><a data-num="06" href="ch06.html">Distributed Optimizer</a></li>
+    <li><a data-num="07" href="ch07.html">配置：dataclass + YAML</a></li>
+    <li><a data-num="08" href="ch08.html">Nanoset 数据流水线</a></li>
+    <li><a data-num="09" href="ch09.html">模型层实现</a></li>
+    <li><a data-num="10" href="ch10.html">训练循环与 checkpoint</a></li>
+    <li><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">nanotron → HF</a></li>
+    <li><a data-num="13" href="ch13.html">5000 行通读路线</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">nanotron</a><span class="sep">›</span>第 5 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 05</div>
+  <h1>3D 并行的实现：TP / PP / DP 各占几行</h1>
+  <div class="meta"><span>📌 commit <code>2411b02</code></span><span>读源码学分布式</span></div>
+</div>
+
+<p class="lead">nanotron 的最大教育价值是<strong>"3D 并行实现都很短"</strong>。本章把 TP / PP / DP 的核心代码摘出来看。</p>
+
+<h2 class="section"><span class="secnum">5.1</span>TP：TensorParallelColumnLinear（~100 行）</h2>
+
+<p>看 <code>src/nanotron/parallel/tensor_parallel/nn.py</code>：</p>
+
+<pre><code>class TensorParallelColumnLinear(nn.Linear):
+    def __init__(self, in_features, out_features, pg, mode, ...):
+        # 切 output 维度
+        local_out = out_features // pg.size()
+        super().__init__(in_features, local_out, bias=bias)
+        self.pg = pg                       # tp process group
+        self.mode = mode                    # ALL_REDUCE / REDUCE_SCATTER
+
+    def forward(self, x):
+        # 1) input：所有 rank 完整
+        if self.mode == "ALL_REDUCE":
+            y = F.linear(x, self.weight, self.bias)
+            return y                       # output 是 sharded（每 rank 1/N 列）
+        else:  # REDUCE_SCATTER
+            x_full = all_gather(x, self.pg)
+            y = F.linear(x_full, self.weight, self.bias)
+            return y</code></pre>
+
+<pre><code>class TensorParallelRowLinear(nn.Linear):
+    def __init__(self, in_features, out_features, pg, mode, ...):
+        local_in = in_features // pg.size()
+        super().__init__(local_in, out_features, bias=bias)
+        ...
+
+    def forward(self, x):
+        # x 是 input 维切的
+        y = F.linear(x, self.weight, self.bias)
+        if self.mode == "ALL_REDUCE":
+            y = all_reduce(y, self.pg)     # 完整 output
+        else:
+            y = reduce_scatter(y, self.pg)
+        return y</code></pre>
+
+<p>就这么简单。Llama 的 Attention 用 ColumnLinear (q/k/v) + RowLinear (o)，MLP 类似。</p>
+
+<h2 class="section"><span class="secnum">5.2</span>PP：1F1B schedule（~200 行）</h2>
+
+<p>看 <code>src/nanotron/parallel/pipeline_parallel/engine.py</code>：</p>
+
+<pre><code>class OneForwardOneBackwardPipelineEngine:
+    def step(self, model, data_iter, criterion, optimizer):
+        num_microbatches = config.num_microbatches
+        pp_size = pg.size()
+
+        # warm-up：每个 stage 跑 (pp_size - pp_rank - 1) 个 forward
+        warmup_steps = pp_size - pp_rank - 1
+        for _ in range(warmup_steps):
+            input = recv_from_prev_stage()
+            output = forward(model, input)
+            send_to_next_stage(output)
+
+        # 1F1B：每跑一个 forward 跑一个 backward
+        for _ in range(num_microbatches - warmup_steps):
+            input = recv_from_prev_stage()
+            output = forward(model, input)
+            send_to_next_stage(output)
+            grad = recv_grad_from_next_stage()
+            input_grad = backward(output, grad)
+            send_grad_to_prev_stage(input_grad)
+
+        # cool-down：剩下的 backward
+        for _ in range(warmup_steps):
+            grad = recv_grad_from_next_stage()
+            input_grad = backward(output, grad)
+            send_grad_to_prev_stage(input_grad)</code></pre>
+
+<p>实际代码有更多细节（buffer 管理 / loss accumulation），但核心就这个 schedule。</p>
+
+<h2 class="section"><span class="secnum">5.3</span>DP：DistributedDataParallel + 梯度 all-reduce</h2>
+
+<p>nanotron 没用 PyTorch 自带的 DDP，而是自己实现了一个：</p>
+
+<pre><code># src/nanotron/parallel/data_parallel/utils.py
+def sync_gradients(model, dp_pg):
+    """backward 完后调一次，把每张卡的梯度 all-reduce 求平均"""
+    for p in model.parameters():
+        if p.grad is not None:
+            dist.all_reduce(p.grad, op=dist.ReduceOp.AVG, group=dp_pg)</code></pre>
+
+<p>核心就一个 all-reduce 循环。生产代码还有梯度 bucket、async 通信等优化。</p>
+
+<h2 class="section"><span class="secnum">5.4</span>三种并行怎么组合</h2>
+
+<p>看 <code>src/nanotron/trainer.py</code> 训练循环：</p>
+
+<pre><code>def training_step(self, batch):
+    if self.pp_size &gt; 1:
+        loss = self.pp_engine.step(self.model, batch, self.criterion, self.optimizer)
+    else:
+        with self.tp_context():
+            output = self.model(batch)
+            loss = self.criterion(output, batch.target)
+            loss.backward()
+
+    # DP 同步梯度
+    if self.dp_size &gt; 1:
+        self.sync_gradients()
+
+    self.optimizer.step()
+    self.optimizer.zero_grad()</code></pre>
+
+<p>清晰的三层：TP 内部 forward；PP schedule 控制 stage 之间；DP 同步梯度。</p>
+
+<h2 class="section"><span class="secnum">5.5</span>TP mode：ALL_REDUCE vs REDUCE_SCATTER</h2>
+
+<table>
+  <thead><tr><th></th><th>ALL_REDUCE</th><th>REDUCE_SCATTER（SP 风格）</th></tr></thead>
+  <tbody>
+    <tr><td>TP 之间通信</td><td>output 在 RowLinear 处 all-reduce</td><td>output 在 RowLinear 处 reduce-scatter（结果 seq 切）</td></tr>
+    <tr><td>activation 内存</td><td>full sequence × full hidden</td><td>seq/N × full hidden</td></tr>
+    <tr><td>需配合 SequenceParallel</td><td>不</td><td>需要</td></tr>
+    <tr><td>通信量</td><td>所有 token 的 hidden</td><td>1/N token</td></tr>
+  </tbody>
+</table>
+
+<p>大模型 / 长序列推荐 REDUCE_SCATTER 模式（即 Megatron 的 SP）。</p>
+
+<h2 class="section"><span class="secnum">5.6</span>这章你需要带走的</h2>
+<ul>
+  <li>TP ColumnLinear / RowLinear 各 ~100 行，跟 Megatron 思路一致；</li>
+  <li>PP 1F1B 主流程 ~50 行：warmup → 1F1B → cool-down；</li>
+  <li>DP 自家实现 = 一个梯度 all-reduce 循环；</li>
+  <li>TP mode 选 REDUCE_SCATTER + SP 在长序列省 activation；</li>
+  <li><strong>读 nanotron 的 TP/PP 源码是入门分布式训练的最佳途径</strong>。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch04.html"><div class="direction">← 上一章</div><div class="title">ParallelContext</div></a>
+  <a class="next" href="ch06.html"><div class="direction">下一章 →</div><div class="title">Distributed Optimizer</div></a>
+</div>
+</main></div></body></html>

@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 2 章 · 安装 · Axolotl</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Axolotl</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li class="current"><a data-num="02" href="ch02.html">安装：Docker / Modal / 本地</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 QLoRA</a></li>
+    <li><a data-num="04" href="ch04.html">配置文件结构</a></li>
+    <li><a data-num="05" href="ch05.html">数据集格式与 type</a></li>
+    <li><a data-num="06" href="ch06.html">训练算法</a></li>
+    <li><a data-num="07" href="ch07.html">PEFT 与量化</a></li>
+    <li><a data-num="08" href="ch08.html">DeepSpeed / FSDP</a></li>
+    <li><a data-num="09" href="ch09.html">自定义 prompt 模板</a></li>
+    <li><a data-num="10" href="ch10.html">实战：Hermes 风格对话</a></li>
+    <li><a data-num="11" href="ch11.html">常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">导出与 Inference</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">Axolotl</a><span class="sep">›</span>第 2 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 02</div>
+  <h1>安装：Docker / Modal / 本地</h1>
+  <div class="meta"><span>📌 commit <code>ab1a0d8</code></span><span>三条路径的取舍</span></div>
+</div>
+
+<p class="lead">Axolotl 的依赖比较"硬核"：要装 flash-attn、xformers、bitsandbytes、deepspeed 等扩展。本章给三条路径，按推荐度排序。</p>
+
+<h2 class="section"><span class="secnum">2.1</span>路径 A：官方 Docker（推荐）</h2>
+
+<pre><code># 拉镜像
+docker pull axolotlai/axolotl:main-latest
+
+# 起容器
+docker run --gpus all -it --rm \
+    --shm-size=16g \
+    -v $PWD:/workspace \
+    axolotlai/axolotl:main-latest bash
+
+# 内部 axolotl 已就绪
+axolotl --help</code></pre>
+
+<h2 class="section"><span class="secnum">2.2</span>路径 B：Modal Cloud</h2>
+
+<p>Axolotl 在 Modal（按用量计费的 serverless GPU）上有官方模板，零本地配置：</p>
+
+<pre><code>pip install modal
+modal token new
+
+# 用 axolotl 仓库自带的 modal 脚本
+git clone https://github.com/axolotl-ai-cloud/axolotl
+cd axolotl/examples/modal
+modal run train.py --config /path/to/config.yaml</code></pre>
+
+<p>适合"我没 GPU 但要训"的场景，按训练时间计费。</p>
+
+<h2 class="section"><span class="secnum">2.3</span>路径 C：本地 pip</h2>
+
+<pre><code>git clone https://github.com/axolotl-ai-cloud/axolotl
+cd axolotl
+git checkout ab1a0d8       # 本书基线
+
+pip install packaging ninja
+pip install torch==2.4.1
+pip install -e ".[flash-attn,deepspeed]"</code></pre>
+
+<p>本地装机要注意：</p>
+
+<ul>
+  <li><code>flash-attn</code> 编译慢（10-30 分钟），用 <code>pip install flash-attn --no-build-isolation</code>；</li>
+  <li><code>bitsandbytes</code> 需要 CUDA &gt;= 11.7；</li>
+  <li><code>deepspeed</code> 装完用 <code>ds_report</code> 验证。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">2.4</span>依赖矩阵</h2>
+
+<table>
+  <thead><tr><th>包</th><th>版本</th><th>角色</th></tr></thead>
+  <tbody>
+    <tr><td>torch</td><td>&gt;= 2.4</td><td>底座</td></tr>
+    <tr><td>transformers</td><td>&gt;= 4.46</td><td>模型</td></tr>
+    <tr><td>accelerate</td><td>&gt;= 1.0</td><td>多卡</td></tr>
+    <tr><td>peft</td><td>&gt;= 0.13</td><td>LoRA</td></tr>
+    <tr><td>trl</td><td>&gt;= 0.13</td><td>对齐</td></tr>
+    <tr><td>bitsandbytes</td><td>&gt;= 0.43</td><td>QLoRA</td></tr>
+    <tr><td>deepspeed</td><td>&gt;= 0.14</td><td>多机</td></tr>
+    <tr><td>flash-attn</td><td>&gt;= 2.6</td><td>性能</td></tr>
+    <tr><td>xformers</td><td>&gt;= 0.0.27</td><td>性能</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">2.5</span>验证</h2>
+
+<pre><code># 用官方最简配置
+axolotl train examples/llama-3/lora-1b.yml</code></pre>
+
+<p>能跑通说明环境对。</p>
+
+<h2 class="section"><span class="secnum">2.6</span>常见装机问题</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>flash-attn 编译失败</td><td>gcc &lt; 11；用 conda gcc 或 Docker</td></tr>
+    <tr><td>bitsandbytes 报 libcudart</td><td>CUDA toolkit 版本对不上；conda install cudatoolkit</td></tr>
+    <tr><td>deepspeed 找不到 nccl</td><td>装好 cuda + nccl，<code>ds_report</code> 应全绿</td></tr>
+    <tr><td>Docker 容器内 GPU 不可见</td><td>装 nvidia-container-toolkit</td></tr>
+    <tr><td>本地 pip 装完 import 报错</td><td>用 Docker 省事</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">2.7</span><code>axolotl</code> CLI 13 个子命令</h2>
+
+<p>v2026 后 <code>axolotl</code> 命令暴露 13 个子命令（来源 <code>src/axolotl/cli/main.py</code>）：</p>
+
+<table>
+  <thead><tr><th style="width:200px">子命令</th><th>位置</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>axolotl train</code></td>                <td>main.py:98–137</td>          <td>★ 训练（multi-GPU 自动包 accelerate / torchrun）</td></tr>
+    <tr><td><code>axolotl preprocess</code></td>           <td>main.py:57–75</td>            <td>提前 tokenize 数据集（按 CPU 多进程）</td></tr>
+    <tr><td><code>axolotl evaluate</code></td>             <td>main.py:153–180</td>           <td>在验证集上跑评测</td></tr>
+    <tr><td><code>axolotl inference</code> [--gradio]</td><td>main.py:198–228</td>           <td>CLI 推理或 Gradio UI</td></tr>
+    <tr><td><code>axolotl merge_lora</code></td>           <td>main.py:282–293</td>            <td>合并 LoRA 到 base</td></tr>
+    <tr><td><code>axolotl merge_sharded_fsdp_weights</code></td><td>main.py:245–274</td>      <td>合并 FSDP 分片权重</td></tr>
+    <tr><td><code>axolotl fetch {examples|deepspeed_configs|docs}</code></td><td>main.py:301–314</td><td>从 GitHub 拉资源到本地</td></tr>
+    <tr><td><code>axolotl vllm_serve</code></td>           <td>main.py:321–324</td>            <td>给 GRPO / EBFT 起 vLLM 生成 server</td></tr>
+    <tr><td><code>axolotl quantize</code></td>             <td>main.py:331–334</td>            <td>量化导出（GGUF / AWQ / GPTQ）</td></tr>
+    <tr><td><code>axolotl delinearize_llama4</code></td>    <td>main.py:340–343</td>           <td>Llama 4 专用 delinearize 工具</td></tr>
+    <tr><td><code>axolotl agent-docs [topic] [--list]</code></td><td>main.py:349–375</td>     <td>打印面向 AI agent 的文档（给 Cursor / Cline 等用）</td></tr>
+    <tr><td><code>axolotl config-schema [--format json|yaml]</code></td><td>main.py:387–449</td><td>dump 完整 Pydantic config schema</td></tr>
+    <tr><td><code>axolotl lm-eval</code></td>              <td>main.py:452</td>                <td>转给 <code>integrations.lm_eval.cli</code>，跑 lm-evaluation-harness</td></tr>
+  </tbody>
+</table>
+
+<p><code>train</code> 子命令额外支持的核心 flag：</p>
+
+<ul>
+  <li><code>--launcher {accelerate|torchrun|python}</code>：手动指定多卡 launcher（默认 accelerate）；</li>
+  <li><code>--cloud config.yml</code>：交给云模板（Modal / RunPod）跑；</li>
+  <li><code>--sweep hyperparams.yaml</code>：超参 sweep；</li>
+  <li><code>--</code> 后的参数原样转给 launcher。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">2.8</span>关键环境变量</h2>
+
+<table>
+  <thead><tr><th style="width:280px">变量</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>PYTORCH_CUDA_ALLOC_CONF</code></td>          <td>CLI 自动设 <code>expandable_segments:True</code></td></tr>
+    <tr><td><code>AXOLOTL_NO_TELEMETRY=1</code></td>           <td>关 telemetry 上报</td></tr>
+    <tr><td><code>ACCELERATE_USE_DEEPSPEED=true</code></td>    <td>不写 accelerate 配置直接走 DeepSpeed</td></tr>
+    <tr><td><code>HF_HUB_OFFLINE=1</code></td>                 <td>纯离线训练</td></tr>
+    <tr><td><code>WANDB_PROJECT</code> / <code>WANDB_DISABLED</code></td><td>W&amp;B 项目 / 关闭</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">2.9</span>这章你需要带走的</h2>
+<ul>
+  <li>Axolotl 装机首选 <strong>官方 Docker</strong>；</li>
+  <li>没 GPU 用 Modal Cloud；</li>
+  <li>本地装要预编译 flash-attn、确认 CUDA / NCCL；</li>
+  <li>验证用 <code>axolotl train examples/llama-3/lora-1b.yml</code>。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch01.html"><div class="direction">← 上一章</div><div class="title">项目背景与定位</div></a>
+  <a class="next" href="ch03.html"><div class="direction">下一章 →</div><div class="title">快速上手 QLoRA</div></a>
+</div>
+</main></div></body></html>

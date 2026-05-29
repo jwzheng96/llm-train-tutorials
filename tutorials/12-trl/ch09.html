@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 9 章 · RewardTrainer · TRL</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">TRL</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 SFTTrainer</a></li>
+    <li><a data-num="04" href="ch04.html">三模型角色</a></li>
+    <li><a data-num="05" href="ch05.html">SFTTrainer 全字段</a></li>
+    <li><a data-num="06" href="ch06.html">DPO 与变体</a></li>
+    <li><a data-num="07" href="ch07.html">GRPOTrainer</a></li>
+    <li><a data-num="08" href="ch08.html">PPOTrainer</a></li>
+    <li class="current"><a data-num="09" href="ch09.html">RewardTrainer</a></li>
+    <li><a data-num="10" href="ch10.html">vLLM 集成</a></li>
+    <li><a data-num="11" href="ch11.html">调试与踩坑</a></li>
+    <li><a data-num="12" href="ch12.html">完整实战链路</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">TRL</a><span class="sep">›</span>第 9 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 09</div>
+  <h1>Reward Model 训练</h1>
+  <div class="meta"><span>📌 commit <code>8221a9f</code></span><span>Bradley-Terry 偏好建模</span></div>
+</div>
+
+<p class="lead">PPO 和 GRPO（神经版 reward）都需要一个能打分的 RM。本章用 TRL 的 <code>RewardTrainer</code> 训一个出来。</p>
+
+<h2 class="section"><span class="secnum">9.1</span>RM 是什么</h2>
+
+<p>RM 把语言模型的 <code>lm_head</code> 换成 <code>value_head</code>：对完整 (prompt, response) 序列输出一个标量分数。训练 loss 是 Bradley-Terry pairwise：</p>
+
+<p>$$\mathcal{L}_\text{RM} = -\mathbb{E}_{(x,y_w,y_l)\sim D}\Big[\log\sigma\big(R(x,y_w) - R(x,y_l)\big)\Big]$$</p>
+
+<p>$y_w$ 是被偏好回复、$y_l$ 是被拒绝回复。</p>
+
+<h2 class="section"><span class="secnum">9.2</span>用 RewardTrainer</h2>
+
+<pre><code>from trl import RewardTrainer, RewardConfig
+from transformers import AutoModelForSequenceClassification, AutoTokenizer
+from datasets import load_dataset
+
+# 1) 模型（带 1-class classification head）
+model = AutoModelForSequenceClassification.from_pretrained(
+    "./sft_out/final", num_labels=1, torch_dtype="bfloat16",
+)
+tok = AutoTokenizer.from_pretrained("./sft_out/final")
+tok.pad_token = tok.eos_token
+
+# 2) 数据
+ds = load_dataset("trl-lib/ultrafeedback_binarized", split="train[:5000]")
+
+# 3) 配置
+cfg = RewardConfig(
+    output_dir="./rm_out",
+    per_device_train_batch_size=4,
+    num_train_epochs=1,
+    learning_rate=2e-5,
+    max_length=2048,
+    bf16=True,
+)
+
+# 4) 训
+trainer = RewardTrainer(
+    model=model, args=cfg, processing_class=tok,
+    train_dataset=ds,
+)
+trainer.train()</code></pre>
+
+<h2 class="section"><span class="secnum">9.3</span>数据格式</h2>
+
+<p>RewardTrainer 期待 dataset 有这两列之一：</p>
+
+<table>
+  <thead><tr><th>格式</th><th>列</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td>conversational</td><td><code>chosen / rejected</code>（each = list[messages]）</td><td>推荐</td></tr>
+    <tr><td>plain</td><td><code>chosen / rejected</code>（each = str）</td><td>简易</td></tr>
+  </tbody>
+</table>
+
+<p>注意 <strong>prompt 必须相同</strong>（包含在两个列里），TRL 内部会做 tokenize + pad。</p>
+
+<h2 class="section"><span class="secnum">9.4</span>RewardConfig 核心字段</h2>
+
+<table>
+  <thead><tr><th>字段</th><th>含义</th><th>建议</th></tr></thead>
+  <tbody>
+    <tr><td><code>max_length</code></td><td>截断</td><td>2048</td></tr>
+    <tr><td><code>center_rewards_coefficient</code></td><td>L2 把 rewards 拉到 0 附近</td><td>0.01 推荐（防漂移）</td></tr>
+    <tr><td><code>disable_dropout</code></td><td>关闭 dropout</td><td>True 推荐（RM 用 max-likelihood 不需要）</td></tr>
+    <tr><td><code>per_device_train_batch_size</code></td><td>注意：内部会变成 2× pad（chosen+rejected）</td><td>4-8</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">9.5</span>RM 训练监控指标</h2>
+
+<ul>
+  <li><strong>accuracy</strong>：chosen 分数 > rejected 的比例；典型 0.65-0.75；</li>
+  <li><strong>chosen / rejected mean</strong>：两个 reward 的均值；应该差 1-3；</li>
+  <li><strong>margin</strong>：mean(chosen - rejected)；应稳定增长。</li>
+</ul>
+
+<p>训完 accuracy 太低（&lt; 0.6）通常意味着<strong>偏好数据有噪声</strong>或<strong>base 模型不够强</strong>。</p>
+
+<h2 class="section"><span class="secnum">9.6</span>RM 训完怎么用</h2>
+
+<h3>用法 A：传给 PPOTrainer</h3>
+
+<pre><code>rm = AutoModelForSequenceClassification.from_pretrained("./rm_out/final")
+trainer = PPOTrainer(..., reward_model=rm, value_model=rm, ...)</code></pre>
+
+<h3>用法 B：传给 GRPOTrainer（用 RM 当 reward function）</h3>
+
+<pre><code>trainer = GRPOTrainer(
+    ..., reward_funcs=["./rm_out/final"], ...,
+)
+# TRL 自动把字符串当 HF model 加载</code></pre>
+
+<h3>用法 C：直接当 API 用</h3>
+
+<pre><code>rm.eval()
+with torch.no_grad():
+    inputs = tok(prompt_and_response, return_tensors="pt").to(rm.device)
+    score = rm(**inputs).logits[0].item()</code></pre>
+
+<h2 class="section"><span class="secnum">9.7</span>常见踩坑</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>accuracy 一直 ~0.5（瞎猜水平）</td><td>偏好数据有问题；查 chosen / rejected 是否搞反</td></tr>
+    <tr><td>chosen / rejected 分数都很大（同正/同负）</td><td>开 center_rewards_coefficient=0.01</td></tr>
+    <tr><td>RM 训完用到 PPO 上 reward 全是负</td><td>正常，PPO 只在乎相对差距；可以训前 normalize</td></tr>
+    <tr><td>训长 prompt OOM</td><td>RM 的 batch 内部翻倍，per_device_bs 折半</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">9.8</span><code>RewardConfig</code> 关键字段（源码锚）</h2>
+
+<p>来源 <code>trl/trainer/reward_config.py:23</code>。RewardTrainer 字段很少，但有几个不调容易翻车：</p>
+
+<table>
+  <thead><tr><th style="width:280px">字段</th><th>含义</th><th>建议</th></tr></thead>
+  <tbody>
+    <tr><td><code>center_rewards_coefficient</code></td>          <td>奖励中心化项的权重（line 67–70）；推动 mean(reward)≈0</td><td>0.01（论文 2312.09244 推荐值）</td></tr>
+    <tr><td><code>disable_dropout</code></td>                     <td>关掉 dropout 让 logits 确定（line 49–50）</td><td>True（RM 训练时基本都这么写）</td></tr>
+    <tr><td><code>max_length</code></td>                          <td>序列截断</td><td>跟 SFT 一致或更长</td></tr>
+    <tr><td><code>remove_unused_columns</code></td>               <td>HF 默认 True 会删 chosen/rejected 列；RewardTrainer 内部会重置</td><td>不用动</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">9.9</span>过程奖励 PRM：<code>PRMTrainer</code></h2>
+
+<p>除了"对整段回复打一个分"的 outcome reward model（ORM），TRL 还提供过程奖励 PRM —— <strong>对推理链每一步打分</strong>。位置 <code>trl/experimental/prm/prm_trainer.py</code>。</p>
+
+<table>
+  <thead><tr><th style="width:200px">维度</th><th>ORM（本章主线）</th><th>PRM</th></tr></thead>
+  <tbody>
+    <tr><td>训练数据</td>             <td>(prompt, chosen, rejected) 对</td>           <td>(prompt, [step1, step2, ...], [label1, label2, ...])</td></tr>
+    <tr><td>label 形式</td>            <td>chosen 比 rejected 好（隐式标签）</td>         <td>每步显式标签（true / false / mixed）</td></tr>
+    <tr><td>训练 loss</td>             <td>Bradley-Terry pairwise</td>                    <td>逐 token cross-entropy（在分隔 token 上算）</td></tr>
+    <tr><td>用于</td>                  <td>RLHF reward signal</td>                          <td>R1 风格"评估推理步骤" / Best-of-N reranking</td></tr>
+  </tbody>
+</table>
+
+<p>PRM 数据集格式（来自 <code>PRMConfig</code>）：</p>
+
+<pre><code>{
+  "prompt": "What is 12 * 13?",
+  "completions": [
+      "Step 1: 12 * 13 = 12 * 10 + 12 * 3",   # 步骤 1
+      "Step 2: = 120 + 36",                      # 步骤 2
+      "Step 3: = 156"                            # 步骤 3
+  ],
+  "labels": [True, True, True]                    # 每步是否正确
+}</code></pre>
+
+<p>PRM 已经在 Math-Shepherd、Qwen2.5-Math-PRM、Skywork-o1 等开源 PRM 项目里落地。TRL 给的就是训练入口，<strong>跑通 PRM 后可以当 reranker</strong>。</p>
+
+<h2 class="section"><span class="secnum">9.10</span>训完之后：把 RM 喂给 GRPO / PPO</h2>
+
+<p>ORM 训完可以走两条路：</p>
+
+<table>
+  <thead><tr><th style="width:200px">用法</th><th>代码</th></tr></thead>
+  <tbody>
+    <tr><td>GRPO/PPO 当 reward_model</td><td><code>reward_funcs="path/to/rm"</code>（GRPO 自动 load AutoModelForSequenceClassification）</td></tr>
+    <tr><td>外部打分服务</td>            <td><code>trl chat --model_name_or_path rm-path</code> 起 HTTP，外部调用</td></tr>
+    <tr><td>Best-of-N 评估</td>           <td>SFT 模型采样 N 条，用 RM 选最高分 → 单步无训练就提升效果</td></tr>
+    <tr><td>data filter</td>             <td>训练数据过 RM 算分，保留 top X% 高分样本再做 SFT</td></tr>
+  </tbody>
+</table>
+
+<p>实战：4 种用法里 <strong>data filter</strong> 最被低估——同一个 RM 同时改进 SFT 数据质量和 RLHF 信号，省下一份模型也能用。</p>
+
+<h2 class="section"><span class="secnum">9.11</span>这章你需要带走的</h2>
+<ul>
+  <li>RM = SFT 模型 + 标量 value_head + Bradley-Terry loss；</li>
+  <li>训完<strong>必看 accuracy</strong>，太低就别用了；</li>
+  <li>开 <code>center_rewards_coefficient=0.01</code> 防 reward 漂移；</li>
+  <li>RM 训完可以喂 PPO / GRPO，或直接当 API；</li>
+  <li>显存翻倍：per_device_train_batch_size 要折半。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch08.html"><div class="direction">← 上一章</div><div class="title">PPOTrainer</div></a>
+  <a class="next" href="ch10.html"><div class="direction">下一章 →</div><div class="title">vLLM 集成</div></a>
+</div>
+</main></div></body></html>

@@ -1,0 +1,59 @@
+name: Structure Check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (no submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Verify each book has 13 chapters + index
+        run: |
+          set -euo pipefail
+          fail=0
+          for d in tutorials/*/; do
+            name="$(basename "$d")"
+            missing=()
+            [ -f "$d/index.html" ] || missing+=("index.html")
+            for i in $(seq -w 1 13); do
+              [ -f "$d/ch${i}.html" ] || missing+=("ch${i}.html")
+            done
+            if [ "${#missing[@]}" -gt 0 ]; then
+              echo "::error ::$name missing: ${missing[*]}"
+              fail=1
+            fi
+          done
+          exit "$fail"
+
+      - name: Verify HTML closing tags
+        run: |
+          set -euo pipefail
+          fail=0
+          for f in $(find tutorials -maxdepth 2 -name '*.html'); do
+            if ! grep -q '</body></html>\|</body>[[:space:]]*</html>' "$f"; then
+              echo "::error file=$f::no </body></html>"
+              fail=1
+            fi
+          done
+          exit "$fail"
+
+      - name: Verify .gitmodules covers all 15 tutorials
+        run: |
+          set -euo pipefail
+          count=$(grep -c '^\[submodule' .gitmodules)
+          if [ "$count" -ne 15 ]; then
+            echo "::error ::expected 15 submodules, found $count"
+            exit 1
+          fi
+
+      - name: Verify VERSIONS.md present
+        run: test -f VERSIONS.md

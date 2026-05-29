@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 4 章 · MMEngine Runner · XTuner</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'neutral',themeVariables:{fontFamily:'-apple-system,sans-serif',primaryColor:'#fbfaf6',primaryTextColor:'#2a2723',primaryBorderColor:'#8b1538',lineColor:'#4d4a44',background:'#fbfaf6'}});
+</script>
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">XTuner</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 XTuner CLI</a></li>
+    <li class="current"><a data-num="04" href="ch04.html">MMEngine Runner</a></li>
+    <li><a data-num="05" href="ch05.html">配置文件结构</a></li>
+    <li><a data-num="06" href="ch06.html">数据集与内置格式</a></li>
+    <li><a data-num="07" href="ch07.html">训练算法</a></li>
+    <li><a data-num="08" href="ch08.html">LoRA / QLoRA / 全参</a></li>
+    <li><a data-num="09" href="ch09.html">DeepSpeed 与 sequence parallel</a></li>
+    <li><a data-num="10" href="ch10.html">多模态 InternVL</a></li>
+    <li><a data-num="11" href="ch11.html">常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">导出与 LMDeploy 部署</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">XTuner</a><span class="sep">›</span>第 4 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 04</div>
+  <h1>MMEngine Runner 与 XTuner 边界</h1>
+  <div class="meta"><span>📌 commit <code>964f70e</code></span><span>读懂 OpenMMLab 风格的训练抽象</span></div>
+</div>
+
+<p class="lead">XTuner 跑在 MMEngine 上。MMEngine 是 OpenMMLab 生态的"PyTorch Lightning 版"，提供 Runner / Hook / Registry 等抽象。本章把这些过一遍，让你看懂 XTuner config 在写什么。</p>
+
+<h2 class="section"><span class="secnum">4.1</span>整体调用栈</h2>
+
+<div class="mermaid">
+flowchart TB
+  CLI[xtuner train cfg.py]
+  CLI --> Cfg["读 cfg.py → Config 对象"]
+  Cfg --> Runner["MMEngine Runner"]
+  Runner --> Train[Runner.train]
+  Train --> Loop[每 step:]
+  Loop --> Forward[model.forward → loss]
+  Loop --> Backward[loss.backward]
+  Loop --> Optim[optim.step]
+  Loop --> Hooks[Hooks: log / save / eval]
+</div>
+
+<h2 class="section"><span class="secnum">4.2</span>Registry：用字符串注册类</h2>
+
+<p>MMEngine 的核心机制是 Registry——把类按名字注册到一个全局表，配置里用 dict 指定 type：</p>
+
+<pre><code># 注册（XTuner 内部）
+from mmengine.registry import MODELS
+
+@MODELS.register_module()
+class SupervisedFinetune(nn.Module):
+    def __init__(self, llm, lora=None, ...):
+        ...
+
+# 使用（config 里）
+model = dict(
+    type=SupervisedFinetune,        # 直接用类
+    # 或：type="SupervisedFinetune"，字符串也行
+    llm=dict(type=AutoModelForCausalLM.from_pretrained, ...),
+    lora=dict(type=LoraConfig, r=64),
+)</code></pre>
+
+<p>这种"dict 配置 + Registry 解析"是 OpenMMLab 全家桶共用的范式。</p>
+
+<h2 class="section"><span class="secnum">4.3</span>Runner：训练循环包装</h2>
+
+<p>Runner 是 MMEngine 顶层：你给它 model / dataloader / optim / scheduler / hooks，它跑完整训练循环。</p>
+
+<pre><code>from mmengine.runner import Runner
+
+runner = Runner(
+    model=model,
+    train_dataloader=train_dl,
+    optim_wrapper=optim_cfg,
+    param_scheduler=scheduler_cfg,
+    train_cfg=dict(by_epoch=True, max_epochs=3),
+    default_hooks=dict(
+        timer=dict(type=IterTimerHook),
+        logger=dict(type=LoggerHook, interval=10),
+        param_scheduler=dict(type=ParamSchedulerHook),
+        checkpoint=dict(type=CheckpointHook, interval=1),
+    ),
+    custom_hooks=[
+        dict(type=EvaluateChatHook, ...),    # XTuner 自家 Hook
+    ],
+)
+runner.train()</code></pre>
+
+<p>所有这些 dict 都来自 XTuner config，由 Runner 解析成实际对象。</p>
+
+<h2 class="section"><span class="secnum">4.4</span>Hook：定时插入逻辑</h2>
+
+<p>Hook = "训练某阶段执行的回调"。MMEngine 自带 7 个默认 hook：</p>
+
+<table>
+  <thead><tr><th>Hook</th><th>触发</th></tr></thead>
+  <tbody>
+    <tr><td>IterTimerHook</td><td>每 iter 起止</td></tr>
+    <tr><td>LoggerHook</td><td>每 N iter 打日志</td></tr>
+    <tr><td>ParamSchedulerHook</td><td>每 iter / epoch 更新 lr</td></tr>
+    <tr><td>CheckpointHook</td><td>每 N epoch 保存</td></tr>
+    <tr><td>DistSamplerSeedHook</td><td>每 epoch 重置 sampler</td></tr>
+    <tr><td>RuntimeInfoHook</td><td>注入 runtime 信息</td></tr>
+    <tr><td>EMAHook</td><td>(可选) EMA 平滑权重</td></tr>
+  </tbody>
+</table>
+
+<p>XTuner 自定义 hook：</p>
+
+<ul>
+  <li><code>EvaluateChatHook</code>：训练中定期跑几个 prompt 看输出；</li>
+  <li><code>VarlenAttnArgsToMessageHubHook</code>：传递 packing 参数；</li>
+  <li><code>DatasetInfoHook</code>：打印数据集信息。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">4.5</span>XTuner 与 MMEngine 的边界</h2>
+
+<table>
+  <thead><tr><th>谁负责</th><th>什么</th></tr></thead>
+  <tbody>
+    <tr><td>MMEngine</td><td>Runner / Hook / Registry / Config 读取 / 分布式启动</td></tr>
+    <tr><td>XTuner</td><td>SFT/DPO/VL model wrapper / 数据集 preprocessor / chat template / convert 工具</td></tr>
+    <tr><td>transformers</td><td>base 模型加载</td></tr>
+    <tr><td>peft</td><td>LoRA / DoRA</td></tr>
+    <tr><td>DeepSpeed</td><td>ZeRO 切分</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">4.6</span>这种设计的优劣</h2>
+
+<table>
+  <thead><tr><th>优</th><th>劣</th></tr></thead>
+  <tbody>
+    <tr><td>跟 OpenMMLab 全家桶一致</td><td>不熟 MMEngine 时学习曲线陡</td></tr>
+    <tr><td>Hook 机制灵活</td><td>dict 配置容易写错</td></tr>
+    <tr><td>config 是 Python 可编程</td><td>不如 YAML / TOML 直观</td></tr>
+    <tr><td>跟 MMCV / MMDetection 等共享生态</td><td>跟 HF 风格(Trainer) 不一致</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">4.7</span>这章你需要带走的</h2>
+<ul>
+  <li>XTuner 跑在 MMEngine 上，配置是 Python 文件 + Registry；</li>
+  <li>核心抽象：<strong>Runner（顶层）+ Hook（插件）+ Registry（注册表）</strong>；</li>
+  <li>用 dict + type=Class 的方式写配置；</li>
+  <li>XTuner 主要贡献：SFT/DPO/VL model wrapper + 数据 preprocessor + chat template。</li>
+</ul>
+
+<h2>4.8 CLI entry_point.py：13 个子命令</h2>
+
+<p><code>xtuner</code> 命令的 dispatcher 在 <code>xtuner/entry_point.py:12-253</code>，<code>cli()</code> 函数（line 276-338）按 <code>MODES</code> 元组路由：</p>
+
+<table>
+  <thead><tr><th style="width:200px">子命令</th><th>位置</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>list-cfg</code></td>                  <td><code>tools/list_cfg.py</code></td>                  <td>列出所有 594 个内置 config</td></tr>
+    <tr><td><code>copy-cfg</code></td>                  <td><code>tools/copy_cfg.py</code></td>                  <td>把 config 复制到自定义路径</td></tr>
+    <tr><td><code>log-dataset</code></td>               <td><code>tools/log_dataset.py</code></td>               <td>预览数据集 token 化结果</td></tr>
+    <tr><td><code>check-custom-dataset</code></td>      <td><code>tools/check_custom_dataset.py</code></td>      <td>校验自定义数据 config</td></tr>
+    <tr><td><code>train</code></td>                     <td><code>tools/train.py:162-309</code></td>             <td>★ 启动训练（NPROC_PER_NODE → torchrun）</td></tr>
+    <tr><td><code>test</code></td>                       <td><code>tools/test.py</code></td>                       <td>batch 评测</td></tr>
+    <tr><td><code>chat</code></td>                       <td><code>tools/chat.py</code></td>                       <td>交互聊天</td></tr>
+    <tr><td><code>convert {pth_to_hf,merge,split}</code></td><td><code>tools/model_converters/</code></td>          <td>checkpoint 转换</td></tr>
+    <tr><td><code>preprocess {arxiv,refcoco}</code></td>      <td><code>tools/data_preprocess/</code></td>          <td>数据预处理</td></tr>
+    <tr><td><code>mmbench</code> / <code>eval_refcoco</code></td><td><code>tools/mmbench.py</code> / <code>tools/eval_refcoco.py</code></td><td>VLM 评测</td></tr>
+  </tbody>
+</table>
+
+<p><code>cli()</code> 多卡逻辑：检测 <code>NNODES</code> / <code>NPROC_PER_NODE</code> 环境变量，决定用 <code>torchrun</code> 还是直接 <code>subprocess.run</code>；端口未指定时随机 20000-29999。</p>
+
+<h2>4.9 model wrapper 源码定位</h2>
+
+<table>
+  <thead><tr><th style="width:240px">类</th><th>位置</th><th>负责</th></tr></thead>
+  <tbody>
+    <tr><td><code>SupervisedFinetune</code></td>     <td><code>xtuner/model/sft.py:36-105</code></td>     <td>SFT 主类（含 sequence parallel + DeepSpeed 集成）</td></tr>
+    <tr><td><code>DPO</code></td>                    <td><code>xtuner/model/dpo.py:44-60</code></td>     <td>持 reference model，beta-sigmoid loss</td></tr>
+    <tr><td><code>ORPO</code></td>                   <td><code>xtuner/model/orpo.py</code></td>          <td>不要 reference model 的偏好优化</td></tr>
+    <tr><td><code>RewardModel</code></td>             <td><code>xtuner/model/reward.py:1-60</code></td>   <td>RLHF 奖励模型</td></tr>
+    <tr><td><code>LLaVA</code></td>                  <td><code>xtuner/model/llava.py</code></td>         <td>图文 SFT wrapper</td></tr>
+    <tr><td><code>InternVL</code></td>               <td><code>xtuner/model/internvl.py</code></td>      <td>InternVL VL 融合</td></tr>
+    <tr><td>工具</td>                                <td><code>xtuner/model/utils.py</code></td>          <td><code>LoadWoInit</code> / <code>find_all_linear_names</code> / <code>traverse_dict</code></td></tr>
+  </tbody>
+</table>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch03.html"><div class="direction">← 上一章</div><div class="title">快速上手 XTuner CLI</div></a>
+  <a class="next" href="ch05.html"><div class="direction">下一章 →</div><div class="title">配置文件结构</div></a>
+</div>
+</main></div></body></html>

@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 9 章 · 序列并行 SP / 上下文并行 CP · Megatron-LM</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({
+  startOnLoad: true,
+  theme: 'neutral',
+  themeVariables: {
+    fontFamily: '-apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", sans-serif',
+    fontSize: '14px',
+    primaryColor: '#fbfaf6',
+    primaryTextColor: '#2a2723',
+    primaryBorderColor: '#8b1538',
+    lineColor: '#4d4a44',
+    secondaryColor: '#f3f1e8',
+    tertiaryColor: '#e9e6d9',
+    background: '#fbfaf6',
+    mainBkg: '#fbfaf6',
+    secondBkg: '#f3f1e8',
+    tertiaryTextColor: '#2a2723',
+    nodeBorder: '#c2bea9',
+    clusterBkg: '#f6f4eb',
+    clusterBorder: '#d6d3c4',
+    titleColor: '#8b1538',
+    edgeLabelBackground: '#fbfaf6',
+    textColor: '#2a2723'
+  },
+  flowchart: { htmlLabels: true, curve: 'basis' }
+});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Megatron-LM</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">环境准备与安装</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：跑通最小可见的训练循环</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：rank / parallel state …</a></li>
+      <li><a data-num="05" href="ch05.html">配置系统：arguments.py 全字段拆解</a></li>
+      <li><a data-num="06" href="ch06.html">数据流水线：indexed dataset 与 mmap</a></li>
+      <li><a data-num="07" href="ch07.html">张量并行 TP 与列并行 / 行并行的实现</a></li>
+      <li><a data-num="08" href="ch08.html">流水线并行 PP 与 interleaved sche…</a></li>
+      <li class="current"><a data-num="09" href="ch09.html">序列并行 SP / 上下文并行 CP</a></li>
+      <li><a data-num="10" href="ch10.html">性能优化：fused kernel / flash-a…</a></li>
+      <li><a data-num="11" href="ch11.html">OOM、NCCL hang、loss spike 排查…</a></li>
+      <li><a data-num="12" href="ch12.html">Checkpoint：Megatron ↔ Huggi…</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：从 pretrain_gpt.py 顺藤摸瓜</a></li>
+      <li><a data-num="A" href="appendix-a.html">论文与延伸阅读</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">Megatron-LM</a>
+  <span class="sep">›</span>
+  第 9 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 09</div>
+  <h1>序列并行 SP / 上下文并行 CP</h1>
+  <div class="meta"><span>📌 源码引用基于 megatron/core/tensor_parallel/mappings.py 、 megatron/core/transformer/transformer_block.py · commit 432d76b2b8bf 。</span></div>
+</div>
+
+<h2>9.1 SP 与 CP 听起来都像"切序列"，但完全不是一回事</h2>
+
+<table>
+  <thead><tr><th style="width:170px">名字</th><th>切谁</th><th>解决什么</th><th>flag</th></tr></thead>
+  <tbody>
+    <tr><td><strong>SP（Sequence Parallel）</strong></td><td>沿 seq 维切 <strong>norm / dropout / loss 的激活</strong></td><td>降 TP 模式下"非切片"激活内存</td><td><code>--sequence-parallel</code></td></tr>
+    <tr><td><strong>CP（Context Parallel）</strong></td>  <td>沿 seq 维切 <strong>attention 计算</strong></td>           <td>训长上下文（32K / 128K / 1M）</td>      <td><code>--context-parallel-size N</code></td></tr>
+  </tbody>
+</table>
+
+<p><strong>SP 是 TP 的"补丁"，CP 是独立维度</strong>。两者可以同时开，但用途完全不同。</p>
+
+<h2>9.2 SP：TP 的"补丁"</h2>
+
+<h3>问题</h3>
+
+<p>第 7 章讲过 TP 切 attention / FFN 的 weight，但 <strong>LayerNorm 之前的激活、dropout、loss</strong> 这些位置仍然是<strong>完整复制</strong>的。设 hidden $H$、seq $S$、batch $B$：</p>
+
+<p>$$ M_\text{norm act} = B \cdot S \cdot H \cdot 2\,\text{bytes} \quad (\text{每卡完整}) $$</p>
+
+<p>Llama-3 70B 70 层、$B{=}4$、$S{=}8192$、$H{=}8192$ → 每层 norm 输入约 0.5 GB，70 层就 35 GB，加上反向梯度 70 GB，<strong>压根装不下</strong>。</p>
+
+<h3>SP 的招</h3>
+
+<p>把这些"夹在 TP 区域之间"的激活也<strong>按 seq 维切到 $T$ 张卡</strong>，需要时再 gather 回来：</p>
+
+<div class="mermaid">
+flowchart LR
+  A["输入 X (full)"] --> Scatter["scatter on seq"]
+  Scatter --> LN["LayerNorm<br/>(每卡 1/T)"]
+  LN --> AG["all-gather on seq"]
+  AG --> Col["ColumnParallelLinear<br/>(TP 内)"]
+  Col --> Act[GeLU]
+  Act --> Row["RowParallelLinear<br/>(reduce-scatter on seq)"]
+  Row --> RS["每卡 1/T seq"]
+  RS --> Drop["Dropout / Residual<br/>(每卡 1/T)"]
+  Drop --> Next[下一层]
+</div>
+
+<p>关键变换：原来 TP 区域结尾的 <strong>all-reduce</strong> 变成 <strong>reduce-scatter</strong>；原来 TP 区域开头的"复制"变成 <strong>all-gather</strong>。<strong>通信总量没变</strong>，但激活内存降到 $1/T$。</p>
+
+<h3>SP 显存收益</h3>
+
+<p>$$ M_\text{act, full TP} = O(B \cdot S \cdot H) \;\longrightarrow\; M_\text{act, TP+SP} = O(B \cdot S \cdot H / T) $$</p>
+
+<p>对长序列 + 大 TP 的训练，SP 几乎是必开。</p>
+
+<h2>9.3 SP 怎么用</h2>
+
+<pre><code># SP 必须跟 TP &gt; 1 一起开
+--tensor-model-parallel-size 4 \
+--sequence-parallel</code></pre>
+
+<p>不开 TP 的情况下 <code>--sequence-parallel</code> 没意义（毫无切分对象）。</p>
+
+<h3>SP 与 dropout</h3>
+
+<p>SP 区域内的 dropout 在 seq 维度被切，每卡只看自己那段，<strong>dropout mask 互相独立</strong>，这是正确的（不像 TP 区域里同步 RNG 那样）。</p>
+
+<h2>9.4 CP：让长上下文成为可能</h2>
+
+<h3>动机</h3>
+
+<p>attention 内存增长是 <strong>$O(S^2)$</strong>：</p>
+
+<p>$$ M_\text{attn} = B \cdot N_\text{heads} \cdot S^2 \cdot \text{dtype bytes} $$</p>
+
+<p>$S{=}32$K 时 attention 矩阵 $\approx 32^2 = 1024$ 倍于 $S{=}1$K 的情况。FlashAttention 把内存降到 $O(S)$，但仍然<strong>单卡装不下千 K 序列</strong>。</p>
+
+<h3>CP 的招</h3>
+
+<p>把<strong>一条序列沿时间维切到 $C$ 张卡</strong>，每卡处理 $S/C$ 个 token。问题是 attention 是"每个 token 看所有历史 token"，跨卡怎么办？</p>
+
+<p>答案：<strong>ring attention</strong> —— 让序列在卡之间循环传递，每张卡轮流接收别人的 KV 做局部 attention，最后把所有 partial output 聚合起来。</p>
+
+<div class="mermaid">
+sequenceDiagram
+  participant R0 as Rank 0 (token 0-1K)
+  participant R1 as Rank 1 (token 1-2K)
+  participant R2 as Rank 2 (token 2-3K)
+  participant R3 as Rank 3 (token 3-4K)
+  Note over R0,R3: 第 1 轮: 本地 Q × 本地 K/V
+  R0->>R1: 传 K/V (0-1K)
+  R1->>R2: 传 K/V (1-2K)
+  R2->>R3: 传 K/V (2-3K)
+  R3->>R0: 传 K/V (3-4K)
+  Note over R0,R3: 第 2 轮: 用收到的 KV 做局部 attention
+  R0->>R1: 传新一轮 K/V
+  Note over R0,R3: 重复 C-1 次
+  Note over R0,R3: 最后用 logsumexp 合并所有 partial
+</div>
+
+<h3>关键点</h3>
+
+<ul>
+  <li>因果 mask（causal）下，前面 token 不能看后面，只需通信一半左右；</li>
+  <li>每张卡显存只装 $1/C$ 序列对应的 KV cache 和激活；</li>
+  <li>通信量随序列长度线性增长，但用 NVLink/IB 还能扛。</li>
+</ul>
+
+<h2>9.5 CP 怎么用</h2>
+
+<pre><code># 4 卡 CP，sequence length 32K
+--seq-length 32768 \
+--max-position-embeddings 32768 \
+--context-parallel-size 4 \
+--rotary-base 1000000              # 长上下文常配长 RoPE base
+# CP 通常与 TP / SP 一起开
+--tensor-model-parallel-size 4 \
+--sequence-parallel</code></pre>
+
+<h2>9.6 SP 与 CP 的关系</h2>
+
+<table>
+  <thead><tr><th style="width:200px">维度</th><th>SP</th><th>CP</th></tr></thead>
+  <tbody>
+    <tr><td>目的</td>           <td>降 norm / dropout 激活</td>          <td>降 attention 内存</td></tr>
+    <tr><td>依赖</td>           <td>TP &gt; 1</td>                      <td>独立维度</td></tr>
+    <tr><td>切谁</td>           <td>norm/dropout 的 activation</td>      <td>attention 的 Q/K/V/output</td></tr>
+    <tr><td>通信</td>           <td>替换 all-reduce 为 rs/ag</td>        <td>ring KV 传输</td></tr>
+    <tr><td>对吞吐影响</td>     <td>≤ 5% 慢</td>                          <td>2-15% 慢（看 ring 通信开销）</td></tr>
+    <tr><td>典型场景</td>       <td>所有 TP 训练</td>                    <td>seq ≥ 16K</td></tr>
+  </tbody>
+</table>
+
+<h2>9.7 全维度并行总和</h2>
+
+<p>Megatron 在最大化并行后，单 step world size：</p>
+
+<p>$$ W = \mathrm{TP} \times \mathrm{PP} \times \mathrm{DP} \times \mathrm{CP} \times \mathrm{EP}_\text{eff} $$</p>
+
+<p>其中 $\mathrm{EP}_\text{eff}$ 是 MoE 的有效专家并行度（与 TP 复用）。Llama-3 405B 训练 PP=16 × TP=8 × CP=8 × DP=8 = 8192 卡这种规模。</p>
+
+<h2>9.8 长上下文配方：SP + CP + Flash-Attn</h2>
+
+<table>
+  <thead><tr><th style="width:180px">序列长度</th><th>推荐组合</th></tr></thead>
+  <tbody>
+    <tr><td>4K - 8K</td>      <td>TP=4 + SP + flash-attn-2</td></tr>
+    <tr><td>16K - 32K</td>    <td>TP=8 + SP + flash-attn-2 + CP=2</td></tr>
+    <tr><td>64K - 128K</td>   <td>TP=8 + SP + flash-attn-3 + CP=4</td></tr>
+    <tr><td>256K - 1M</td>    <td>TP=8 + SP + flash-attn-3 + CP=8/16 + selective recompute</td></tr>
+  </tbody>
+</table>
+
+<h2>9.9 关键源码</h2>
+
+<table>
+  <thead><tr><th style="width:300px">文件</th><th>角色</th></tr></thead>
+  <tbody>
+    <tr><td><code>megatron/core/tensor_parallel/mappings.py</code></td>             <td>SP 的 reduce_scatter / all_gather 原语</td></tr>
+    <tr><td><code>megatron/core/transformer/transformer_block.py</code></td>       <td>SP 在 transformer block 中的具体接入位置</td></tr>
+    <tr><td><code>megatron/core/pipeline_parallel/hybrid_cp_schedule.py</code></td><td>CP + PP 混合调度</td></tr>
+    <tr><td><code>megatron/core/extensions/transformer_engine/</code></td>          <td>flash-attn / TE 集成；CP 在这里实现 ring</td></tr>
+  </tbody>
+</table>
+
+<h2>9.10 常见错误</h2>
+
+<table>
+  <thead><tr><th style="width:300px">现象</th><th>原因</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td><code>--sequence-parallel</code> 不识别 / 没生效</td>          <td>没开 TP &gt; 1</td>                       <td>SP 必须配 TP</td></tr>
+    <tr><td>开 SP 后 dropout 数值不一致</td>                                 <td>RNG context 错</td>                     <td>用 <code>get_cuda_rng_tracker</code>，详见 ch07 7.9</td></tr>
+    <tr><td>seq 不能被 CP 整除</td>                                          <td>—</td>                                  <td>调 <code>--seq-length</code> 或 <code>--context-parallel-size</code></td></tr>
+    <tr><td>CP 通信极慢</td>                                                 <td>跨节点 + 大 CP</td>                     <td>把 CP 留在单节点；或换 NVLink</td></tr>
+    <tr><td>长上下文 OOM</td>                                                <td>没开 CP / 没开 selective recompute</td><td>叠 CP + recompute + flash-attn</td></tr>
+  </tbody>
+</table>
+
+<h2>9.11 Mamba SSM + Context Parallel</h2>
+
+<p>2025-Q3 加入，专门解决 <strong>Mamba 这种 SSM 长序列下激活也会 OOM</strong> 的问题（递归式状态而非 attention，但激活仍随 seq 线性增长）：</p>
+
+<table>
+  <thead><tr><th>文件</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>megatron/core/ssm/mamba.py</code></td>                          <td>Mamba SSM 主实现</td></tr>
+    <tr><td><code>megatron/core/ssm/mamba_context_parallel.py</code></td>        <td>SSM 跨 CP 切分（注意 state 跨片段传递）</td></tr>
+    <tr><td><code>examples/mamba/</code></td>                                     <td>纯 Mamba 与 Mamba+Transformer 混合的 recipe</td></tr>
+  </tbody>
+</table>
+
+<p>启用：<code>--use-mamba --mamba-num-layers 24 --context-parallel-size 4</code>。<strong>注意</strong>：Mamba 与 Transformer 层混合的"hybrid 模型"在 <code>pretrain_hybrid.py</code>。</p>
+
+<h2>9.12 Heterogeneous Models（异构层）</h2>
+
+<p>2025-Q4 加入（<code>arguments.py:3194 _add_heterogeneous_args</code>）：</p>
+
+<ul>
+  <li>允许同一个模型里<strong>不同 transformer layer 用不同配置</strong>（hidden size / 是否 MoE / 是否 Mamba）；</li>
+  <li>主要给"前后 Dense + 中间 MoE"、"前后 Transformer + 中间 Mamba" 这类<strong>混合架构</strong>用；</li>
+  <li>CLI：<code>--heterogeneous-layers-config-path layers.json</code>，每层一条 spec；</li>
+  <li>PP 切分时 Megatron 会自动考虑各层负载差异。</li>
+</ul>
+
+<h2>9.13 Packed Sequences（变长打包）</h2>
+
+<p>SFT 阶段常见的"短序列浪费 padding"问题。<code>megatron/core/datasets/packed_seq_params.py</code> + <code>arguments.py:3244 _add_experimental_args</code> 里的相关 flag：</p>
+
+<pre><code>--use-packed-sequences \
+--packed-seq-cu-seqlens-style flash_attn   # 与 flash-attn 的 cu_seqlens 对齐
+</code></pre>
+
+<p>原理：把短样本拼到一个 seq 里，用 <code>cu_seqlens</code> 告诉 attention "这一段到哪结束"。flash-attn-2/3 原生支持。<strong>SFT 提速 2-3 倍</strong>。</p>
+
+<h2>9.14 这章你需要带走什么</h2>
+
+<ul>
+  <li>SP 是 TP 的补丁，切 norm/dropout 激活，<strong>必须配 TP</strong>；</li>
+  <li>CP 是独立维度，沿 seq 切 attention，<strong>长上下文必须</strong>；</li>
+  <li>SP 通信量不增，激活降 1/T；</li>
+  <li>CP 通信量随 seq 长，但让单卡能装下；</li>
+  <li>长上下文配方：SP + CP + flash-attn + recompute 一起上。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch08.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">流水线并行 PP 与 interleaved schedule</div>
+  </a>
+  <a class="next" href="ch10.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">性能优化：fused kernel / flash-attn / recompute / fp8</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

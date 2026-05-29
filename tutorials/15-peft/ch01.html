@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 1 章 · 项目背景与定位 · PEFT</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">PEFT</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li class="current"><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与最小 LoRA 例子</a></li>
+      <li><a data-num="03" href="ch03.html">QLoRA 4bit 最小例子</a></li>
+      <li><a data-num="04" href="ch04.html">三大抽象</a></li>
+      <li><a data-num="05" href="ch05.html">LoRA 深挖</a></li>
+      <li><a data-num="06" href="ch06.html">QLoRA</a></li>
+      <li><a data-num="07" href="ch07.html">AdaLoRA / DoRA</a></li>
+      <li><a data-num="08" href="ch08.html">IA³ 与其他低成本方法</a></li>
+      <li><a data-num="09" href="ch09.html">Prompt / Prefix / P-Tuning</a></li>
+      <li><a data-num="10" href="ch10.html">多 adapter 高级用法</a></li>
+      <li><a data-num="11" href="ch11.html">调试与踩坑</a></li>
+      <li><a data-num="12" href="ch12.html">写一个新的 PEFT 方法</a></li>
+      <li><a data-num="13" href="ch13.html">源码走读路线图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">PEFT</a>
+  <span class="sep">›</span>
+  第 1 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 01</div>
+  <h1>项目背景与定位</h1>
+  <div class="meta"><span>📌 本章基于 huggingface/peft · commit a106ff4c7061 （2026-05-22）。</span></div>
+</div>
+
+<h2>1.1 一句话定位</h2>
+<p>PEFT（<strong>P</strong>arameter-<strong>E</strong>fficient <strong>F</strong>ine-<strong>T</strong>uning）是 HuggingFace 官方维护的、<strong>参数高效微调算法库</strong>。它把 LoRA、QLoRA、AdaLoRA、IA³、LoHa、LoKr、DoRA、Prefix Tuning、Prompt Tuning、P-Tuning v2 等 20+ 种"只更新少量参数即可达到全参微调效果"的方法，封装成统一的 <code>PeftConfig + PeftModel</code> API。</p>
+<p>如果你用 LLaMA-Factory / Axolotl / TRL / NeMo 训过 LoRA，<strong>它们底层调的都是 PEFT</strong>。可以说 PEFT 是当下 LLM 微调生态里最底层、最广泛被使用的库之一。</p>
+
+<h2>1.2 为什么会有 PEFT</h2>
+<p>故事要从 2021 年说起。当时 GPT-3 等大模型出现，人们想做微调但碰到现实障碍：</p>
+<ul>
+  <li>175B 模型全参微调一次显存要 1 TB+，工业上根本玩不起；</li>
+  <li>每出一个新任务就要训一份新模型，部署和存储灾难；</li>
+  <li>但应用层往往只需要"在原模型上加一点行业知识 / 风格"，不需要动整个模型。</li>
+</ul>
+
+<p>各种"只动一小撮参数"的方案百花齐放，HuggingFace 团队 2022 年决定做一个统一封装，让用户只需要：</p>
+<pre><code>from peft import LoraConfig, get_peft_model
+config = LoraConfig(r=8, target_modules=["q_proj", "v_proj"])
+model = get_peft_model(model, config)</code></pre>
+<p><strong>剩下的事 PEFT 自动搞定</strong>——找到指定模块、替换 Linear、训练时只更新 LoRA、保存时只保存 LoRA。</p>
+
+<p>LoRA 的核心公式（也是大量 PEFT 算法的共同骨架）：</p>
+<p>$$y = W x + \tfrac{\alpha}{r}\, B A\, x,\qquad B\in\mathbb{R}^{d\times r},\;A\in\mathbb{R}^{r\times d},\;r\ll d$$</p>
+<p>训练参数量从 $d^2$ 降到 $2dr$，当 $r=8,\,d=4096$ 时缩减比为 $2dr / d^2 = 16/d \approx 0.4\%$。</p>
+
+<h2>1.3 它在 HF 生态里的位置</h2>
+
+<table>
+  <thead><tr><th style="width:90px">层</th><th style="width:150px">库</th><th>作用</th></tr></thead>
+  <tbody>
+    <tr><td>模型</td>   <td>transformers</td>          <td>提供 Llama/Qwen/Mistral 等模型实现</td></tr>
+    <tr><td>算法</td>   <td><strong>peft</strong></td> <td>提供 LoRA/QLoRA/AdaLoRA/IA³ 等</td></tr>
+    <tr><td>训练</td>   <td>TRL / Trainer</td>          <td>训练循环（SFT/DPO/PPO）</td></tr>
+    <tr><td>加速</td>   <td>accelerate / deepspeed</td><td>多卡 / ZeRO</td></tr>
+    <tr><td>量化</td>   <td>bitsandbytes</td>           <td>4bit/8bit 加载</td></tr>
+  </tbody>
+</table>
+
+<p>PEFT 是夹在 transformers 和 training 之间的算法层。它<strong>只关心一件事：怎么修改模型 forward 流程，让训练时只更新一小撮参数</strong>。</p>
+
+<h2>1.4 设计哲学：算法工厂 + 统一接口</h2>
+<ul>
+  <li><strong>统一抽象</strong>：所有算法都继承自 <code>PeftConfig</code>，所有"加 adapter 后的模型"都是 <code>PeftModel</code>。</li>
+  <li><strong>目标模块通过字符串匹配</strong>：用户写 <code>target_modules=["q_proj", "v_proj"]</code>，PEFT 通过 <code>re.match</code> 找到模型里所有名字符合的 Linear。</li>
+  <li><strong><code>get_peft_model</code> 是入口</strong>：所有转换都过这里。</li>
+  <li><strong>多 adapter 是一等公民</strong>：可以在同一个 base model 上加多个 LoRA adapter，运行时切换或合并。</li>
+  <li><strong>跟随论文</strong>：每出一个新 PEFT 论文，社区通常很快会贡献到 PEFT。</li>
+</ul>
+
+<h2>1.5 算法选择速查</h2>
+
+<table>
+  <thead><tr><th style="width:300px">你的目标</th><th>推荐方法</th></tr></thead>
+  <tbody>
+    <tr><td>显存够、想又快又好</td>                  <td>LoRA（基础首选）</td></tr>
+    <tr><td>显存吃紧、想训 70B</td>                  <td>QLoRA（4bit 加载 + LoRA）</td></tr>
+    <tr><td>想自动决定每层 rank</td>                  <td>AdaLoRA</td></tr>
+    <tr><td>想要比 LoRA 略好但训练量类似</td>          <td>DoRA</td></tr>
+    <tr><td>显存极度吃紧、能接受效果略差</td>          <td>IA³（参数量最小）</td></tr>
+    <tr><td>只想加 prompt，不动模型权重</td>           <td>Prompt Tuning / P-Tuning v2</td></tr>
+  </tbody>
+</table>
+
+<h2>1.6 本书将怎么带你走完这趟旅程</h2>
+<ul>
+  <li><strong>第 2-3 章</strong>装好环境，跑一个最小 LoRA 例子；</li>
+  <li><strong>第 4 章</strong>讲清楚 <code>PeftConfig</code> / <code>PeftModel</code> / <code>TUNERS</code> 三大抽象；</li>
+  <li><strong>第 5-9 章</strong>逐个算法剖析：LoRA / QLoRA / AdaLoRA / IA³ / Prompt 系，每个算法都会贴源码 + 论文公式对照；</li>
+  <li><strong>第 10 章</strong>多 adapter 高级用法；</li>
+  <li><strong>第 11 章</strong>踩坑合集；</li>
+  <li><strong>第 12 章</strong>让你自己写一个新的 PEFT 方法 PoC（继承 BaseTuner）；</li>
+  <li><strong>第 13 章</strong>给一张 <code>src/peft/tuners/</code> 目录的走读路线图。</li>
+</ul>
+
+<h2>1.7 PEFT 2024–2026 关键节点</h2>
+
+<p>PEFT 自 2022 末开源以来一直在跟论文。下表按时间倒序整理本书基线 commit <code>a106ff4c7061</code> 当时已合入 main 的关键节点，每条都关联本书具体小节：</p>
+
+<table>
+  <thead><tr><th style="width:130px">时间</th><th style="width:200px">特性</th><th>说明</th><th style="width:140px">本书章节</th></tr></thead>
+  <tbody>
+    <tr><td>2025-Q2</td><td>40+ tuner / vLLM serving 适配</td>            <td>PEFT 正式跨越 30 个方法门槛</td><td>ch08 / ch13.7</td></tr>
+    <tr><td>2025-Q1</td><td><strong>TorchAO 量化兼容 + EVA 初始化</strong></td><td><code>lora/torchao.py</code> + <code>tuners/lora/eva.py</code></td><td>ch05.10 / ch06.7</td></tr>
+    <tr><td>2024-12</td><td><strong>FourierFT / rsLoRA / Trainable Tokens</strong></td><td>频域 / scaling 调整 / 选择性 token 训练</td><td>ch08.5 / ch08.9</td></tr>
+    <tr><td>2024-09</td><td><code>add_weighted_adapter</code> 支持 TIES / DARE</td><td>7 种 combination_type</td><td>ch10.7</td></tr>
+    <tr><td>2024-06</td><td>OFT / BOFT / HRA 集成</td>                       <td>正交 adapter 家族</td><td>ch08.4</td></tr>
+    <tr><td>2024-04</td><td><strong>PiSSA / OLoRA 初始化</strong></td>        <td>SVD-based init，2-4× 收敛</td><td>ch05.5</td></tr>
+    <tr><td>2024-03</td><td><strong>VeRA</strong></td>                       <td>shared random matrix，0.05% 参数</td><td>ch08.3</td></tr>
+    <tr><td>2024-02</td><td><strong>DoRA</strong></td>                       <td>weight decomposition；LoRA 增强 2-3%</td><td>ch05.4 / ch07.5</td></tr>
+    <tr><td>2023-12</td><td>AdaLoRA 重构 + IA³ / LoHa / LoKr</td>            <td>正交家族 + adaptive rank</td><td>ch07.2 / ch08</td></tr>
+    <tr><td>2023-09</td><td><strong>LoftQ 初始化</strong></td>               <td>量化感知 SVD init</td><td>ch06.6</td></tr>
+    <tr><td>2023-07</td><td><strong>多 adapter 一等公民</strong></td>          <td><code>add_adapter / set_adapter</code></td><td>ch10</td></tr>
+    <tr><td>2023-04</td><td><strong>QLoRA 集成</strong></td>                  <td>bnb 4bit + LoRA</td><td>ch03 / ch06</td></tr>
+    <tr><td>2022-12</td><td>PEFT v0.1 首次开源</td>                          <td>LoRA / Prefix / Prompt / P-Tuning 四件套</td><td>—</td></tr>
+  </tbody>
+</table>
+
+<h2>1.8 PeftType 全枚举（30+ 方法）</h2>
+
+<p>翻 <code>src/peft/utils/peft_types.py</code> 的 <code>PeftType</code>，会发现 PEFT 已经远不止 1.5 那个表。按"出现的场景"重新归类：</p>
+
+<table>
+  <thead><tr><th style="width:180px">类别</th><th>PeftType</th><th>典型用</th></tr></thead>
+  <tbody>
+    <tr><td><strong>LoRA 家族</strong></td>             <td><code>LORA / ADALORA</code></td>                                                       <td>基础低秩适配 + 自适应秩</td></tr>
+    <tr><td><strong>LoRA 增强</strong></td>             <td>同 LORA 但 <code>use_dora / use_rslora</code> 等 flag</td>                              <td>DoRA / rsLoRA</td></tr>
+    <tr><td><strong>正交家族</strong></td>              <td><code>OFT / BOFT / HRA</code></td>                                                     <td>保模长的旋转更新</td></tr>
+    <tr><td><strong>因子化家族</strong></td>             <td><code>LOHA / LOKR</code></td>                                                          <td>Hadamard / Kronecker 积</td></tr>
+    <tr><td><strong>共享随机基</strong></td>             <td><code>VERA / RANDLORA / PVERA</code></td>                                              <td>极小参数（&lt;0.1%）</td></tr>
+    <tr><td><strong>频域</strong></td>                  <td><code>FOURIERFT / WAVEFT</code></td>                                                    <td>DFT / 小波域适配</td></tr>
+    <tr><td><strong>稀疏 / 块</strong></td>             <td><code>SHIRA / BONE / C3A</code></td>                                                   <td>结构化稀疏</td></tr>
+    <tr><td><strong>Prompt 系</strong></td>             <td><code>PROMPT_TUNING / PREFIX_TUNING / P_TUNING / MULTITASK_PROMPT_TUNING / ADAPTION_PROMPT</code></td><td>虚拟 token / 前缀</td></tr>
+    <tr><td><strong>activation 缩放</strong></td>        <td><code>IA3</code></td>                                                                  <td>最小参数 scale 向量</td></tr>
+    <tr><td><strong>多技能 / 路由</strong></td>          <td><code>POLY</code></td>                                                                 <td>Polytropon multi-head routing</td></tr>
+    <tr><td><strong>选择性</strong></td>                <td><code>TRAINABLE_TOKENS</code></td>                                                      <td>只训部分 token embedding（扩词表）</td></tr>
+    <tr><td><strong>实验性</strong></td>                <td><code>DELORA / GRALORA / VBLORA / TINYLORA / LILY / MISS / ROAD / OSF / CPT / ADAMSS / BEFT / CARTRIDGE</code></td><td>每个对应一篇近期论文，按本书 ch13.7 索引</td></tr>
+  </tbody>
+</table>
+
+<p>"我该选哪个？"决策树：</p>
+
+<ol>
+  <li>显存够 + 想稳产 → <strong>LoRA</strong>（首选）；</li>
+  <li>显存吃紧 + 70B → <strong>QLoRA</strong>（LoRA + 4bit bnb）；</li>
+  <li>有数据想做更精细 → <strong>DoRA</strong>（LoRA + weight decomp，<code>use_dora=True</code>）；</li>
+  <li>需要自动决定每层 rank → <strong>AdaLoRA</strong>；</li>
+  <li>极端参数预算（&lt; 0.1%） → <strong>VeRA / IA³</strong>；</li>
+  <li>只想加新 token 不动权重 → <strong>Trainable Tokens</strong>；</li>
+  <li>所有其余实验性方法都先用 LoRA 跑通 baseline 再尝试。</li>
+</ol>
+
+<div class="chapter-foot">
+  <a class="prev" href="index.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">本书目录</div>
+  </a>
+  <span></span>
+</div>
+</main>
+</div>
+</body>
+</html>

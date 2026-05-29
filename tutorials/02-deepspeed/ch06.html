@@ -1,0 +1,423 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 6 章 · Offload · DeepSpeed</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({
+  startOnLoad: true,
+  theme: 'neutral',
+  themeVariables: {
+    fontFamily: '-apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", sans-serif',
+    fontSize: '14px',
+    primaryColor: '#fbfaf6',
+    primaryTextColor: '#2a2723',
+    primaryBorderColor: '#8b1538',
+    lineColor: '#4d4a44',
+    secondaryColor: '#f3f1e8',
+    tertiaryColor: '#e9e6d9',
+    background: '#fbfaf6',
+    mainBkg: '#fbfaf6',
+    secondBkg: '#f3f1e8',
+    tertiaryTextColor: '#2a2723',
+    nodeBorder: '#c2bea9',
+    clusterBkg: '#f6f4eb',
+    clusterBorder: '#d6d3c4',
+    titleColor: '#8b1538',
+    edgeLabelBackground: '#fbfaf6',
+    textColor: '#2a2723'
+  },
+  flowchart: { htmlLabels: true, curve: 'basis' }
+});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">DeepSpeed</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与版本矩阵</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：第一次跑通 DeepSpeed</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：DeepSpeedEngine 与初始化流程</a></li>
+      <li><a data-num="05" href="ch05.html">ZeRO 三阶段拆解：到底分了什么、什么时候 all-…</a></li>
+      <li class="current"><a data-num="06" href="ch06.html">Offload：CPU / NVMe 卸载的代价与收益</a></li>
+      <li><a data-num="07" href="ch07.html">DeepSpeed config 全字段词典</a></li>
+      <li><a data-num="08" href="ch08.html">与 HuggingFace Trainer 集成的源码…</a></li>
+      <li><a data-num="09" href="ch09.html">Pipeline 引擎 / 3D 并行 / MoE</a></li>
+      <li><a data-num="10" href="ch10.html">DeepSpeed-Inference 与 DeepS…</a></li>
+      <li><a data-num="11" href="ch11.html">性能调优：bucket size / overlap …</a></li>
+      <li><a data-num="12" href="ch12.html">常见错误与解决：cpu_adam、stage 3 ha…</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：从 deepspeed.initialize…</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">DeepSpeed</a>
+  <span class="sep">›</span>
+  第 6 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 06</div>
+  <h1>Offload：CPU / NVMe 卸载的代价与收益</h1>
+  <div class="meta"><span>📌 源码引用基于 deepspeed/runtime/zero/offload_config.py 、 deepspeed/runtime/zero/parameter_offload.py 、 deepspeed/nvme/ · commit 510ebe58e4e4 。</span></div>
+</div>
+
+<h2>6.1 Offload 的核心思想</h2>
+
+<p>ZeRO 已经把每张卡的占用降到 $16\Psi/N$。如果卡还是不够呢？把<strong>更不常用的张量搬到 CPU 内存乃至 NVMe SSD</strong>，需要时再搬回 GPU。这就是 ZeRO-Offload / ZeRO-Infinity。</p>
+
+<p>显存等级金字塔：</p>
+
+<div class="mermaid">
+flowchart LR
+  GPU["GPU HBM<br/>80 GB<br/>~3 TB/s"]
+  RAM["CPU DRAM<br/>1 TB<br/>~50 GB/s"]
+  NVMe["NVMe SSD<br/>16 TB<br/>~7 GB/s"]
+  GPU --calls/s--> RAM
+  RAM --calls/s--> NVMe
+</div>
+
+<p>越往下，<strong>容量越大但带宽越低</strong>。Offload 的本质就是用<strong>更便宜的容量</strong>换<strong>更小的吞吐损失</strong>。</p>
+
+<h2>6.2 可以 offload 的对象</h2>
+
+<table>
+  <thead><tr><th style="width:170px">对象</th><th>大小</th><th>访问频率</th><th>JSON 字段</th></tr></thead>
+  <tbody>
+    <tr><td>优化器状态 ($m,v$)</td>      <td>$8\Psi$</td>  <td>每次 step 一次</td>      <td><code>offload_optimizer.device</code></td></tr>
+    <tr><td>fp32 master 参数</td>        <td>$4\Psi$</td>  <td>每次 step 一次</td>      <td>同上（合并）</td></tr>
+    <tr><td>fp16 参数</td>               <td>$2\Psi$</td>  <td>每层 forward 一次</td>    <td><code>offload_param.device</code>（仅 stage 3）</td></tr>
+    <tr><td>梯度</td>                     <td>$2\Psi$</td>  <td>每次 backward 一次</td>   <td>不直接卸载，跟优化器走</td></tr>
+    <tr><td>激活</td>                     <td>取决于 batch</td><td>非常频繁</td>            <td>不建议 offload；用 <code>activation_checkpointing</code> 代替</td></tr>
+  </tbody>
+</table>
+
+<h2>6.3 三种 offload 配置组合</h2>
+
+<h3>组合 A：ZeRO-2 + CPU offload（性价比最高）</h3>
+
+<p>仓库自带 <code>examples/deepspeed/ds_z2_offload_config.json</code>（在 LLaMA-Factory 仓库里也有镜像）：</p>
+
+<pre><code>{
+  "bf16": { "enabled": "auto" },
+  "zero_optimization": {
+    "stage": 2,
+    "offload_optimizer": {
+      "device": "cpu",
+      "pin_memory": true
+    },
+    "overlap_comm": true,
+    "contiguous_gradients": true,
+    "allgather_partitions": true,
+    "reduce_scatter": true,
+    "reduce_bucket_size": "auto"
+  }
+}</code></pre>
+
+<p>显存收益（13B 模型，8 卡 A100 40G）：</p>
+
+<p>$$
+M_\text{ZeRO-2} = 2\Psi + \tfrac{14\Psi}{8} \approx 3.75\Psi
+\quad\Rightarrow\quad
+M_\text{+ offload\_optim} = 2\Psi + \tfrac{2\Psi}{8} = 2.25\Psi
+$$</p>
+
+<p>即从 $\approx$ 49 GB 降到 $\approx$ 29 GB，开 offload 后 13B 在 40G 卡上就能跑了。</p>
+
+<div class="callout">
+  <span class="label">前置</span>
+  开 CPU offload 必须装 <strong>cpu_adam</strong> op：<code>DS_BUILD_CPU_ADAM=1 pip install --force-reinstall deepspeed</code>。
+  跑训练时 <code>ds_report</code> 看到 <code>[OKAY]</code> 才算就绪。
+</div>
+
+<h3>组合 B：ZeRO-3 + CPU offload（70B 神器）</h3>
+
+<pre><code>{
+  "bf16": { "enabled": "auto" },
+  "zero_optimization": {
+    "stage": 3,
+    "offload_optimizer": {
+      "device": "cpu",
+      "pin_memory": true
+    },
+    "offload_param": {
+      "device": "cpu",
+      "pin_memory": true
+    },
+    "overlap_comm": true,
+    "contiguous_gradients": true,
+    "sub_group_size": 1e9,
+    "reduce_bucket_size": "auto",
+    "stage3_prefetch_bucket_size": "auto",
+    "stage3_param_persistence_threshold": "auto",
+    "stage3_max_live_parameters": 1e9,
+    "stage3_max_reuse_distance": 1e9,
+    "stage3_gather_16bit_weights_on_model_save": true
+  }
+}</code></pre>
+
+<p>用法：在单机 8 卡 A100 上训 70B 全参，<code>offload_param=cpu + offload_optimizer=cpu</code> 把每张卡占用压到能塞下的水平。代价是<strong>训练速度下降 30%-60%</strong>，因为每层 forward 都要从 CPU 拷参数到 GPU。</p>
+
+<h3>组合 C：ZeRO-Infinity（NVMe offload）</h3>
+
+<pre><code>{
+  "zero_optimization": {
+    "stage": 3,
+    "offload_optimizer": {
+      "device": "nvme",
+      "nvme_path": "/local_nvme/ds_swap",
+      "pin_memory": true,
+      "buffer_count": 4,
+      "fast_init": false
+    },
+    "offload_param": {
+      "device": "nvme",
+      "nvme_path": "/local_nvme/ds_swap",
+      "buffer_count": 5,
+      "buffer_size": 1e8,
+      "max_in_cpu": 1e9
+    },
+    "aio": {
+      "block_size": 1048576,
+      "queue_depth": 8,
+      "thread_count": 1,
+      "single_submit": false,
+      "overlap_events": true
+    }
+  }
+}</code></pre>
+
+<p>用法：CPU 内存也不够时，把对象进一步卸到 NVMe SSD。前置要求：</p>
+
+<ol>
+  <li>装 <code>libaio</code>：<code>apt install libaio-dev</code>；</li>
+  <li>编 aio op：<code>DS_BUILD_AIO=1 pip install --force-reinstall deepspeed</code>；</li>
+  <li>给个真的 NVMe 盘路径（不能是 HDD，否则会慢到没法用）。</li>
+</ol>
+
+<p>实测 <strong>NVMe offload + ZeRO-3</strong> 让一台 4 × V100 32G 上能训 GPT-3 13B 全参 —— 本来连个 7B 都装不下。代价是吞吐降到 1/3 左右。</p>
+
+<h2>6.4 速度损失到底是多少</h2>
+
+<p>非常粗的"经验值"（A100 80G、PCIe Gen4、NVMe 7 GB/s）：</p>
+
+<table>
+  <thead><tr><th>组合</th><th>相对 ZeRO-2 速度</th><th>显存收益</th></tr></thead>
+  <tbody>
+    <tr><td>ZeRO-2</td>                                <td>1.00×</td>      <td>基准</td></tr>
+    <tr><td>ZeRO-2 + CPU offload optimizer</td>        <td>0.85–0.95×</td> <td>能再装 ~30% 大模型</td></tr>
+    <tr><td>ZeRO-3</td>                                <td>0.70–0.90×</td> <td>能装 4×大模型</td></tr>
+    <tr><td>ZeRO-3 + CPU offload optimizer</td>        <td>0.55–0.75×</td> <td>能装 6× 大模型</td></tr>
+    <tr><td>ZeRO-3 + CPU offload optimizer + param</td><td>0.40–0.60×</td> <td>能装 10× 大模型</td></tr>
+    <tr><td>ZeRO-3 + NVMe offload（Infinity）</td>     <td>0.20–0.40×</td> <td>容量基本无上限</td></tr>
+  </tbody>
+</table>
+
+<p>选择思路：</p>
+
+<ul>
+  <li>能不开就不开（速度优先）；</li>
+  <li>能 CPU 就不上 NVMe；</li>
+  <li>非要 NVMe 也是<strong>本地 NVMe</strong>，不要走网络盘；</li>
+  <li>多机不要 offload_param 到 NVMe（每台机得有 NVMe）。</li>
+</ul>
+
+<h2>6.5 关键调优字段</h2>
+
+<table>
+  <thead><tr><th style="width:300px">字段</th><th>含义</th><th>调优建议</th></tr></thead>
+  <tbody>
+    <tr><td><code>offload_optimizer.pin_memory</code></td>      <td>用 pinned host 内存加快 H2D</td>  <td>开</td></tr>
+    <tr><td><code>offload_param.buffer_count</code></td>        <td>NVMe param 缓冲区数量</td>         <td>5–8</td></tr>
+    <tr><td><code>offload_param.buffer_size</code></td>         <td>单缓冲区大小（bytes）</td>          <td><code>1e8</code>～<code>5e8</code></td></tr>
+    <tr><td><code>offload_param.max_in_cpu</code></td>          <td>CPU 内存里保留多少参数</td>          <td>视 RAM 而定</td></tr>
+    <tr><td><code>aio.block_size</code></td>                    <td>每次 IO 块大小</td>                  <td>1 MB</td></tr>
+    <tr><td><code>aio.queue_depth</code></td>                   <td>异步 IO 队列深度</td>                <td>8</td></tr>
+    <tr><td><code>aio.thread_count</code></td>                  <td>IO 线程数</td>                       <td>1–2</td></tr>
+    <tr><td><code>aio.overlap_events</code></td>                <td>IO 与 compute 重叠</td>              <td>开</td></tr>
+  </tbody>
+</table>
+
+<h2>6.6 用 Profiler 看 offload 是不是瓶颈</h2>
+
+<p>DS 自带的 wall clock breakdown 是判断 offload 是否拖速度的最快方法：</p>
+
+<pre><code>{
+  ...
+  "wall_clock_breakdown": true
+}</code></pre>
+
+<p>训练时会按 step 打印每个阶段耗时：</p>
+
+<pre><code>step= 100 fwd= 320ms bwd= 410ms bwd_inner=190 bwd_allreduce=110 bwd_other=110
+                                step= 230ms ...
+optim_step= 95ms allgather= 32ms reduce_scatter= 21ms ...</code></pre>
+
+<p>如果 <code>optim_step</code> 远大于 fwd+bwd，多半是 CPU offload 的 cpu_adam 慢了——升级 CPU、关 offload，或加 <code>nvme_path</code>。</p>
+
+<h2>6.7 Offload 常见错误</h2>
+
+<table>
+  <thead><tr><th style="width:280px">现象</th><th>原因</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td><code>RuntimeError: cpu_adam not available</code></td><td>没编 cpu_adam op</td><td><code>DS_BUILD_CPU_ADAM=1 pip install --force-reinstall deepspeed</code></td></tr>
+    <tr><td><code>RuntimeError: aio not built</code></td>          <td>没装 libaio</td>          <td><code>apt install libaio-dev</code> + <code>DS_BUILD_AIO=1</code></td></tr>
+    <tr><td>CPU offload 后训练速度跌 90%</td>                       <td>CPU 太弱 / 没 pin_memory</td><td>开 <code>pin_memory: true</code>；考虑硬件升级</td></tr>
+    <tr><td>NVMe offload 报 "no space left"</td>                    <td>路径满</td>               <td>清掉 <code>nvme_path</code> 下旧 swap；改盘</td></tr>
+    <tr><td>多机训练 NVMe offload 出错</td>                          <td>nvme_path 不在所有节点</td><td>每节点都挂一块；用本地路径，不要走 NFS</td></tr>
+    <tr><td>训完模型保存失败</td>                                    <td>ZeRO-3 + offload gather 时显存爆</td><td>开 <code>stage3_gather_16bit_weights_on_model_save: true</code>；保存到 CPU</td></tr>
+  </tbody>
+</table>
+
+<h2>6.8 <code>OffloadStateTypeEnum</code>：到底能 offload 哪些"状态"</h2>
+
+<p>翻 <code>deepspeed/runtime/zero/offload_config.py</code> 第 109–115 行能看到一个枚举，把"可被 offload 的对象"列得很清楚：</p>
+
+<pre><code># offload_config.py:109–115
+class OffloadStateTypeEnum(Enum):
+    optim_states           = "optim_states"           # m, v 等 Adam 状态
+    hp_params              = "hp_params"              # high-precision (fp32) master 权重
+    lp_params              = "lp_params"              # low-precision 工作副本（fp16/bf16）
+    lp_grads               = "lp_grads"               # 低精度梯度
+    contiguous_grad_buffer = "contiguous_grad_buffer" # ZeRO 拍平后的连续梯度桶</code></pre>
+
+<p>这 5 种状态的关键区别：</p>
+
+<table>
+  <thead><tr><th style="width:230px">状态</th><th>大致大小</th><th>访问频率</th><th>offload 收益</th></tr></thead>
+  <tbody>
+    <tr><td><code>optim_states</code></td>            <td>$8\Psi$（Adam）</td><td>每次 step 一次</td><td>★★★（最大；首选）</td></tr>
+    <tr><td><code>hp_params</code></td>                <td>$4\Psi$</td>      <td>每次 step 一次</td><td>★★★（和 optim 一起搬最划算）</td></tr>
+    <tr><td><code>lp_params</code></td>                <td>$2\Psi$</td>      <td>每层 forward</td>  <td>★（搬走会拖慢 forward）</td></tr>
+    <tr><td><code>lp_grads</code></td>                 <td>$2\Psi$</td>      <td>每次 backward</td>  <td>★★</td></tr>
+    <tr><td><code>contiguous_grad_buffer</code></td>   <td>~ bucket 大小</td> <td>每次 backward</td>  <td>★（搬走会失去拍平的优势）</td></tr>
+  </tbody>
+</table>
+
+<p>新版 DS 允许通过 <code>offload_states()</code> / <code>reload_states()</code> 接口在运行时选择性 offload/reload 这些状态（RLHF 训完 actor、要释放显存做 reference rollout 时常用）。</p>
+
+<h2>6.9 NVMe AIO 缓冲区设计</h2>
+
+<p>开 NVMe offload 时容易遇到一个困惑：<code>buffer_count</code> / <code>buffer_size</code> / <code>max_in_cpu</code> 三个字段都跟 buffer 有关，到底谁管谁？翻 <code>offload_config.py:21–50</code> 的 <code>DeepSpeedZeroOffloadParamConfig</code> 能把它们分清楚：</p>
+
+<table>
+  <thead><tr><th style="width:200px">字段</th><th>默认</th><th>位置</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>buffer_count</code></td>    <td>5</td>     <td>GPU↔NVMe 之间的<strong>中转池数量</strong></td><td>多个池可以并行 IO（"读这个池的同时写另一个"）</td></tr>
+    <tr><td><code>buffer_size</code></td>     <td>1e8 (~100MB)</td><td>单个中转池<strong>容量</strong>（bytes）</td><td>调大可减少 IO 次数，但占 CPU 内存</td></tr>
+    <tr><td><code>max_in_cpu</code></td>      <td>1e9 (~1GB)</td>  <td>CPU 内存中"还没写回 NVMe"的参数 numel 上限</td><td>水位线：超过就开始往 NVMe 落盘</td></tr>
+    <tr><td><code>pin_memory</code></td>      <td>False</td>  <td>是否用 pinned host buffer</td><td>开了能让 H2D / D2H 走 DMA，强烈建议 True</td></tr>
+    <tr><td><code>nvme_path</code></td>       <td>None</td>   <td>NVMe 挂载点</td><td>必须是本地 NVMe，不能 NFS、不能机械盘</td></tr>
+  </tbody>
+</table>
+
+<p>数据流图：</p>
+
+<div class="mermaid">
+flowchart LR
+  GPU["GPU HBM"]
+  Pool["CPU pinned<br/>buffer_count 个 × buffer_size"]
+  CPU["CPU 内存中<br/>≤ max_in_cpu"]
+  NVMe[NVMe SSD]
+  GPU <-- DMA --> Pool
+  Pool <-- 异步 IO --> NVMe
+  CPU <-- 超水位 --> NVMe
+</div>
+
+<p>调优经验：<code>buffer_size</code> 调到 5e8 上下，<code>buffer_count</code> 保持 4–8，<code>max_in_cpu</code> 不超过总 RAM 的 70%。<code>aio.queue_depth=8</code> 配合 <code>overlap_events=true</code> 通常打满 NVMe Gen4 的 7 GB/s。</p>
+
+<h2>6.10 SuperOffload 异步 CPU 进程模型</h2>
+
+<p>ch05.15 已经讲了 SuperOffload 跟 ZeRO-Infinity 在概念上的不同——这里展开它在 offload 字段里要怎么开：</p>
+
+<pre><code>"zero_optimization": {
+  "stage": 3,
+  "offload_optimizer": {
+    "device": "cpu",
+    "pin_memory": true,
+    "super_offload":      true,    // 启用
+    "cpuadam_cores_perc": 0.8,     // CPU adam worker 占用 80% CPU 核
+    "ratio":              1.0      // 100% 走 SuperOffload；可调 0.5 等做 hybrid
+  }
+}</code></pre>
+
+<p>对应字段在 <code>offload_config.py</code>：<code>super_offload</code>（line 96）、<code>cpuadam_cores_perc</code>（99）、<code>ratio</code>（93）。后台跑的就是 <code>superoffload_utils.py:38</code> 的 <code>superoffload_optimizer_worker()</code>——一个独立 python 进程，通过 <code>SimpleQueue</code> 收任务、用 <code>DeepSpeedCPUAdam</code> 算 step、再把结果发回主进程。</p>
+
+<p>注意：</p>
+
+<ul>
+  <li>SuperOffload 只对 ZeRO-3 + <code>offload_optimizer.device=cpu</code> 有效；NVMe 路径不走它；</li>
+  <li>worker 进程会吃 RAM，估算公式 ≈ <code>cpuadam_cores_perc × 主进程 worker buffer</code>；机器内存紧时反而拖慢；</li>
+  <li>有 issue 报告在 H100 单机 8 卡 70B 训练上 SuperOffload 比纯 ZeRO-Infinity offload 快 30-50%，<strong>主要省的是"GPU 等 CPU"那段时间</strong>。</li>
+</ul>
+
+<h2>6.11 DeepNVMe / GPU-Direct Storage</h2>
+
+<p><code>repos/deepspeed/csrc/gds/</code> 目录是 NVIDIA 的 GPU-Direct Storage（GDS）接入。区别于普通 AIO（GPU → CPU → NVMe 的三段拷贝），GDS 让 GPU 通过 NVLink/PCIe 直接读写 NVMe，<strong>跳过 CPU 内存</strong>：</p>
+
+<table>
+  <thead><tr><th style="width:170px">维度</th><th>普通 AIO（libaio）</th><th>GDS（DeepNVMe）</th></tr></thead>
+  <tbody>
+    <tr><td>路径</td>                <td>GPU ↔ CPU pinned ↔ NVMe</td><td>GPU ↔ NVMe（直接）</td></tr>
+    <tr><td>CPU 内存占用</td>          <td>需要 buffer_count × buffer_size</td><td>几乎不需要</td></tr>
+    <tr><td>带宽上限</td>             <td>~ PCIe 单方向</td>           <td>~ NVMe SSD 极限（多个 NVMe 可叠加）</td></tr>
+    <tr><td>硬件要求</td>             <td>任意</td>                    <td>需要支持 GDS 的 NVMe + driver</td></tr>
+    <tr><td>编译开关</td>             <td><code>DS_BUILD_AIO=1</code></td><td><code>DS_BUILD_GDS=1</code></td></tr>
+  </tbody>
+</table>
+
+<p>开启方法：把 <code>"offload_optimizer.device": "nvme"</code> 配合 GDS 编译的 wheel 即可；DS 在 op 装好时自动选 GDS 后端。校验：<code>ds_report</code> 输出里 <code>gds .................. [OKAY]</code>。</p>
+
+<h2>6.12 ZenFlow 与 offload 的协议</h2>
+
+<p>普通认识里"开 offload = 慢"。ZenFlow 想颠覆的是这一点：</p>
+
+<table>
+  <thead><tr><th style="width:230px">配置</th><th>step 时 GPU 干什么</th><th>典型吞吐相对纯 ZeRO-3</th></tr></thead>
+  <tbody>
+    <tr><td>ZeRO-3 无 offload</td>                       <td>正常 step</td>           <td>1.00×（基线）</td></tr>
+    <tr><td>ZeRO-3 + CPU offload</td>                    <td>等 CPU 算完 step</td>     <td>0.55–0.75×</td></tr>
+    <tr><td>ZeRO-3 + CPU offload + <strong>ZenFlow</strong></td><td>10% top-k 梯度 GPU 立刻更新，90% 异步累积；GPU 没空闲</td><td>0.85–1.00×</td></tr>
+    <tr><td>ZeRO-3 + CPU offload + SuperOffload</td>     <td>worker 进程并行算 step</td><td>0.85–0.95×</td></tr>
+  </tbody>
+</table>
+
+<p>ZenFlow 与 SuperOffload <strong>不冲突</strong>，可以叠加：ZenFlow 负责"只更新重要梯度"，SuperOffload 负责"被更新的那部分也异步算"。但叠加目前还在 blog 验证阶段，生产用先开一个跑稳定再考虑组合。</p>
+
+<div class="callout tip">
+  <span class="label">心法</span>
+  Offload 永远是<strong>"显存换速度"</strong>。先确认你真的需要它再开 ——
+  如果硬件足够，<code>stage 2</code> 不开 offload 就能跑，那就别加。
+</div>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch05.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">ZeRO 三阶段拆解：到底分了什么、什么时候 all-gather</div>
+  </a>
+  <a class="next" href="ch07.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">DeepSpeed config 全字段词典</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

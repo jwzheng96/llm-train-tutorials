@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 11 章 · 性能调优 · DeepSpeed</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">DeepSpeed</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与版本矩阵</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：第一次跑通 DeepSpeed</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：DeepSpeedEngine 与初始化流程</a></li>
+      <li><a data-num="05" href="ch05.html">ZeRO 三阶段拆解：到底分了什么、什么时候 all-…</a></li>
+      <li><a data-num="06" href="ch06.html">Offload：CPU / NVMe 卸载的代价与收益</a></li>
+      <li><a data-num="07" href="ch07.html">DeepSpeed config 全字段词典</a></li>
+      <li><a data-num="08" href="ch08.html">与 HuggingFace Trainer 集成的源码…</a></li>
+      <li><a data-num="09" href="ch09.html">Pipeline 引擎 / 3D 并行 / MoE</a></li>
+      <li><a data-num="10" href="ch10.html">DeepSpeed-Inference 与 DeepS…</a></li>
+      <li class="current"><a data-num="11" href="ch11.html">性能调优：bucket size / overlap …</a></li>
+      <li><a data-num="12" href="ch12.html">常见错误与解决：cpu_adam、stage 3 ha…</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：从 deepspeed.initialize…</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">DeepSpeed</a>
+  <span class="sep">›</span>
+  第 11 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 11</div>
+  <h1>性能调优：bucket size / overlap / fused optimizer</h1>
+  <div class="meta"><span>📌 源码引用基于 deepspeed/runtime/comm/ 、 deepspeed/runtime/zero/ · commit 510ebe58e4e4 。</span></div>
+</div>
+
+<h2>11.1 调优前先量化"瓶颈在哪"</h2>
+
+<p>打开 ds_config.json：</p>
+
+<pre><code>{
+  "wall_clock_breakdown": true,
+  "steps_per_print": 50,
+  "flops_profiler": {
+    "enabled": true,
+    "profile_step": 5,
+    "module_depth": -1,
+    "top_modules": 3,
+    "detailed": false,
+    "output_file": null
+  }
+}</code></pre>
+
+<p>跑 100 步后能看到一份 breakdown：</p>
+
+<pre><code>step= 50  fwd= 240ms  bwd= 380ms  step= 95ms
+       allgather=  60ms (24% of fwd)
+       reduce_scatter= 110ms (28% of bwd)
+       optim_step= 95ms</code></pre>
+
+<p>诊断思路：</p>
+
+<table>
+  <thead><tr><th style="width:280px">慢在哪</th><th>优先看哪些字段</th></tr></thead>
+  <tbody>
+    <tr><td>fwd 占比大</td>           <td>attention / FlashAttention / TP=? / activation checkpointing</td></tr>
+    <tr><td>bwd_inner（实际反向）</td><td>同上</td></tr>
+    <tr><td>bwd_allreduce / reduce_scatter</td><td>bucket size、overlap_comm、网络带宽</td></tr>
+    <tr><td>optim_step 大</td>        <td>fused optimizer、cpu offload？</td></tr>
+    <tr><td>allgather 大（stage 3）</td><td>prefetch_bucket_size、stage3_max_live_parameters</td></tr>
+  </tbody>
+</table>
+
+<h2>11.2 通信 bucket：reduce / allgather 的"批"</h2>
+
+<p>DS 通信不是一个张量一个张量地发，而是凑齐一个 bucket（≈ 几百 MB）后一次发出。bucket 太小 → call 多，启动开销大；bucket 太大 → 显存被占；最佳值通常 <strong>$2 \times 10^8 \sim 5 \times 10^8$</strong>。</p>
+
+<table>
+  <thead><tr><th style="width:280px">字段</th><th>含义</th><th>建议</th></tr></thead>
+  <tbody>
+    <tr><td><code>reduce_bucket_size</code></td>                  <td>反向 reduce-scatter 桶</td>     <td><code>5e8</code></td></tr>
+    <tr><td><code>allgather_bucket_size</code></td>               <td>stage 1/2 all-gather 桶</td>    <td><code>5e8</code></td></tr>
+    <tr><td><code>stage3_prefetch_bucket_size</code></td>          <td>stage 3 prefetch 桶</td>         <td>"auto"</td></tr>
+    <tr><td><code>stage3_max_live_parameters</code></td>           <td>同时驻留显存的参数 bytes</td>     <td><code>1e9</code></td></tr>
+    <tr><td><code>stage3_max_reuse_distance</code></td>            <td>多大距离内的参数复用 cache</td>    <td><code>1e9</code></td></tr>
+  </tbody>
+</table>
+
+<h2>11.3 overlap_comm：必须开</h2>
+
+<p>不开 overlap，整个 step 串行执行：</p>
+<p>$$T_\text{step} = T_\text{compute} + T_\text{comm}$$</p>
+
+<p>开 overlap：</p>
+<p>$$T_\text{step} \approx \max(T_\text{compute}, T_\text{comm}) + \text{少量开销}$$</p>
+
+<p>差距通常 30%+。<strong>任何场景都建议开</strong>：</p>
+
+<pre><code>"zero_optimization": {
+  "stage": 3,
+  "overlap_comm": true,
+  "contiguous_gradients": true
+}</code></pre>
+
+<h2>11.4 fused optimizer</h2>
+
+<p>DS 内置的 fused 实现比 PyTorch 自带快 1.5–3 倍：</p>
+
+<table>
+  <thead><tr><th style="width:220px">原 PyTorch</th><th>DS fused 对应</th></tr></thead>
+  <tbody>
+    <tr><td><code>torch.optim.Adam</code></td>      <td><code>deepspeed.ops.adam.FusedAdam</code></td></tr>
+    <tr><td><code>torch.optim.AdamW</code></td>     <td>同上（自动加 weight decay）</td></tr>
+    <tr><td>CPU Adam（offload）</td>                <td><code>deepspeed.ops.adam.DeepSpeedCPUAdam</code></td></tr>
+    <tr><td><code>torch.optim.Lamb</code></td>      <td><code>deepspeed.ops.lamb.FusedLamb</code></td></tr>
+  </tbody>
+</table>
+
+<p>用法：直接在 ds_config 写 <code>"optimizer": {"type": "AdamW"}</code>，DS 自动选 FusedAdam（如果 op 已编）；offload 时自动选 CPUAdam。<strong>不需要你手写 import</strong>。</p>
+
+<div class="callout warn">
+  <span class="label">注意</span>
+  如果 <code>ds_report</code> 显示 <code>FusedAdam: [NO]</code>，说明 op 没编。第 2 章 2.3 节里 <code>DS_BUILD_FUSED_ADAM=1</code> 重装一次。
+</div>
+
+<h2>11.5 activation checkpointing</h2>
+
+<p>大模型激活内存约：</p>
+
+<p>$$M_\text{act} \approx B \cdot L \cdot H \cdot (\text{constant})$$</p>
+
+<p>$B$ batch、$L$ sequence length、$H$ hidden size。开 checkpointing 后激活内存降到 $\approx \sqrt{L}$ 倍数级。代价：反向时要重做一次 forward，<strong>训练时间 +25%–35%</strong>。</p>
+
+<p>三种打开方式：</p>
+
+<table>
+  <thead><tr><th>地方</th><th>怎么写</th></tr></thead>
+  <tbody>
+    <tr><td>HF Trainer</td>      <td><code>TrainingArguments(gradient_checkpointing=True)</code></td></tr>
+    <tr><td>原生 DS</td>          <td>ds_config 加 <code>activation_checkpointing</code> 段</td></tr>
+    <tr><td>模型内部</td>         <td><code>model.gradient_checkpointing_enable()</code>（HF 模型）</td></tr>
+  </tbody>
+</table>
+
+<p>同时开多个不会冲突，DS 内部去重。</p>
+
+<h2>11.6 torch.compile 加持</h2>
+
+<p>PyTorch 2.x 的 <code>compile()</code> 能给训练带 10–30% 提速。DS 0.14+ 支持：</p>
+
+<pre><code>{
+  "torch_compile": {
+    "enabled": true,
+    "backend": "inductor"
+  }
+}</code></pre>
+
+<p>注意：</p>
+
+<ul>
+  <li>第一次 step 会卡几分钟编译；</li>
+  <li>跟 ZeRO-3 + activation checkpoint 同开偶有 bug，多看 issue；</li>
+  <li>动态 shape（变长 sequence）会触发重编译，建议配合 packing 把长度齐整。</li>
+</ul>
+
+<h2>11.7 autotuning：让 DS 帮你调</h2>
+
+<p>DS 自带 autotuner：</p>
+
+<pre><code>{
+  "autotuning": {
+    "enabled": true,
+    "fast": true,
+    "results_dir": "autotune_results"
+  }
+}</code></pre>
+
+<p>启动命令加 <code>--autotuning run</code>：</p>
+
+<pre><code>deepspeed --autotuning run --num_gpus 8 train.py --deepspeed --deepspeed_config ds_config.json</code></pre>
+
+<p>它会扫一组合理的 micro batch / accum / zero stage 组合，跑短训练测吞吐，给一份最佳推荐。<strong>第一次接触新硬件时极有用</strong>。</p>
+
+<h2>11.8 一份"性能体检"清单</h2>
+
+<table>
+  <thead><tr><th style="width:50px">序</th><th>检查</th><th>怎么修</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td><code>ds_report</code> 里 FusedAdam / CPUAdam 都 [OKAY]？</td><td>否则重装编译 op</td></tr>
+    <tr><td>2</td><td>开了 <code>overlap_comm</code>？</td>                              <td>必开</td></tr>
+    <tr><td>3</td><td>开了 <code>contiguous_gradients</code>？</td>                       <td>必开</td></tr>
+    <tr><td>4</td><td>bucket size 在 <code>5e8</code> 量级？</td>                          <td>过小会拖；过大占显存</td></tr>
+    <tr><td>5</td><td>开了 <code>activation_checkpointing</code>？</td>                   <td>大模型必开，HF Trainer 用 <code>gradient_checkpointing</code></td></tr>
+    <tr><td>6</td><td>用 bf16 而非 fp16？</td>                                            <td>A100/H100 用 bf16</td></tr>
+    <tr><td>7</td><td>没有 offload 也能装下？</td>                                          <td>能不 offload 就不 offload</td></tr>
+    <tr><td>8</td><td>num_micro_batches ≥ 4 × PP？</td>                                  <td>降低 pipeline bubble</td></tr>
+    <tr><td>9</td><td>flash_attn 装好？</td>                                              <td>Attention 大头</td></tr>
+    <tr><td>10</td><td>样本长度齐整 / 开 packing？</td>                                   <td>否则显存波动大</td></tr>
+    <tr><td>11</td><td>NCCL_DEBUG=INFO 查 P2P / NVLink 是否启用？</td>                     <td>跨机 InfiniBand 必查</td></tr>
+    <tr><td>12</td><td>autotuner 跑过一次？</td>                                          <td>大改架构 / 换卡时建议跑</td></tr>
+  </tbody>
+</table>
+
+<h2>11.9 实战吞吐参考（A100 80G）</h2>
+
+<table>
+  <thead><tr><th>模型 / 配置</th><th>tokens / sec / GPU</th></tr></thead>
+  <tbody>
+    <tr><td>7B + bf16 + ZeRO-2</td>                  <td>~4500</td></tr>
+    <tr><td>7B + bf16 + ZeRO-2 + flash_attn</td>     <td>~5500</td></tr>
+    <tr><td>13B + bf16 + ZeRO-2</td>                  <td>~2800</td></tr>
+    <tr><td>13B + bf16 + ZeRO-3</td>                  <td>~2200</td></tr>
+    <tr><td>13B + bf16 + ZeRO-3 + offload optim</td>  <td>~1600</td></tr>
+    <tr><td>13B + bf16 + ZeRO-3 + offload optim + <strong>ZenFlow</strong></td><td>~2000（blog 数据，未本机复测）</td></tr>
+    <tr><td>13B + bf16 + ZeRO-3 + <strong>DeepCompile</strong></td>            <td>~2600（blog 数据，未本机复测）</td></tr>
+    <tr><td>70B + bf16 + ZeRO-3 + offload optim+param</td><td>~250</td></tr>
+    <tr><td>70B + bf16 + ZeRO-3 + offload + <strong>SuperOffload</strong></td><td>~380（blog 数据，未本机复测）</td></tr>
+  </tbody>
+</table>
+
+<p>具体数字会因模型架构、batch size、context length 浮动 ±30%；用作"我的训练是不是远低于预期"的参考标尺。</p>
+
+<h2>11.10 Coordinator 八个 timer 的实战用法</h2>
+
+<p>ch05.11.3 列了 Stage 3 <code>PartitionedParameterCoordinator</code> 的八个 timer。<code>wall_clock_breakdown: true</code> 时它们会逐步打印——下表给出"这个 timer 大代表哪类问题"：</p>
+
+<table>
+  <thead><tr><th style="width:230px">timer</th><th>大时意味着</th><th>第一反应调什么</th></tr></thead>
+  <tbody>
+    <tr><td><code>FORWARD_FETCH_SUBMIT</code></td>           <td>每次 forward 进入 module 都要新提一次 all-gather（没命中 prefetch）</td><td>查 trace 是否 INVALID（ch05.11.1）；模型里去掉 rank 分支</td></tr>
+    <tr><td><code>FORWARD_FETCH_WAIT</code></td>             <td>提交了但还在等带宽</td><td>升网络（IB / NVLink）；减小 reduce_bucket_size 提早释放</td></tr>
+    <tr><td><code>FORWARD_PREFETCH_SUBMIT</code></td>        <td>预取量大（不一定坏，但占带宽）</td><td>调小 <code>stage3_prefetch_bucket_size</code></td></tr>
+    <tr><td><code>FORWARD_ALL_GATHER</code></td>             <td>实际 all-gather 字节大</td><td>升 <code>stage3_param_persistence_threshold</code>（小参数不切，省 all-gather）</td></tr>
+    <tr><td><code>BACKWARD_FETCH_WAIT</code></td>            <td>反向时也要再 gather 一遍参数</td><td>开 <code>contiguous_gradients</code>；保证 <code>overlap_comm</code></td></tr>
+    <tr><td><code>BACKWARD_PREFETCH_SUBMIT</code></td>        <td>反向预取频繁</td>                    <td>同上；考虑提高 <code>stage3_max_live_parameters</code></td></tr>
+    <tr><td><code>BACKWARD_ALL_GATHER</code></td>             <td>反向 all-gather 大头</td>             <td>checkpointing 用 <code>partition_activations</code> 配合</td></tr>
+    <tr><td>"optim_step" (BF16/FP16 wrapper)</td>            <td>step 本身慢</td>                       <td>用 FusedAdam；offload 时检查 cpu_adam 是否真的编了</td></tr>
+  </tbody>
+</table>
+
+<p>一个经验顺序：先看 *_WAIT 大不大；其次看 ALL_GATHER 大不大；最后看 SUBMIT。WAIT 大几乎都是带宽 / 拓扑问题，调字段救不回来。</p>
+
+<h2>11.11 ZeRO++（HPZ 分层 + 量化通信）</h2>
+
+<p>ZeRO++ 的核心 idea：节点内通信便宜（NVLink ~ 600 GB/s）、节点间通信贵（IB ~ 50 GB/s）。所以——</p>
+
+<ul>
+  <li><strong>把 ZeRO-3 的 all-gather 拆成两层</strong>：节点内 all-gather + 节点间 broadcast，节点间数据量减少；</li>
+  <li><strong>节点间传输前量化</strong>：权重 int8、梯度 int4，带宽再省 4×。</li>
+</ul>
+
+<p>对应字段（ds_config）：</p>
+
+<table>
+  <thead><tr><th style="width:280px">字段</th><th>含义</th><th>典型值</th></tr></thead>
+  <tbody>
+    <tr><td><code>zero_optimization.zero_hpz_partition_size</code></td><td>"节点内"分区数；一般 = 节点的 GPU 数（如 8）</td><td>8</td></tr>
+    <tr><td><code>zero_optimization.zero_quantized_weights</code></td> <td>跨节点传 weight 时 int8 量化</td><td>true（多机时开）</td></tr>
+    <tr><td><code>zero_optimization.zero_quantized_gradients</code></td><td>跨节点传 grad 时 int4 量化</td><td>true（多机时开）</td></tr>
+  </tbody>
+</table>
+
+<p>陷阱：</p>
+
+<ul>
+  <li><strong>单机不要开</strong>：HPZ 分区数 = WORLD_SIZE 时跟原 ZeRO-3 等价，但多绕一层 wrapper 反而慢；</li>
+  <li>量化梯度会引入数值误差，对 fp16 训练影响明显（bf16 一般 OK）；</li>
+  <li>跨架构 checkpoint 不可移植 —— 量化路径写下的 checkpoint 只能在 ZeRO++ 下加载。</li>
+</ul>
+
+<h2>11.12 DeepCompile：把 ZeRO 和 <code>torch.compile</code> 真正打通</h2>
+
+<p><code>torch.compile</code> 单独用不难，但跟 ZeRO-3 的"参数动态 all-gather / release" 配合不是显然的——参数地址会变，graph 重编频率高。DeepCompile（<code>deepspeed/compile/</code>）的工作是<strong>把 ZeRO 的 hook 行为转成编译器能理解的 IR pass</strong>。</p>
+
+<table>
+  <thead><tr><th style="width:280px">字段</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>compile.deepcompile: true</code></td>          <td>启用</td></tr>
+    <tr><td><code>compile.free_activation</code></td>            <td>编译期分析后激进释放激活（比 ckpt 更细粒度）</td></tr>
+    <tr><td><code>compile.offload_activation</code></td>          <td>激活也搬 CPU</td></tr>
+    <tr><td><code>compile.offload_opt_states</code></td>          <td>和 ZeRO offload 协同（避免重复搬）</td></tr>
+    <tr><td><code>compile.offload_parameters</code></td>          <td>同上</td></tr>
+    <tr><td><code>compile.double_buffer</code></td>               <td>双缓冲通信，进一步藏延迟</td></tr>
+    <tr><td><code>compile.passes</code></td>                      <td>启用哪些 pass，如 <code>["z1", "z3", "autosp"]</code></td></tr>
+  </tbody>
+</table>
+
+<p>关键源码：<code>compile/backend.py:44</code> 的 <code>GraphOrder</code> 跟踪 frame ID 与图执行顺序；<code>line 79</code> <code>register_compile_pass(name, fn)</code> 注册 custom pass；<code>line 95</code> <code>launch_compile_passes(global_steps)</code> 按 step 触发 pass。pass 调度逻辑在 <code>compile/list_schedule.py</code>。</p>
+
+<p>启用前置：PyTorch 2.x 带 <code>torch._dynamo</code>、装好 <code>functorch</code>、AOT autograd 可用。第一步 step 会卡几分钟编译。</p>
+
+<h2>11.13 Autotuner 搜索空间</h2>
+
+<p><code>deepspeed/autotuning/autotuner.py:42</code> 的 <code>Autotuner</code> 在跑一组短训练实验找最佳配置。搜索维度（你不写也会自动展开）：</p>
+
+<table>
+  <thead><tr><th style="width:230px">维度</th><th>枚举范围</th></tr></thead>
+  <tbody>
+    <tr><td>ZeRO stage</td>                                  <td>0 / 1 / 2 / 3</td></tr>
+    <tr><td><code>offload_optimizer.device</code></td>        <td>none / cpu (/ nvme)</td></tr>
+    <tr><td><code>offload_param.device</code></td>             <td>none / cpu</td></tr>
+    <tr><td>micro_batch_size_per_gpu</td>                     <td>1, 2, 4, 8, ...（直到 OOM）</td></tr>
+    <tr><td>gradient_accumulation_steps</td>                  <td>满足总 batch 的几个值</td></tr>
+  </tbody>
+</table>
+
+<p>三种 tuner（autotuning/tuner/）：</p>
+
+<ul>
+  <li><strong>gridsearch</strong>：穷举（小空间 OK）；</li>
+  <li><strong>random</strong>：随机抽样（大空间 + 时间紧）；</li>
+  <li><strong>modelbased</strong>：用代理模型（Gaussian Process / RF）逐步收敛；</li>
+</ul>
+
+<p>配 <code>"max_evals": 30</code> 控制最多跑多少组合。结果写到 <code>results_dir</code>，里面 <code>exps_dir/exps_*.json</code> 是每次实验的 config，<code>results.csv</code> 是吞吐对比。<strong>第一次接触新硬件时极有用</strong>——比手调省两天。</p>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch10.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">DeepSpeed-Inference 与 DeepSpeed-MII</div>
+  </a>
+  <a class="next" href="ch12.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">常见错误与解决：cpu_adam、stage 3 hang、bf16 NaN</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

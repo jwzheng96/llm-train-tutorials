@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 7 章 · GRPOTrainer · TRL</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">TRL</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 SFTTrainer</a></li>
+    <li><a data-num="04" href="ch04.html">三模型角色</a></li>
+    <li><a data-num="05" href="ch05.html">SFTTrainer 全字段</a></li>
+    <li><a data-num="06" href="ch06.html">DPO 与变体</a></li>
+    <li class="current"><a data-num="07" href="ch07.html">GRPOTrainer</a></li>
+    <li><a data-num="08" href="ch08.html">PPOTrainer</a></li>
+    <li><a data-num="09" href="ch09.html">RewardTrainer</a></li>
+    <li><a data-num="10" href="ch10.html">vLLM 集成</a></li>
+    <li><a data-num="11" href="ch11.html">调试与踩坑</a></li>
+    <li><a data-num="12" href="ch12.html">完整实战链路</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">TRL</a><span class="sep">›</span>第 7 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 07</div>
+  <h1>GRPOTrainer：DeepSeek-R1 同款算法</h1>
+  <div class="meta"><span>📌 commit <code>8221a9f</code></span><span>去 critic 的 PPO + group baseline + rule-based reward</span></div>
+</div>
+
+<p class="lead">GRPO（Group Relative Policy Optimization）是 DeepSeek 2024 提出、R1 / Qwen3-RL 等顶流推理模型用的算法。它把 PPO 的 critic 去掉、把 reward 归一化成 group 内 baseline。本章拆解原理与 TRL 用法。</p>
+
+<h2 class="section"><span class="secnum">7.1</span>GRPO 公式</h2>
+
+<p>对每个 prompt 采样 $G$ 个 response，分别得到 reward $r_1, \ldots, r_G$。归一化 advantage：</p>
+
+<p>$$\hat A_i = \frac{r_i - \mathrm{mean}(r_{1\ldots G})}{\mathrm{std}(r_{1\ldots G})}$$</p>
+
+<p>损失沿用 PPO 的 clip 形式：</p>
+
+<p>$$\mathcal{L}_\text{GRPO} = -\mathbb{E}\Big[\min\!\big(\rho_i \hat A_i,\,\text{clip}(\rho_i,\,1-\epsilon,\,1+\epsilon)\hat A_i\big)\Big] + \beta\mathrm{KL}(\pi\|\pi_\text{ref})$$</p>
+
+<p>$\rho_i = \pi_\theta(y_i|x)/\pi_{\theta_\text{old}}(y_i|x)$ 是 importance ratio。</p>
+
+<h3>与 PPO 的差异</h3>
+
+<table>
+  <thead><tr><th></th><th>PPO</th><th>GRPO</th></tr></thead>
+  <tbody>
+    <tr><td>Critic</td><td>需要</td><td><strong>不需要</strong></td></tr>
+    <tr><td>Advantage</td><td>GAE</td><td>group 内 z-score 归一化</td></tr>
+    <tr><td>每 step rollout 数</td><td>1</td><td>G（通常 4-16）</td></tr>
+    <tr><td>显存</td><td>4 模型</td><td>3 模型（无 critic）</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">7.2</span>用 GRPOTrainer</h2>
+
+<pre><code>from trl import GRPOConfig, GRPOTrainer
+
+# 1) reward function（rule-based 或 RM 调用）
+def reward_correct_math(completions, **kwargs):
+    """每条 completion 返回一个标量 reward"""
+    return [check_math_correct(c) for c in completions]
+
+# 2) config
+cfg = GRPOConfig(
+    output_dir="./grpo_out",
+    per_device_train_batch_size=2,
+    num_generations=8,              # ★ G
+    max_prompt_length=512,
+    max_completion_length=1024,
+    learning_rate=1e-6,
+    beta=0.04,
+    num_train_epochs=1,
+    bf16=True,
+    use_vllm=True,                  # ★ 用 vLLM 加速 rollout
+    vllm_mode="colocate",
+)
+
+# 3) 数据：只有 prompt 列
+ds = load_dataset("openai/gsm8k", "main", split="train[:5000]")
+ds = ds.rename_column("question", "prompt")
+
+# 4) 训
+trainer = GRPOTrainer(
+    model=base_model,
+    reward_funcs=[reward_correct_math],
+    args=cfg,
+    train_dataset=ds,
+    processing_class=tok,
+)
+trainer.train()</code></pre>
+
+<h2 class="section"><span class="secnum">7.3</span>reward function 三种来源</h2>
+
+<table>
+  <thead><tr><th>来源</th><th>例子</th><th>场景</th></tr></thead>
+  <tbody>
+    <tr><td>规则验证</td><td>数学答案正确 / 代码 unit test pass</td><td>R1 / 推理任务</td></tr>
+    <tr><td>外部 RM（HF 模型）</td><td>传 RM 路径，TRL 自动调</td><td>通用对齐</td></tr>
+    <tr><td>用户自定义 Python 函数</td><td>关键词命中率、格式检查</td><td>定制化</td></tr>
+  </tbody>
+</table>
+
+<p>函数签名：<code>fn(completions: list[str], **kwargs) -&gt; list[float]</code>。
+<strong>kwargs 里有 prompts / dataset 列等</strong>，可以做条件 reward。</p>
+
+<h2 class="section"><span class="secnum">7.4</span>多 reward function 加权</h2>
+
+<pre><code>def reward_format(completions, **kw):
+    """要求 &lt;think&gt;...&lt;/think&gt;&lt;answer&gt;...&lt;/answer&gt; 格式"""
+    return [1.0 if "&lt;answer&gt;" in c else 0.0 for c in completions]
+
+def reward_correct(completions, ground_truth=None, **kw):
+    return [extract_answer(c) == ground_truth[i] for i, c in enumerate(completions)]
+
+cfg = GRPOConfig(..., reward_weights=[0.1, 1.0])
+
+trainer = GRPOTrainer(
+    ..., reward_funcs=[reward_format, reward_correct], ...,
+)</code></pre>
+
+<p>R1 风格训练通常配两个 reward：<strong>格式 reward 教模型用 <code>&lt;think&gt;</code> 思考、答案 reward 评估正确性</strong>。</p>
+
+<h2 class="section"><span class="secnum">7.5</span>核心字段</h2>
+
+<table>
+  <thead><tr><th>字段</th><th>含义</th><th>建议</th></tr></thead>
+  <tbody>
+    <tr><td><code>num_generations (G)</code></td><td>每个 prompt 采几个 response</td><td>8-16</td></tr>
+    <tr><td><code>max_completion_length</code></td><td>response 长度上限</td><td>推理任务 2K-4K</td></tr>
+    <tr><td><code>beta</code></td><td>KL 强度</td><td>0.001-0.04 比 DPO 小</td></tr>
+    <tr><td><code>epsilon</code></td><td>PPO clip ε</td><td>0.2 默认</td></tr>
+    <tr><td><code>use_vllm</code></td><td>用 vLLM 加速</td><td>★ True</td></tr>
+    <tr><td><code>vllm_mode</code></td><td>"colocate" / "server"</td><td>单机 colocate，多机 server</td></tr>
+    <tr><td><code>num_iterations</code></td><td>每批样本重复 update 几次</td><td>1（off-policy 风险）</td></tr>
+    <tr><td><code>scale_rewards</code></td><td>z-score 归一化（默认 True）</td><td>True</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">7.6</span>训练时间预算</h2>
+
+<p>Qwen2.5-7B、8×A100-80GB、GSM8K、G=8、4K seqlen：</p>
+
+<table>
+  <thead><tr><th>阶段</th><th>耗时（每 step）</th></tr></thead>
+  <tbody>
+    <tr><td>rollout（vLLM 加速）</td><td>~12 s（不开 vLLM ~40 s）</td></tr>
+    <tr><td>reward 计算</td><td>~1 s</td></tr>
+    <tr><td>policy update</td><td>~6 s</td></tr>
+    <tr><td><strong>总</strong></td><td>~20 s / step（200 prompts/step）</td></tr>
+    <tr><td>10k step 总训</td><td>~55 h</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">7.7</span>常见踩坑</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>reward 一直为 0 / 全一样</td><td>检查 reward function 返回；group std=0 时 advantage NaN</td></tr>
+    <tr><td>KL 一直涨</td><td>beta 太小；从 0.04 起调</td></tr>
+    <tr><td>响应越来越短 / 长</td><td>length bias；用 reward 归一化或加 length penalty</td></tr>
+    <tr><td>rollout 卡死</td><td>vLLM 显存不够；调小 <code>num_generations</code></td></tr>
+    <tr><td>训完只会写 &lt;think&gt; 不算答案</td><td>format reward 权重太高；降到 0.1</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">7.8</span>4 个内置 reward function</h2>
+
+<p>仓库自带 4 个开箱 reward，<code>trl/rewards/__init__.py:21–25</code>。比自己写更省事，又能学函数签名约定：</p>
+
+<table>
+  <thead><tr><th style="width:280px">函数</th><th>返回</th><th>场景</th></tr></thead>
+  <tbody>
+    <tr><td><code>accuracy_reward(completions, solution, **kw)</code></td>           <td><code>list[float | None]</code>；正确 1.0、错 0.0、无法解析 None</td><td>math_verify 校验数学答案</td></tr>
+    <tr><td><code>reasoning_accuracy_reward(completions, solution, reasoning_delimiters=["</think>"], **kw)</code></td><td>同上；先剥 think 块再校验</td><td>R1 / 思考链推理</td></tr>
+    <tr><td><code>think_format_reward(completions, **kw)</code></td>                 <td><code>list[float]</code>；只看 <code>&lt;think&gt;...&lt;/think&gt;</code> 完整性</td><td>format reward</td></tr>
+    <tr><td><code>get_soft_overlong_punishment(max_completion_len, soft_punish_cache)</code></td><td>工厂函数，返回 callable；超长软惩罚（DAPO Eq.13）</td><td>限制 response 长度</td></tr>
+  </tbody>
+</table>
+
+<p>调用约定：</p>
+
+<ul>
+  <li>函数签名 <code>fn(completions, **kwargs) → list[float | None]</code>；</li>
+  <li><code>completions</code> 是 <code>list[list[dict]]</code>（每条 completion 是 <code>[{"role": "assistant", "content": "..."}]</code>）；</li>
+  <li><code>**kwargs</code> 接收 trainer 传入的 dataset 其余列（如 <code>solution</code>）；</li>
+  <li>返回 <code>None</code> 表示"跳过这条样本"（不计入 group 统计）；</li>
+  <li>返回 <code>list[float]</code> 长度必须等于 completions 数量。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">7.9</span>R1 风格的"两 reward 组合"</h2>
+
+<p><code>trl/scripts/grpo.py:82–101</code> 自带一个 reward registry，CLI 用字符串选 reward：</p>
+
+<pre><code>trl grpo \
+    --model_name_or_path Qwen/Qwen2.5-7B \
+    --reward_funcs accuracy_reward think_format_reward \
+    --reward_weights 1.0 0.1 \
+    --use_vllm true</code></pre>
+
+<p>背后逻辑（<code>trl/scripts/grpo.py</code>）：</p>
+
+<ol>
+  <li>注册表把字符串 <code>"accuracy_reward"</code> 解析成 <code>trl.rewards.accuracy_reward</code>；</li>
+  <li>支持<strong>点分导入路径</strong>：<code>--reward_funcs my_lib.rewards.custom_reward</code> 自动 <code>importlib</code>；</li>
+  <li><code>reward_weights</code> 一一对应 <code>reward_funcs</code>。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">7.10</span>vLLM 集成：server / colocate 真实差异</h2>
+
+<p>本章 7.2 提了 <code>use_vllm=True</code>。v1 把 <code>vllm_mode</code> 默认值从 <code>"server"</code> 改成 <code>"colocate"</code>（ch01.9 已警告）。两者真实差异：</p>
+
+<table>
+  <thead><tr><th style="width:200px">维度</th><th>server</th><th>colocate（v1 默认）</th></tr></thead>
+  <tbody>
+    <tr><td>vLLM 进程</td>          <td>独立 Ray actor（先 <code>trl vllm-serve</code> 启）</td>      <td>训练进程内启 vLLM 实例（占独立 CUDA device）</td></tr>
+    <tr><td>权重同步</td>           <td>HTTP POST 走 NCCL collective</td>                                 <td>同进程，<code>PyNcclCommunicator</code> 直接广播</td></tr>
+    <tr><td>多机扩展</td>           <td>✅ vLLM 服务跨节点</td>                                            <td>❌ 仅单节点</td></tr>
+    <tr><td>启动命令</td>           <td>需要先 <code>trl vllm-serve</code> 再启 trainer</td>                <td>一条命令 <code>trl grpo</code> 就行</td></tr>
+    <tr><td>CUDA_VISIBLE_DEVICES</td><td>需手动错开训练卡和 vLLM 卡</td>                                  <td>需手动错开（colocate 要求 vLLM 用独立卡）</td></tr>
+  </tbody>
+</table>
+
+<p>colocate 关键 caveat：<strong>训练和 vLLM 必须用<strong>不同的</strong>GPU</strong>。例如 8 卡机：</p>
+
+<pre><code># 前 4 卡训练，后 4 卡 colocate vLLM
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
+trl grpo --use_vllm true --vllm_mode colocate \
+         --vllm_gpu_memory_utilization 0.3 \
+         ...</code></pre>
+
+<p>"server 还是 colocate？" → 单机选 colocate（v1 默认）；多机选 server。</p>
+
+<h2 class="section"><span class="secnum">7.11</span><code>num_generations</code> 与 batch 的整除约束</h2>
+
+<p><code>GRPOConfig.num_generations</code>（grpo_config.py:56–58）默认 8。约束：</p>
+
+<ul>
+  <li>同一 prompt 内才能算 group 内 advantage；</li>
+  <li><strong>effective batch size 必须整除 num_generations</strong>，否则 group 分组对不齐；</li>
+  <li>实战：<code>per_device_train_batch_size × num_processes × gradient_accumulation_steps</code> 应当是 num_generations 的整数倍。</li>
+</ul>
+
+<p>违反时报错 <code>num_generations must divide effective batch size</code>。把 num_generations 调到能整除最容易，或反过来调 batch。</p>
+
+<h2 class="section"><span class="secnum">7.12</span>这章你需要带走的</h2>
+<ul>
+  <li>GRPO = PPO 去 critic + group baseline + 通常配 rule-based reward；</li>
+  <li>显存比 PPO 省 1 份（无 critic）；rollout 慢但效果好；</li>
+  <li>reward function 是 <code>list[str] -&gt; list[float]</code>，可以多个加权；</li>
+  <li>R1 风格 = format reward (0.1) + correctness reward (1.0)；</li>
+  <li>用 <code>use_vllm=True</code> rollout 速度提 3-4×。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch06.html"><div class="direction">← 上一章</div><div class="title">DPO 与变体</div></a>
+  <a class="next" href="ch08.html"><div class="direction">下一章 →</div><div class="title">PPOTrainer</div></a>
+</div>
+</main></div></body></html>

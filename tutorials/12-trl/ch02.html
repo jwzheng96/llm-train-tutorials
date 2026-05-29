@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 2 章 · 安装与依赖 · TRL</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">TRL</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li class="current"><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 SFTTrainer</a></li>
+    <li><a data-num="04" href="ch04.html">三模型角色</a></li>
+    <li><a data-num="05" href="ch05.html">SFTTrainer 全字段</a></li>
+    <li><a data-num="06" href="ch06.html">DPO 与变体</a></li>
+    <li><a data-num="07" href="ch07.html">GRPOTrainer</a></li>
+    <li><a data-num="08" href="ch08.html">PPOTrainer</a></li>
+    <li><a data-num="09" href="ch09.html">RewardTrainer</a></li>
+    <li><a data-num="10" href="ch10.html">vLLM 集成</a></li>
+    <li><a data-num="11" href="ch11.html">调试与踩坑</a></li>
+    <li><a data-num="12" href="ch12.html">完整实战链路</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">TRL</a><span class="sep">›</span>第 2 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 02</div>
+  <h1>安装与依赖</h1>
+  <div class="meta"><span>📌 commit <code>8221a9f</code></span><span>把 transformers / accelerate / peft 装对</span></div>
+</div>
+
+<p class="lead">TRL 是纯 Python 包，但和 transformers / accelerate / peft / trl-vllm 几个生态包深度耦合。本章给出推荐的版本组合、安装方式、验证脚本。</p>
+
+<h2 class="section"><span class="secnum">2.1</span>三条安装路径</h2>
+
+<table>
+  <thead><tr><th>场景</th><th>命令</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td>稳定版</td><td><code>pip install trl</code></td><td>大多数项目用这个</td></tr>
+    <tr><td>跟最新算法</td><td><code>pip install git+https://github.com/huggingface/trl</code></td><td>main 分支</td></tr>
+    <tr><td>开发 / 改源码</td><td><code>git clone … &amp;&amp; pip install -e ".[dev]"</code></td><td>本仓 commit <code>8221a9f</code></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">2.2</span>依赖矩阵</h2>
+
+<table>
+  <thead><tr><th>包</th><th>版本</th><th>角色</th></tr></thead>
+  <tbody>
+    <tr><td>transformers</td><td>&gt;= 4.46</td><td>底座模型与 Trainer</td></tr>
+    <tr><td>accelerate</td><td>&gt;= 1.0</td><td>多 GPU / FSDP / DeepSpeed</td></tr>
+    <tr><td>peft</td><td>&gt;= 0.13</td><td>LoRA / QLoRA</td></tr>
+    <tr><td>datasets</td><td>&gt;= 3.0</td><td>数据加载</td></tr>
+    <tr><td>torch</td><td>&gt;= 2.1</td><td>底座</td></tr>
+    <tr><td>bitsandbytes</td><td>&gt;= 0.43</td><td>QLoRA 用</td></tr>
+    <tr><td>vllm</td><td>&gt;= 0.6</td><td>GRPO / online sampling 用</td></tr>
+    <tr><td>deepspeed</td><td>&gt;= 0.14</td><td>多机大模型用</td></tr>
+  </tbody>
+</table>
+
+<h3>推荐配方（2025 中后期）</h3>
+<pre><code>pip install "transformers&gt;=4.46" "accelerate&gt;=1.0" "peft&gt;=0.13" \
+            "trl&gt;=0.13" "datasets&gt;=3.0" "bitsandbytes&gt;=0.43"</code></pre>
+
+<h2 class="section"><span class="secnum">2.3</span>验证</h2>
+
+<pre><code>python -c "import trl; print(trl.__version__)"
+python -c "from trl import SFTTrainer, DPOTrainer, GRPOTrainer, PPOTrainer, RewardTrainer; print('ok')"
+accelerate config       # 一次性配好 multi-gpu / mixed precision</code></pre>
+
+<h2 class="section"><span class="secnum">2.4</span>accelerate 配置怎么选</h2>
+
+<p><code>accelerate config</code> 会问一系列问题，常见选择：</p>
+
+<table>
+  <thead><tr><th>问题</th><th>SFT/单卡</th><th>多卡 SFT</th><th>大模型 DPO</th></tr></thead>
+  <tbody>
+    <tr><td>compute environment</td><td>local</td><td>local</td><td>local</td></tr>
+    <tr><td>distributed_type</td><td>NO</td><td>MULTI_GPU</td><td>DEEPSPEED</td></tr>
+    <tr><td>mixed_precision</td><td>bf16</td><td>bf16</td><td>bf16</td></tr>
+    <tr><td>num_processes</td><td>1</td><td>8</td><td>8</td></tr>
+    <tr><td>zero_stage</td><td>—</td><td>—</td><td>3</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">2.5</span>仓库结构</h2>
+
+<pre><code>trl/                              https://github.com/huggingface/trl
+├── trl/                          ★ 核心库
+│   ├── trainer/                  ★ 13+ Trainer 实现
+│   │   ├── sft_trainer.py
+│   │   ├── dpo_trainer.py
+│   │   ├── grpo_trainer.py        ★ R1 同款
+│   │   ├── ppo_trainer.py
+│   │   ├── reward_trainer.py
+│   │   ├── kto_trainer.py
+│   │   ├── orpo_trainer.py
+│   │   ├── cpo_trainer.py
+│   │   └── ...
+│   ├── models/                   AutoModelForCausalLMWithValueHead 等
+│   ├── extras/                   ProfilerCallback 等
+│   └── data_utils.py
+├── examples/                     30+ 跑得通的样例
+│   ├── scripts/                  ★ CLI 风格脚本
+│   └── notebooks/
+├── tests/
+└── docs/source/</code></pre>
+
+<h2 class="section"><span class="secnum">2.6</span>常见装机问题</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td><code>ImportError: cannot import name 'SFTTrainer'</code></td><td>trl &lt; 0.7，升 trl</td></tr>
+    <tr><td>transformers 版本冲突</td><td>用 <code>pip install -U trl transformers</code> 一起升</td></tr>
+    <tr><td>bnb 在 Mac 装不上</td><td>QLoRA 不能在 Mac 跑；Mac 上只能跑 LoRA + fp16</td></tr>
+    <tr><td>vllm 装不上</td><td>需要 CUDA &gt;= 11.8 + Linux；先 <code>pip install vllm --extra-index-url https://wheels.vllm.ai/nightly</code></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">2.7</span><code>trl</code> CLI 子命令全表</h2>
+
+<p>装好 <code>trl</code> 包后 PATH 里就多了一个 <code>trl</code> 命令。来源：<code>trl/cli/commands/__init__.py:22–34</code>。</p>
+
+<table>
+  <thead><tr><th style="width:160px">子命令</th><th>对应 script</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>trl sft</code></td>            <td><code>trl/scripts/sft.py</code></td>          <td>启动 SFTTrainer</td></tr>
+    <tr><td><code>trl dpo</code></td>            <td><code>trl/scripts/dpo.py</code></td>          <td>启动 DPOTrainer</td></tr>
+    <tr><td><code>trl grpo</code></td>           <td><code>trl/scripts/grpo.py</code></td>         <td>启动 GRPOTrainer，自带 reward function 注册表</td></tr>
+    <tr><td><code>trl rloo</code></td>           <td><code>trl/scripts/rloo.py</code></td>         <td>启动 RLOOTrainer</td></tr>
+    <tr><td><code>trl kto</code></td>            <td><code>trl/scripts/kto.py</code></td>          <td>启动 KTOTrainer（experimental wrapper）</td></tr>
+    <tr><td><code>trl reward</code></td>          <td><code>trl/scripts/reward.py</code></td>       <td>训练 reward model</td></tr>
+    <tr><td><code>trl vllm-serve</code></td>      <td><code>trl/scripts/vllm_serve.py</code></td>   <td>起 vLLM rollout server，给 GRPO/RLOO "server 模式"用</td></tr>
+    <tr><td><code>trl env</code></td>             <td><code>trl/scripts/env.py</code></td>          <td>打印系统环境（CUDA、accelerate、vLLM 版本）—— 报 issue 必贴</td></tr>
+  </tbody>
+</table>
+
+<p>典型用法：</p>
+
+<pre><code># 5 分钟跑通一个 SFT，不写代码
+trl sft \
+    --model_name_or_path Qwen/Qwen2.5-0.5B \
+    --dataset_name trl-lib/Capybara \
+    --output_dir Qwen-Capybara
+
+# 多卡，配 accelerate
+trl sft --config configs/sft.yaml --num_processes 4
+
+# GRPO 启服务模式
+trl vllm-serve --model Qwen/Qwen2.5-7B --tensor-parallel-size 4 &amp;
+trl grpo --model_name_or_path Qwen/Qwen2.5-7B \
+         --reward_funcs accuracy_reward \
+         --use_vllm true --vllm_mode server</code></pre>
+
+<h2 class="section"><span class="secnum">2.8</span>关键环境变量</h2>
+
+<table>
+  <thead><tr><th style="width:280px">变量</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>TRL_EXPERIMENTAL_SILENCE=1</code></td>     <td>关闭 <code>trl.experimental.*</code> 的 "API 不稳定" 警告 banner</td></tr>
+    <tr><td><code>WANDB_DISABLED=true</code></td>            <td>跑测试 / debug 时关掉 W&amp;B 同步</td></tr>
+    <tr><td><code>HF_HUB_OFFLINE=1</code></td>               <td>纯离线训练，避免被网络阻塞</td></tr>
+    <tr><td><code>CUDA_VISIBLE_DEVICES=...</code></td>       <td>colocate 模式下分配给 vLLM 的卡和训练分开</td></tr>
+    <tr><td><code>ACCELERATE_USE_DEEPSPEED=true</code></td>  <td>不写 accelerate 配置直接强行走 DeepSpeed</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">2.9</span>仓库新增目录速读</h2>
+
+<p>2.5 给的目录树是简化版，下面这些子目录在 v1 出现后变得很重要：</p>
+
+<table>
+  <thead><tr><th style="width:260px">目录</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>trl/experimental/</code></td>            <td>21 个实验性 trainer（OnlineDPO / GFPO / PRM / Nash-MD / XPO / SDFT 等），ch13 详细列</td></tr>
+    <tr><td><code>trl/rewards/</code></td>                  <td>4 个内置 reward function（ch07.3）</td></tr>
+    <tr><td><code>trl/generation/</code></td>               <td>VLLMClient / VLLMGeneration（ch10）</td></tr>
+    <tr><td><code>trl/accelerate_configs/</code></td>        <td>7 份开箱 yaml（zero1/2/3、fsdp1/2、single_gpu、multi_gpu）</td></tr>
+    <tr><td><code>trl/chat_templates/</code></td>           <td>38 个 jinja 模板（Llama3 / Qwen3 / Gemma3 / DeepSeek-V3 / GLM-4-MoE 等）</td></tr>
+    <tr><td><code>trl/skills/</code></td>                   <td>给 Claude / Codex / OpenCode 等 AI agent 用的 skill bundle</td></tr>
+    <tr><td><code>trl/templates/</code></td>                <td>model card 模板（lm / rm / completions 三套）</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">2.10</span>这章你需要带走的</h2>
+<ul>
+  <li>装机最简：<code>pip install trl transformers accelerate peft</code>；</li>
+  <li>多卡训练前先跑 <code>accelerate config</code>；</li>
+  <li>GRPO / online sampling 需要额外装 vllm；</li>
+  <li>Mac 仅支持 LoRA + fp16，不支持 QLoRA。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch01.html"><div class="direction">← 上一章</div><div class="title">项目背景与定位</div></a>
+  <a class="next" href="ch03.html"><div class="direction">下一章 →</div><div class="title">快速上手 SFTTrainer</div></a>
+</div>
+</main></div></body></html>

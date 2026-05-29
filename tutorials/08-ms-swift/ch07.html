@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 7 章 · PEFT 全谱 · ms-swift</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">ms-swift</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 swift sft</a></li>
+    <li><a data-num="04" href="ch04.html">ModelType / Template / Dataset</a></li>
+    <li><a data-num="05" href="ch05.html">命令行参数地图</a></li>
+    <li><a data-num="06" href="ch06.html">训练算法</a></li>
+    <li class="current"><a data-num="07" href="ch07.html">PEFT 全谱</a></li>
+    <li><a data-num="08" href="ch08.html">多模态</a></li>
+    <li><a data-num="09" href="ch09.html">Megatron 与多机</a></li>
+    <li><a data-num="10" href="ch10.html">推理与量化</a></li>
+    <li><a data-num="11" href="ch11.html">常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">阿里云 DSW / PAI 部署</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">ms-swift</a><span class="sep">›</span>第 7 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 07</div>
+  <h1>PEFT 全谱：LoRA / GaLore / LISA / DoRA</h1>
+  <div class="meta"><span>📌 commit <code>b58b1bd</code></span><span>除了 HF PEFT，ms-swift 还有自家 tuner</span></div>
+</div>
+
+<p class="lead">ms-swift 的 <code>train_type</code> 支持十多种 PEFT 方法，包括 HF PEFT 全谱、加上自家集成的 GaLore / LISA / LongLoRA。本章把每种说清楚。</p>
+
+<h2 class="section"><span class="secnum">7.1</span>train_type 全清单</h2>
+
+<table>
+  <thead><tr><th>train_type</th><th>来源</th><th>典型 trainable%</th></tr></thead>
+  <tbody>
+    <tr><td>full</td><td>—</td><td>100%</td></tr>
+    <tr><td>lora</td><td>HF PEFT</td><td>0.1-1%</td></tr>
+    <tr><td>dora</td><td>HF PEFT</td><td>同 LoRA + 0.5%</td></tr>
+    <tr><td>longlora</td><td>ms-swift 自家</td><td>~0.5%</td></tr>
+    <tr><td>llamapro</td><td>ms-swift 自家</td><td>~10%（加 layer）</td></tr>
+    <tr><td>galore</td><td>ms-swift 集成</td><td>100%（全参，省显存）</td></tr>
+    <tr><td>lisa</td><td>ms-swift 集成</td><td>100%（每次随机激活几层）</td></tr>
+    <tr><td>liger</td><td>Linkedin Liger kernel</td><td>不算 PEFT，是 fused kernel</td></tr>
+    <tr><td>adalora / boft / vera / fourierft</td><td>HF PEFT</td><td>~0.1%</td></tr>
+    <tr><td>ia3 / loha / lokr / oft</td><td>HF PEFT</td><td>~0.05%</td></tr>
+    <tr><td>reft</td><td>实验</td><td>极小</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">7.2</span>GaLore：全参省显存</h2>
+
+<p>GaLore（Gradient Low-Rank Projection）是 2024 提出的"全参微调省显存"方法：</p>
+
+<p>把梯度矩阵投影到低秩子空间存储 optimizer state，<strong>训完仍是全参更新</strong>，但 optimizer 显存近似 LoRA。</p>
+
+<pre><code>swift sft \
+    --model Qwen/Qwen2.5-7B-Instruct \
+    --train_type galore \
+    --galore_rank 128 \
+    --galore_update_proj_gap 200 \
+    --galore_scale 0.25 \
+    --galore_proj_type std</code></pre>
+
+<p>核心参数：</p>
+<ul>
+  <li><code>galore_rank</code>：投影秩，128-256；</li>
+  <li><code>galore_update_proj_gap</code>：每几步重新做 SVD（开销大）；</li>
+  <li><code>galore_scale</code>：投影后梯度缩放因子；</li>
+  <li><code>galore_proj_type</code>：std / reverse_std / right / left / full。</li>
+</ul>
+
+<h3>GaLore vs LoRA</h3>
+
+<table>
+  <thead><tr><th></th><th>LoRA</th><th>GaLore</th></tr></thead>
+  <tbody>
+    <tr><td>参数更新</td><td>只更新 BA</td><td>全参（投影方式）</td></tr>
+    <tr><td>显存</td><td>~14 GB (7B)</td><td>~16 GB</td></tr>
+    <tr><td>效果</td><td>~98% 全参</td><td>~99% 全参</td></tr>
+    <tr><td>训练速度</td><td>1.0×</td><td>0.85×（SVD overhead）</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">7.3</span>LISA：随机层激活</h2>
+
+<p>LISA（Layerwise Importance Sampled AdamW）：每个 step 随机激活 K 层、其他层冻结。理论上等价于全参，但每 step 显存只需 K 层。</p>
+
+<pre><code>swift sft \
+    --train_type lisa \
+    --lisa_activated_layers 2 \
+    --lisa_step_interval 20</code></pre>
+
+<p>典型设置：32 层模型选 2 层激活，每 20 step 切一次。显存接近 LoRA，效果接近全参。</p>
+
+<h2 class="section"><span class="secnum">7.4</span>LongLoRA：长上下文专用</h2>
+
+<p>LongLoRA 的核心是 <strong>shifted sparse attention (S²-Attn)</strong>：把 attention 分组（每组 1/4 序列），错位重叠以保留长距依赖。配合 LoRA 训练可以把 LLaMA 上下文从 4K 扩到 100K。</p>
+
+<pre><code>swift sft \
+    --train_type longlora \
+    --max_length 32768 \
+    --lora_rank 8 --lora_alpha 16</code></pre>
+
+<h2 class="section"><span class="secnum">7.5</span>LLaMA-Pro：增量加 layer</h2>
+
+<p>LLaMA-Pro 思路：base 模型不动，<strong>在每个 transformer block 后插入一个新 block</strong>（初始化为 identity），只训这些新加的 block。适合"加入新领域知识"场景。</p>
+
+<pre><code>swift sft \
+    --train_type llamapro \
+    --llamapro_num_new_blocks 8</code></pre>
+
+<h2 class="section"><span class="secnum">7.6</span>Liger Kernel</h2>
+
+<p>Liger 是 Linkedin 开源的 fused PyTorch kernel 库：fused RMSNorm / RoPE / SwiGLU / cross_entropy 等。开 <code>--use_liger_kernel true</code> 可以省 60% activation 显存、训练快 20%。</p>
+
+<pre><code>swift sft \
+    --train_type lora \
+    --use_liger_kernel true</code></pre>
+
+<p>注意 Liger 跟 attention 实现不冲突，可以和 flash-attn 一起开。</p>
+
+<h2 class="section"><span class="secnum">7.7</span>选择决策表</h2>
+
+<table>
+  <thead><tr><th>需求</th><th>选</th></tr></thead>
+  <tbody>
+    <tr><td>第一次微调，要稳</td><td>lora r=16</td></tr>
+    <tr><td>显存极紧 + 想全参效果</td><td>galore</td></tr>
+    <tr><td>显存紧 + 不想 LoRA</td><td>lisa</td></tr>
+    <tr><td>长上下文（&gt; 32K）训</td><td>longlora</td></tr>
+    <tr><td>持续学习 / 增量领域</td><td>llamapro</td></tr>
+    <tr><td>追极致显存效率</td><td>+ liger_kernel</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">7.8</span>swift 的 tuner 抽象 vs PEFT 关系</h2>
+
+<p>初学者常误以为 swift 的 LoRA = HF PEFT。实际是<strong>两套并存</strong>：</p>
+
+<table>
+  <thead><tr><th style="width:200px">维度</th><th>HF PEFT 路径</th><th>swift 自家 tuner 路径</th></tr></thead>
+  <tbody>
+    <tr><td>启用</td>          <td><code>--tuner_backend peft</code>（默认）</td>             <td><code>--tuner_backend swift</code></td></tr>
+    <tr><td>类</td>             <td><code>peft.PeftModel</code></td>                             <td><code>swift.tuners.SwiftModel</code>（<code>base.py:30</code>）</td></tr>
+    <tr><td>支持算法</td>        <td>LoRA / DoRA / IA³ / OFT 等所有 PEFT 方法</td>              <td>11 个 swift 独门 tuner（见 7.9）</td></tr>
+    <tr><td>多 adapter</td>      <td>PEFT 原生</td>                                                <td>SwiftModel 自带多 adapter dict</td></tr>
+    <tr><td>config 扩展</td>      <td>swift 在 <code>LoraConfig</code> 加了 <code>lora_dtype / lorap_lr_ratio / lorap_emb_lr</code> 三个字段</td><td>独立 dataclass</td></tr>
+    <tr><td>保存格式</td>         <td>同 PEFT 标准 <code>adapter_model.safetensors</code></td>      <td>swift 自己的 <code>additional_config.json</code> 共存</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">7.9</span>swift 自家的 11 个 tuner</h2>
+
+<p>swift 自己实现的 tuner 集中在 <code>swift/tuners/</code>，按 <code>SWIFT_MAPPING</code>（mapping.py:30–42）注册：</p>
+
+<table>
+  <thead><tr><th style="width:180px">tuner</th><th>位置</th><th>用</th></tr></thead>
+  <tbody>
+    <tr><td><code>LoRA</code></td>            <td><code>lora.py</code> + <code>lora_layers.py</code>（27 KB）</td><td>swift 自家 LoRA（带 VRAM 优化）</td></tr>
+    <tr><td><code>Adapter</code></td>          <td><code>adapter.py</code></td>                <td>经典 bottleneck adapter</td></tr>
+    <tr><td><code>Prompt</code></td>           <td><code>prompt.py</code></td>                  <td>swift 版 prompt tuning</td></tr>
+    <tr><td><code>ReFT</code></td>             <td><code>reft.py</code></td>                    <td>Representation Fine-Tuning（修改 hidden state）</td></tr>
+    <tr><td><code>Side</code></td>             <td><code>side.py</code></td>                    <td>side-network tuning</td></tr>
+    <tr><td><code>ResTuning</code></td>        <td><code>restuning.py</code> + <code>restuning_components.py</code></td><td>残差 tuning</td></tr>
+    <tr><td><code>LongLoRA</code></td>         <td><code>longlora/longlora.py</code></td>       <td>shift attention 长上下文</td></tr>
+    <tr><td><code>NEFTune</code></td>          <td><code>neftune.py</code></td>                  <td>embedding noise 增强</td></tr>
+    <tr><td><code>LLaMAPro</code></td>          <td><code>llamapro.py</code></td>                <td>逐层渐进解冻</td></tr>
+    <tr><td><code>SCETuning</code></td>         <td><code>scetuning/scetuning.py</code></td>     <td>Selective Component Extraction</td></tr>
+    <tr><td><code>Part</code></td>              <td><code>part.py</code></td>                    <td>部分参数训练</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">7.10</span><code>tuner_plugin</code>：插件式 tuner</h2>
+
+<p><code>swift/tuner_plugin/</code> 提供另一套抽象。基类 <code>Tuner</code>（<code>base.py</code>）只要实现 3 个方法：</p>
+
+<pre><code>class Tuner(ABC):
+    @classmethod
+    def prepare_model(cls, model, args): ...
+    @classmethod
+    def save_pretrained(cls, model, save_dir, ...): ...
+    @classmethod
+    def from_pretrained(cls, model, model_dir, ...): ...</code></pre>
+
+<p>现有插件：</p>
+
+<table>
+  <thead><tr><th style="width:180px">插件</th><th>用</th></tr></thead>
+  <tbody>
+    <tr><td><code>lora_llm</code></td>      <td>LoRA + LLM 层（trainer mixin 默认用这个）</td></tr>
+    <tr><td><code>ia3</code></td>            <td>IA³ scale 向量</td></tr>
+    <tr><td><code>dummy</code></td>          <td>不挂任何 tuner，纯全参（debug 用）</td></tr>
+  </tbody>
+</table>
+
+<p>"我要写一个新 tuner 让 swift 全套 trainer 自动支持" → 推荐写 plugin 而不是直接改 <code>swift/tuners/</code>，因为 plugin 更松耦合。</p>
+
+<h2 class="section"><span class="secnum">7.11</span>多 adapter：swift 的实战 API</h2>
+
+<p>SwiftModel 支持 <strong>多 adapter 共存 + 动态激活</strong>，跟 PEFT 的 add_adapter / set_adapter 类似但语法不同：</p>
+
+<pre><code># 训练时不需要写代码；swift sft 自动支持
+swift sft \
+    --train_type lora \
+    --target_modules all-linear \
+    --resume_from_checkpoint saves/v0-xxx \
+    --adapter_name lora_v2     # ★ 在已有 adapter 基础上新增
+
+# 推理时切换
+swift infer \
+    --adapters saves/v0-xxx,saves/v1-yyy \
+    --adapter_name_or_path lora_v2     # 激活第二份</code></pre>
+
+<p>HF PEFT 同样支持，但 swift 给了 CLI 一等公民地位，<strong>不用写一行 Python</strong>。多 adapter 切换是 ms-swift 在多任务部署时的强项。</p>
+
+<h2 class="section"><span class="secnum">7.12</span>这章你需要带走的</h2>
+<ul>
+  <li>ms-swift 的 PEFT 比 HF PEFT 多了 GaLore / LISA / LongLoRA / LLaMA-Pro；</li>
+  <li>GaLore 是"全参省显存"，LISA 是"逐层激活"，两者思路完全不同；</li>
+  <li>长上下文专用 LongLoRA + S²-Attn；</li>
+  <li>Liger Kernel 是"加速器"不是 PEFT，可以叠在任何 train_type 上。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch06.html"><div class="direction">← 上一章</div><div class="title">训练算法</div></a>
+  <a class="next" href="ch08.html"><div class="direction">下一章 →</div><div class="title">多模态</div></a>
+</div>
+</main></div></body></html>

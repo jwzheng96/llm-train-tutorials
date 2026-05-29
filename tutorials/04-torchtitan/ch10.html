@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 10 章 · Checkpoint dcp/HF · TorchTitan</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">TorchTitan</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 Llama-3 8B</a></li>
+    <li><a data-num="04" href="ch04.html">DTensor / DeviceMesh / ParallelStyle</a></li>
+    <li><a data-num="05" href="ch05.html">FSDP2 vs FSDP1</a></li>
+    <li><a data-num="06" href="ch06.html">TP/PP 原生实现</a></li>
+    <li><a data-num="07" href="ch07.html">配置：toml + ArgumentParser</a></li>
+    <li><a data-num="08" href="ch08.html">train.py 拆解</a></li>
+    <li><a data-num="09" href="ch09.html">性能优化</a></li>
+    <li class="current"><a data-num="10" href="ch10.html">Checkpoint：dcp 与 HF 转换</a></li>
+    <li><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">自定义架构</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读 + 路线图</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">TorchTitan</a><span class="sep">›</span>第 10 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 10</div>
+  <h1>Checkpoint：dcp 与 HF 转换</h1>
+  <div class="meta"><span>📌 commit <code>af33f76</code></span><span>PyTorch 分布式 ckpt + HF 互转</span></div>
+</div>
+
+<p class="lead">TorchTitan 默认用 PyTorch 的 distributed checkpoint（dcp）格式，每张卡保自己那份；要给 HF 生态用还得转格式。本章把两条路径走通。</p>
+
+<h2 class="section"><span class="secnum">10.1</span>dcp 格式</h2>
+
+<p>dcp（torch.distributed.checkpoint）是 PyTorch 原生的"每 rank 一份"格式：</p>
+
+<pre><code>./checkpoint/step-1000/
+├── .metadata               # 张量元信息（shape / dtype / device_mesh）
+├── __0_0.distcp            # rank 0 的数据
+├── __1_0.distcp            # rank 1
+├── __2_0.distcp            # ...
+└── ...</code></pre>
+
+<p>优势：</p>
+<ul>
+  <li>save / load <strong>并行</strong>，时间不随 GPU 数线性增加；</li>
+  <li>支持不同 world_size 加载（reshard）；</li>
+  <li>跟 DTensor / FSDP2 / TP 完美兼容。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">10.2</span>save / load</h2>
+
+<p>TorchTitan 封装在 <code>torchtitan/components/checkpoint.py::CheckpointManager</code>：</p>
+
+<pre><code>ckpt_mgr = CheckpointManager(model, optimizer, scheduler, ...)
+ckpt_mgr.save(step=1000)
+ckpt_mgr.load()        # 从 latest 加载</code></pre>
+
+<p>内部调 <code>torch.distributed.checkpoint.async_save()</code> 或 <code>save()</code>。</p>
+
+<h2 class="section"><span class="secnum">10.3</span>async checkpoint</h2>
+
+<p>save 是 I/O 密集，会阻塞训练。TorchTitan 支持 async：</p>
+
+<pre><code>[checkpoint]
+async_mode = "async"               # disabled / async / async_with_pinned_mem</code></pre>
+
+<table>
+  <thead><tr><th>mode</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td>disabled</td><td>同步保存，训练阻塞</td></tr>
+    <tr><td>async</td><td>fork 后台进程保存</td></tr>
+    <tr><td>async_with_pinned_mem</td><td>+ pinned memory 加速</td></tr>
+  </tbody>
+</table>
+
+<p>async 后训练不阻塞，但要预留 CPU 内存放 staging tensor。</p>
+
+<h2 class="section"><span class="secnum">10.4</span>dcp → 单文件（推理用）</h2>
+
+<p>dcp 不能直接给 HF 加载。要先合并：</p>
+
+<pre><code>from torch.distributed.checkpoint.format_utils import dcp_to_torch_save
+
+dcp_to_torch_save(
+    dcp_checkpoint_dir="./checkpoint/step-1000",
+    torch_save_path="./model.pth",
+)</code></pre>
+
+<p>产物 <code>./model.pth</code> 是单 <code>torch.save</code> 文件。</p>
+
+<h2 class="section"><span class="secnum">10.5</span>dcp → HF safetensors</h2>
+
+<p>TorchTitan 提供脚本 <code>scripts/convert_to_hf.py</code>（具体路径以仓库为准）：</p>
+
+<pre><code>python scripts/convert_to_hf.py \
+    --ckpt_path ./checkpoint/step-1000 \
+    --output_path ./hf_out \
+    --tokenizer_path ./tokenizer/tokenizer.model \
+    --model_name llama3 \
+    --flavor 8B</code></pre>
+
+<p>核心步骤：</p>
+<ol>
+  <li>用 dcp API 把分布式 ckpt 加载到单进程；</li>
+  <li>按 HF 命名约定重命名 state_dict 的 key；</li>
+  <li>保存为 safetensors 分片。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">10.6</span>HF → TorchTitan</h2>
+
+<p>反向也类似——从 HF safetensors 加载到 model，按 TorchTitan 期望的 name 命名，然后 dcp save。代码在 <code>scripts/convert_from_hf.py</code>。</p>
+
+<h2 class="section"><span class="secnum">10.7</span>resume 包含什么</h2>
+
+<table>
+  <thead><tr><th>子项</th><th>是否默认保</th></tr></thead>
+  <tbody>
+    <tr><td>model state_dict</td><td>✅</td></tr>
+    <tr><td>optimizer state</td><td>✅</td></tr>
+    <tr><td>lr_scheduler state</td><td>✅</td></tr>
+    <tr><td>step / epoch</td><td>✅</td></tr>
+    <tr><td>RNG state</td><td>✅</td></tr>
+    <tr><td>data_loader state (iterator 位置)</td><td>✅</td></tr>
+  </tbody>
+</table>
+
+<p>所以 resume 是完全确定的，loss 曲线接得上。</p>
+
+<h2 class="section"><span class="secnum">10.8</span>跨 world_size resume</h2>
+
+<p>dcp 支持<strong>变 world_size</strong>加载：训时 16 卡，resume 时换 8 卡，dcp 自动 reshard：</p>
+
+<pre><code># 训时
+torchrun --nproc_per_node=8 --nnodes=2 ...
+
+# resume 时变 1 卡
+torchrun --nproc_per_node=1 ...   # 自动 reshard</code></pre>
+
+<h2 class="section"><span class="secnum">10.9</span>这章你需要带走的</h2>
+<ul>
+  <li>dcp = 每张卡一份 + metadata 总文件；</li>
+  <li>save / load 并行，支持 async；</li>
+  <li>HF 互转用 <code>convert_to_hf.py</code> / <code>convert_from_hf.py</code>；</li>
+  <li>resume 默认包含 model + optim + scheduler + RNG + data_loader 位置；</li>
+  <li>dcp 支持 reshard，跨 world_size 加载。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch09.html"><div class="direction">← 上一章</div><div class="title">性能优化</div></a>
+  <a class="next" href="ch11.html"><div class="direction">下一章 →</div><div class="title">调试与常见错误</div></a>
+</div>
+</main></div></body></html>

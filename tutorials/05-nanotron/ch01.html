@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 1 章 · 项目背景与定位 · nanotron</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">nanotron</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+    <li class="current"><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与最小依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 tiny GPT</a></li>
+    <li><a data-num="04" href="ch04.html">ParallelContext</a></li>
+    <li><a data-num="05" href="ch05.html">TP/PP/DP 实现</a></li>
+    <li><a data-num="06" href="ch06.html">Distributed Optimizer</a></li>
+    <li><a data-num="07" href="ch07.html">配置：dataclass + YAML</a></li>
+    <li><a data-num="08" href="ch08.html">Nanoset 数据流水线</a></li>
+    <li><a data-num="09" href="ch09.html">模型层实现</a></li>
+    <li><a data-num="10" href="ch10.html">训练循环与 checkpoint</a></li>
+    <li><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">nanotron → HF</a></li>
+    <li><a data-num="13" href="ch13.html">5000 行通读路线</a></li>
+  </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">nanotron</a>
+  <span class="sep">›</span>
+  第 1 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 01</div>
+  <h1>项目背景与定位</h1>
+  <div class="meta"><span>📌 本章基于 huggingface/nanotron · commit 2411b022a75f （2026-04-07）。</span></div>
+</div>
+
+<h2>1.1 一句话定位</h2>
+<p>nanotron 是 HuggingFace 团队 2023 年开源的、<strong>主打"小到能完整读完一遍"的 3D 并行预训练库</strong>。整个仓库的核心代码加起来才几千行，但已经包含张量并行 + 流水线并行 + 数据并行 + ZeRO-1 风格的 Distributed Optimizer，足以支撑 HF 内部 SmolLM、Idefics-2 等模型的训练。</p>
+<p>它是 HuggingFace 在 Megatron-LM 之外的"自家选项"——更轻、更 PyTorch 原生、用 dataclass 驱动配置，特别适合做教学和魔改。</p>
+
+<h2>1.2 为什么会有 nanotron</h2>
+<p>HuggingFace 内部本来也用 Megatron-LM 和 DeepSpeed，但在大量训练实验中遇到两类痛点：</p>
+<ol>
+  <li><strong>Megatron-LM 的代码深度耦合 NVIDIA 自家 kernel</strong>，外人想加新算子或新并行策略要花很多力气；</li>
+  <li><strong>DeepSpeed 的 ZeRO 用得很顺，但 TP/PP 一直不是 first-class citizen</strong>。</li>
+</ol>
+
+<p>HF 内部需要一份能完全 mastery 的代码：要能跑出 80%+ 的 MFU，要能在几个月内给一个新员工讲清楚每一行的目的。于是有了 nanotron。它的设计目标非常明确：<strong>"如果一份框架小到你能在一个周末读完，那它就值得长期维护。"</strong></p>
+
+<h2>1.3 它在 HF 生态里的位置</h2>
+
+<table>
+  <thead><tr><th style="width:200px">名字</th><th>HF 里的角色</th></tr></thead>
+  <tbody>
+    <tr><td><strong>transformers</strong></td><td>模型仓库 / 推理 / 训练（HF Trainer）</td></tr>
+    <tr><td><strong>accelerate</strong></td>  <td>让 PyTorch 代码"几行变分布式"</td></tr>
+    <tr><td><strong>trl</strong></td>         <td>在 transformers 基础上做 SFT/DPO/PPO 训练</td></tr>
+    <tr><td><strong>peft</strong></td>        <td>LoRA / QLoRA 等参数高效微调算法</td></tr>
+    <tr><td><strong>nanotron</strong></td>    <td>从零预训练大模型时使用</td></tr>
+    <tr><td><strong>datatrove</strong></td>   <td>数据清洗和 token 化流水线</td></tr>
+  </tbody>
+</table>
+
+<p>简单说：<strong>当 HF 自己要从零训一个模型时，他们用 nanotron + datatrove；当用户拿别人的模型来微调时，用 transformers + trl + peft + accelerate。</strong></p>
+
+<h2>1.4 设计哲学：少即是多</h2>
+<ul>
+  <li><strong>没有 monkey patch，没有 fused kernel 黑魔法</strong>。<code>nn.Linear</code> 就是 <code>nn.Linear</code>，FlashAttention 通过参数选用；</li>
+  <li><strong>用 Python <code>@dataclass</code> 定义所有配置</strong>，运行时通过 YAML 文件填充；</li>
+  <li><strong>ParallelContext 是唯一的"并行状态"对象</strong>，所有 group 信息从这里取；</li>
+  <li><strong>代码中只有 3D 并行</strong>。没有 ZeRO-3，只有 ZeRO-1 风格的 Distributed Optimizer。HF 团队认为对他们的训练 workload，3D 并行 + ZeRO-1 已经够用。</li>
+</ul>
+
+<p>代价就是：<strong>功能集合相对小</strong>。它不像 DeepSpeed 那样有 offload / NVMe / MoE 一大堆选项，也不像 Megatron 那样 FP8 / FlashAttention-3 全开。但对它服务的场景已经够了。</p>
+
+<h2>1.5 它适合用来做什么、不适合做什么</h2>
+
+<table>
+  <thead><tr><th style="width:90px">判断</th><th>典型场景</th></tr></thead>
+  <tbody>
+    <tr><td><strong>✅ 适合</strong></td><td>学习"一个真实能跑起来的 3D 并行框架到底长什么样"</td></tr>
+    <tr><td></td><td>学术研究 / 论文复现，需要 fork 一份能改的代码</td></tr>
+    <tr><td></td><td>HF 生态深度用户，要继续预训 SmolLM 风格的小到中型模型</td></tr>
+    <tr><td></td><td>教学：给学生讲分布式训练时，这份代码比 Megatron 友好得多</td></tr>
+    <tr><td><strong>❌ 不适合</strong></td><td>万亿模型 + 极致 MFU 的工业训练</td></tr>
+    <tr><td></td><td>想用 ZeRO-3 / offload / 异构内存等更激进显存优化</td></tr>
+    <tr><td></td><td>完整 SFT/DPO 流水线（应该用 trl 或 LLaMA-Factory）</td></tr>
+  </tbody>
+</table>
+
+<h2>1.6 本书将怎么带你走完这趟旅程</h2>
+<p>nanotron 因为代码量小，本书会<strong>尽量贴着代码讲</strong>：</p>
+<ul>
+  <li><strong>第 2-3 章</strong>装环境 + 跑一个 tiny GPT；</li>
+  <li><strong>第 4 章</strong>讲清楚 <code>ParallelContext</code> 与 process group 的初始化；</li>
+  <li><strong>第 5 章</strong>逐个对照源码看 TP/PP/DP 的实现；</li>
+  <li><strong>第 6-7 章</strong>讲 Distributed Optimizer 与配置系统；</li>
+  <li><strong>第 8-10 章</strong>数据 / 模型 / 训练循环；</li>
+  <li><strong>第 11-12 章</strong>调试和 checkpoint 转换；</li>
+  <li><strong>第 13 章</strong>给一张"5000 行代码通读路线"，是本书的特色——读完这一章你就能号称自己"读过一个完整的预训练框架"。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="index.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">本书目录</div>
+  </a>
+  <span></span>
+</div>
+</main>
+</div>
+</body>
+</html>

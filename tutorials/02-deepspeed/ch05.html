@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 5 章 · ZeRO 三阶段拆解 · DeepSpeed</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({
+  startOnLoad: true,
+  theme: 'neutral',
+  themeVariables: {
+    fontFamily: '-apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", sans-serif',
+    fontSize: '14px',
+    primaryColor: '#fbfaf6',
+    primaryTextColor: '#2a2723',
+    primaryBorderColor: '#8b1538',
+    lineColor: '#4d4a44',
+    secondaryColor: '#f3f1e8',
+    tertiaryColor: '#e9e6d9',
+    background: '#fbfaf6',
+    mainBkg: '#fbfaf6',
+    secondBkg: '#f3f1e8',
+    tertiaryTextColor: '#2a2723',
+    nodeBorder: '#c2bea9',
+    clusterBkg: '#f6f4eb',
+    clusterBorder: '#d6d3c4',
+    titleColor: '#8b1538',
+    edgeLabelBackground: '#fbfaf6',
+    textColor: '#2a2723'
+  },
+  flowchart: { htmlLabels: true, curve: 'basis' }
+});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">DeepSpeed</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与版本矩阵</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：第一次跑通 DeepSpeed</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：DeepSpeedEngine 与初始化流程</a></li>
+      <li class="current"><a data-num="05" href="ch05.html">ZeRO 三阶段拆解：到底分了什么、什么时候 all-…</a></li>
+      <li><a data-num="06" href="ch06.html">Offload：CPU / NVMe 卸载的代价与收益</a></li>
+      <li><a data-num="07" href="ch07.html">DeepSpeed config 全字段词典</a></li>
+      <li><a data-num="08" href="ch08.html">与 HuggingFace Trainer 集成的源码…</a></li>
+      <li><a data-num="09" href="ch09.html">Pipeline 引擎 / 3D 并行 / MoE</a></li>
+      <li><a data-num="10" href="ch10.html">DeepSpeed-Inference 与 DeepS…</a></li>
+      <li><a data-num="11" href="ch11.html">性能调优：bucket size / overlap …</a></li>
+      <li><a data-num="12" href="ch12.html">常见错误与解决：cpu_adam、stage 3 ha…</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：从 deepspeed.initialize…</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">DeepSpeed</a>
+  <span class="sep">›</span>
+  第 5 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 05</div>
+  <h1>ZeRO 三阶段拆解：到底分了什么、什么时候 all-gather</h1>
+  <div class="meta"><span>📌 源码引用基于 deepspeed/runtime/zero/stage_1_and_2.py 与 deepspeed/runtime/zero/stage3.py · commit 510ebe58e4e4 。</span></div>
+</div>
+
+<h2>5.1 ZeRO 要解决的问题</h2>
+
+<p>普通 DDP 训练一个 $\Psi$ 参数的模型，每张卡都要存：</p>
+
+<table>
+  <thead><tr><th style="width:200px">项</th><th>大小（bytes，含 fp16/fp32 混精）</th></tr></thead>
+  <tbody>
+    <tr><td>fp16 参数</td>                  <td>$2\Psi$</td></tr>
+    <tr><td>fp16 梯度</td>                  <td>$2\Psi$</td></tr>
+    <tr><td>fp32 master 参数（Adam）</td>   <td>$4\Psi$</td></tr>
+    <tr><td>fp32 Adam 一阶矩 $m$</td>       <td>$4\Psi$</td></tr>
+    <tr><td>fp32 Adam 二阶矩 $v$</td>       <td>$4\Psi$</td></tr>
+  </tbody>
+</table>
+
+<p>合计单卡占用约 $16\Psi$（不算激活）。对 13B 模型就是 208 GB —— 一张 H100 80G 都装不下。DDP 里这些<strong>每张卡都是同样一份</strong>，浪费惊人。</p>
+
+<p>ZeRO 的洞察：把这 $16\Psi$ 里"全卡都存"的部分，按 DP 大小 $N$ 切分。</p>
+
+<p>$$
+M_\text{DDP} = 16\Psi
+\quad\Longrightarrow\quad
+M_\text{ZeRO-1} = 4\Psi + \tfrac{12\Psi}{N}
+\quad\Longrightarrow\quad
+M_\text{ZeRO-2} = 2\Psi + \tfrac{14\Psi}{N}
+\quad\Longrightarrow\quad
+M_\text{ZeRO-3} = \tfrac{16\Psi}{N}
+$$</p>
+
+<p>ZeRO-3 在 $N\to\infty$ 时单卡显存趋近 0（只剩激活）。<strong>这就是为什么 1024 卡能训万亿模型</strong>。</p>
+
+<h2>5.2 三个 stage 切的是什么</h2>
+
+<table>
+  <thead><tr><th>Stage</th><th>切谁</th><th>每卡保留</th><th>前向 / 反向通信</th></tr></thead>
+  <tbody>
+    <tr><td><strong>ZeRO-0</strong></td><td>啥也不切，等价 DDP</td><td>所有 $16\Psi$</td><td>梯度 all-reduce</td></tr>
+    <tr><td><strong>ZeRO-1</strong></td><td>优化器状态（$m, v$, master）</td><td>$4\Psi + \tfrac{12\Psi}{N}$</td><td>梯度 reduce-scatter + 参数广播</td></tr>
+    <tr><td><strong>ZeRO-2</strong></td><td>+ 梯度</td>                                <td>$2\Psi + \tfrac{14\Psi}{N}$</td><td>梯度 reduce-scatter</td></tr>
+    <tr><td><strong>ZeRO-3</strong></td><td>+ 参数本身</td>                            <td>$\tfrac{16\Psi}{N}$</td>      <td>参数 all-gather（前向时）+ 梯度 reduce-scatter（反向）</td></tr>
+  </tbody>
+</table>
+
+<h2>5.3 ZeRO-1 / ZeRO-2 时序</h2>
+
+<div class="mermaid">
+sequenceDiagram
+  participant All as 全卡
+  participant R as rank i
+  Note over All: Forward（所有卡都有完整参数）
+  All->>All: x = model(input)
+  Note over All: Backward
+  All->>All: 每张卡算自己 batch 上的 grad
+  Note over All: ZeRO-2 在这里做 reduce-scatter
+  All->>R: grad shard 落到 rank i
+  Note over R: rank i 只更新自己负责的那片参数
+  R->>R: optimizer.step() 用本片的 m,v,master
+  Note over All: 下一轮 forward 前做 all-gather
+  R->>All: 把更新后的 fp16 参数广播回去
+</div>
+
+<p>Stage-1 只切优化器状态，所以 reduce-scatter 的对象不变，只是 optimizer.step 时只动自己那片 m/v/master。</p>
+
+<h2>5.4 ZeRO-3 时序（最复杂）</h2>
+
+<div class="mermaid">
+sequenceDiagram
+  participant All as 全卡
+  participant R as rank i
+  participant Co as PartitionedParameterCoordinator
+  Note over R: 平时只持有 1/N 的参数
+  All->>Co: forward 第 L 层之前，请求 L 层参数
+  Co->>Co: 查 trace cache（命中=按预录序列预取下 K 层）
+  Co->>All: 提交 all-gather（最多 2 个 inflight）
+  All->>All: forward 该层
+  Co->>R: 触发释放：超 max_live_parameters 或 reuse_distance 的 param
+  All->>Co: forward 第 L+1 层之前，请求 L+1 层参数
+  Note over Co: trace 不命中 → 退化为同步 all-gather（性能骤降）
+  Co->>All: all-gather 下一层
+  Note over All: 反向同理，倒序遍历；同时 reduce-scatter 梯度
+  All->>R: gradient shard
+  R->>R: optimizer.step() 更新本片参数
+  R->>All: 下一轮 forward 前广播本片 fp16 参数
+</div>
+
+<p>所以 ZeRO-3 训练中<strong>每一层都有"取-用-丢"三步</strong>，通信非常密集。<code>overlap_comm: true</code> 让通信和计算并发，能藏掉大部分开销，<strong>开 ZeRO-3 一定要开这个</strong>。</p>
+
+<h2>5.5 一组关键 JSON 字段对照</h2>
+
+<table>
+  <thead><tr><th style="width:280px">字段</th><th>含义</th><th>常用值</th></tr></thead>
+  <tbody>
+    <tr><td><code>zero_optimization.stage</code></td>                <td>选 stage</td>                                   <td>0/1/2/3</td></tr>
+    <tr><td><code>zero_optimization.overlap_comm</code></td>          <td>通信和计算 overlap</td>                          <td><code>true</code>（强烈建议）</td></tr>
+    <tr><td><code>zero_optimization.contiguous_gradients</code></td>  <td>梯度内存连续，提速</td>                          <td><code>true</code></td></tr>
+    <tr><td><code>zero_optimization.reduce_bucket_size</code></td>    <td>reduce-scatter 桶大小</td>                       <td><code>5e8</code> 或 <code>auto</code></td></tr>
+    <tr><td><code>zero_optimization.allgather_bucket_size</code></td><td>all-gather 桶大小（仅 stage 1/2）</td>           <td><code>5e8</code></td></tr>
+    <tr><td><code>zero_optimization.stage3_prefetch_bucket_size</code></td>   <td>stage 3 提前 all-gather 几个参数</td>       <td><code>auto</code></td></tr>
+    <tr><td><code>zero_optimization.stage3_param_persistence_threshold</code></td><td>小于此 size 的参数不切（开销不划算）</td><td><code>auto</code></td></tr>
+    <tr><td><code>zero_optimization.stage3_max_live_parameters</code></td>    <td>同时驻留显存的参数上限</td>                  <td><code>1e9</code></td></tr>
+    <tr><td><code>zero_optimization.stage3_gather_16bit_weights_on_model_save</code></td><td>save 时 gather 完整 fp16 权重</td><td><code>true</code></td></tr>
+  </tbody>
+</table>
+
+<h2>5.6 怎么选 stage</h2>
+
+<table>
+  <thead><tr><th>场景</th><th>推荐 stage</th><th>理由</th></tr></thead>
+  <tbody>
+    <tr><td>2 卡，模型本来能装下</td>           <td>ZeRO-1 / 2</td><td>就为省优化器显存，通信代价小</td></tr>
+    <tr><td>8 卡 13B 全参</td>                  <td>ZeRO-2</td><td>性价比最高</td></tr>
+    <tr><td>8 卡 70B 全参 / 显存吃紧</td>       <td>ZeRO-3</td><td>必须把参数也切</td></tr>
+    <tr><td>1024 卡 千亿模型预训练</td>          <td>ZeRO-3 + 模型并行</td><td>纯 ZeRO 通信会爆，要混 Megatron</td></tr>
+    <tr><td>QLoRA / LoRA 小可训参数</td>         <td>ZeRO-1 / 2 即可</td><td>可训参数本来就少</td></tr>
+    <tr><td>跨卡 batch size 还不够大</td>        <td>ZeRO-1</td><td>通信少，throughput 高</td></tr>
+  </tbody>
+</table>
+
+<h2>5.7 stage 3 的"参数生命周期"</h2>
+
+<p>读 <code>stage3.py</code> 会看到三个状态机：</p>
+
+<table>
+  <thead><tr><th>状态</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>NOT_AVAILABLE</code></td>      <td>参数被切走了，本卡没有完整副本</td></tr>
+    <tr><td><code>INFLIGHT</code></td>           <td>正在 all-gather 中</td></tr>
+    <tr><td><code>AVAILABLE</code></td>          <td>已 gather 完，可参与 forward/backward</td></tr>
+  </tbody>
+</table>
+
+<p><code>PartitionedParamCoordinator</code> 是这个状态机的调度器，前向中按拓扑顺序 prefetch，反向中按相反顺序释放。看懂这部分基本就理解 ZeRO-3 的精髓。</p>
+
+<h2>5.8 ZeRO++ 与 SuperOffload（前沿）</h2>
+
+<p>README "Latest News" 里能看到几个新名字：</p>
+
+<table>
+  <thead><tr><th style="width:200px">名字</th><th>主张</th><th>JSON 入口</th></tr></thead>
+  <tbody>
+    <tr><td>ZeRO++</td>            <td>分层通信 + 量化梯度，万卡训练通信省 4×</td><td><code>zero_optimization.zero_hpz_partition_size</code></td></tr>
+    <tr><td>SuperOffload</td>      <td>专为 Grace Hopper 等"超级芯片"做的 offload 优化</td><td>对应 <code>runtime/superoffload/</code></td></tr>
+    <tr><td>ZenFlow</td>           <td>把 offload + compute 异步流水线化</td>     <td>新近 blog 解读</td></tr>
+    <tr><td>Muon Optimizer</td>    <td>2026/05 新接入的优化器</td>                <td>JSON <code>optimizer.type=Muon</code></td></tr>
+  </tbody>
+</table>
+
+<p>这些算是"进阶之路"，初次入门不用动，先用 ZeRO-2/3 把基本盘吃透。</p>
+
+<h2>5.10 ZeRO-1 / 2 优化器源码导览</h2>
+
+<p>Stage 1 / 2 的实现都在 <code>deepspeed/runtime/zero/stage_1_and_2.py</code>，类名 <code>DeepSpeedZeroOptimizer</code>（line 126）。它内部用一个叫 <code>IPGBucket</code> 的小数据类管理"凑齐再发出"的桶：</p>
+
+<pre><code># stage_1_and_2.py:110–124
+@dataclass
+class IPGBucket:
+    buffer:    Tensor             # 拍平后的桶；所有梯度按字节连续放进来
+    params:    List[Parameter]    # 桶里有谁
+    grads:     List[Tensor]       # 对应梯度视图
+    elements:  int                # 已填字节数
+    index:     int                # 多桶 round-robin 时桶编号
+    has_moe_params: bool          # 桶里是否有 MoE 专家参数（决定要不要走 expert DP group）</code></pre>
+
+<p>读这个文件时几个关键 flag 与设计选择：</p>
+
+<table>
+  <thead><tr><th style="width:230px">字段</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>self.partition_gradients</code></td>     <td>line 214：True → ZeRO-2，False → ZeRO-1。区别只在"梯度是否也切"</td></tr>
+    <tr><td><code>self.zero_stage_string</code></td>       <td>line 215：日志友好的 "ZeRO-1" / "ZeRO-2" 字符串</td></tr>
+    <tr><td><code>self.reduce_scatter</code></td>          <td>line 219：False 时退化为 all-reduce（不推荐，主要是兼容老 NCCL）</td></tr>
+    <tr><td><code>self.overlap_comm</code></td>            <td>line 221：通信和计算 overlap。stage 2 默认 True；stage 1 默认 False（通信少，overlap 收益小）</td></tr>
+    <tr><td><code>self.contiguous_gradients</code></td>    <td>line 246：CPU offload 时<strong>会被强制设为 True</strong>，因为 cpu_adam 需要梯度内存连续</td></tr>
+    <tr><td><code>self.partition_count</code></td>          <td>line 241：每个 param group 各自的 partition 数；MoE 时不同专家组可以有不同 DP 数</td></tr>
+    <tr><td><code>self.real_dp_process_group</code></td>    <td>line 240：跟上面配套——MoE 专家走自己的 expert DP group，普通参数走全局 DP group</td></tr>
+  </tbody>
+</table>
+
+<p>如果你看到一段 DS 调试日志说"reduce-scatter to expert group X，bucket size Y"，那就是上面这套 per-param-group 通信路径在发声。</p>
+
+<h2>5.11 ZeRO-3 状态机：<code>PartitionedParameterCoordinator</code></h2>
+
+<p>ZeRO-3 真正的"大脑"在 <code>deepspeed/runtime/zero/partitioned_param_coordinator.py</code>。它跟踪每一个被切分参数当前在哪、谁正在 all-gather 它、它什么时候该被释放。理解这个类的状态枚举，是看懂 stage 3 hang / 性能波动的钥匙。</p>
+
+<h3>5.11.1 三种 trace 状态</h3>
+
+<pre><code># partitioned_param_coordinator.py:44–50
+class ZeRoTraceMode(Enum):
+    RECORD   = 1   # 第一个 forward + backward：把模块访问顺序录下来
+    COMPLETE = 2   # 之后每步：按录像 prefetch，最大化 overlap
+    INVALID  = 3   # 当前 forward 顺序和录像对不上：退化为同步 all-gather</code></pre>
+
+<p>三种状态的迁移：</p>
+
+<table>
+  <thead><tr><th style="width:220px">迁移</th><th>触发</th></tr></thead>
+  <tbody>
+    <tr><td>初始 → RECORD</td>                <td>引擎构造时</td></tr>
+    <tr><td>RECORD → COMPLETE</td>            <td>第一个 backward 完成（拿到了完整的 forward→backward 路径）</td></tr>
+    <tr><td>COMPLETE → INVALID</td>           <td>当前一步执行到的 submodule 顺序与 trace 对不上（<code>trace_prologue()</code>，line ~187）</td></tr>
+    <tr><td>INVALID → COMPLETE</td>           <td>不会自动回去——这一整次训练都用退化的同步路径</td></tr>
+  </tbody>
+</table>
+
+<p>这是为什么"第一个 step 慢、后面快"，也是为什么"模型里加了 <code>if rank == 0: x = some_module(x)</code> 这种 rank 分支后整训慢 5 倍" —— trace 进了 INVALID 自己不会嚷嚷。打开 <code>__log_trace_cache_warnings</code> 才会看到 warning。</p>
+
+<h3>5.11.2 关键内部数据结构</h3>
+
+<table>
+  <thead><tr><th style="width:280px">字段</th><th>行号</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>__inflight_param_registry</code></td>      <td>95</td><td>正在 all-gather 中的参数 → 通信 handle 的映射；释放时要等 handle</td></tr>
+    <tr><td><code>__step_id</code></td>                       <td>97</td><td>submodule 访问序号；trace_prologue 用它比对录像</td></tr>
+    <tr><td><code>__trace_mode</code></td>                    <td>99</td><td>三态枚举值</td></tr>
+    <tr><td><code>__most_recent_step_id_param_fetched_for</code></td><td>103</td><td>同一 step 重复访问参数时去重</td></tr>
+    <tr><td><code>__max_n_available_params</code></td>        <td>107</td><td>显存中允许同时存在的参数 numel 上限（对应 <code>stage3_max_live_parameters</code>）</td></tr>
+    <tr><td><code>__max_reuse_dist_in_numel</code></td>        <td>109</td><td>多少 numel 距离内的参数复用 cache（对应 <code>stage3_max_reuse_distance</code>）</td></tr>
+    <tr><td><code>__param_queue</code></td>                   <td>112</td><td>待 fetch 的 deque；从左 pop、从右 prefetch</td></tr>
+    <tr><td><code>__prefetch_bucket_sz</code></td>            <td>113</td><td>prefetch 批量大小（对应 <code>stage3_prefetch_bucket_size</code>）</td></tr>
+    <tr><td><code>__max_ongoing_fetch_events</code></td>      <td><strong>133</strong></td><td><strong>硬编码为 2</strong>——同时挂飞的 all-gather event 最多 2 个，防显存暴涨。bucket 调到很大时常被这个 cap 反噬</td></tr>
+  </tbody>
+</table>
+
+<h3>5.11.3 八个 timer 名（调优时认这个）</h3>
+
+<pre><code># partitioned_param_coordinator.py:65–71
+FORWARD_FETCH_SUBMIT   = "...forward_fetch.submit"
+FORWARD_FETCH_WAIT     = "...forward_fetch.wait"
+FORWARD_PREFETCH_SUBMIT= "...forward_prefetch.submit"
+BACKWARD_FETCH_SUBMIT  = "...backward_fetch.submit"
+BACKWARD_FETCH_WAIT    = "...backward_fetch.wait"
+BACKWARD_PREFETCH_SUBMIT="...backward_prefetch.submit"
+FORWARD_ALL_GATHER     = "...forward_all_gather"
+BACKWARD_ALL_GATHER    = "...backward_all_gather"</code></pre>
+
+<p><code>wall_clock_breakdown: true</code> 时这 8 个 timer 会逐步打印（详见 ch11.10）。看 timer 名你就能定位是"提交慢"还是"等慢"，是 forward 还是 backward 在拖。</p>
+
+<h2>5.12 <code>ZeROOrderedDict</code>：参数自动 all-gather 的"魔法"</h2>
+
+<p>ZeRO-3 用户经常困惑：参数明明被切到别张卡了，为什么 forward 时直接写 <code>self.weight</code> 还能用？答案在 <code>deepspeed/runtime/zero/partition_parameters.py</code> 第 40–72 行的 <code>ZeROOrderedDict</code>：</p>
+
+<pre><code># partition_parameters.py:57–68（简化版）
+class ZeROOrderedDict(OrderedDict):
+    def __getitem__(self, key):
+        param = super().__getitem__(key)
+        if param is not None and param.ds_status == ZeroParamStatus.NOT_AVAILABLE:
+            param.all_gather()   # ★ 触发同步 all-gather
+        return param</code></pre>
+
+<p>parameter_offload.py 的 <code>_inject_parameters()</code>（line 158–161）会递归遍历所有 submodule，把它们的 <code>_parameters</code> dict 替换成 <code>ZeROOrderedDict</code>。于是每一次访问 <code>module._parameters["weight"]</code>（也就是常规 PyTorch 写法的 <code>self.weight</code> 背后）都会过这个 <code>__getitem__</code>，状态是 NOT_AVAILABLE 就触发一次 all-gather。</p>
+
+<p>这是为什么：</p>
+
+<ul>
+  <li>你的 forward 完全不用知道自己在 ZeRO-3 下；</li>
+  <li>但写"外部参数"（一个 module 里访问另一个 module 的参数）时<strong>必须调 <code>register_external_parameter(consumer_module, param)</code></strong>——否则 Coordinator 不知道该 prefetch 它，第一次访问会同步 all-gather，触发 INVALID trace；</li>
+  <li>HF Trainer 在保存 ZeRO-3 模型时之所以要 <code>stage3_gather_16bit_weights_on_model_save</code>，是因为它要绕过 <code>__getitem__</code> 直接拿完整参数。</li>
+</ul>
+
+<h2>5.13 NCCL 4-byte alignment 与 padding</h2>
+
+<p>NCCL 的 collective 要求每张卡上的张量首地址按 4 字节对齐。BF16 / FP16 单元素 2 字节，所以"4 字节 = 2 个 element"。<code>bf16_optimizer.py</code> 第 87 行硬编码了：</p>
+
+<pre><code>self.nccl_start_alignment_factor = 2   # 4-byte / sizeof(bf16)</code></pre>
+
+<p>切分参数时如果某一片不是 2 的整数倍，DS 会在末尾 padding 几个元素，存到 <code>self.group_paddings</code>。这就是为什么 ZeRO 切分后单卡 partition 看起来"比 ⌈Ψ/N⌉ 多几个元素"——不是 bug，是 NCCL 要的对齐。</p>
+
+<h2>5.14 进阶：ZenFlow（选择性梯度更新）</h2>
+
+<p>ZenFlow 是 2025-10 引入的 stall-free offload 方案。核心 idea：CPU offload 真正的瓶颈不是带宽，而是<strong>GPU 等 CPU optimizer step 完才能走下一步</strong>。ZenFlow 用 top-k 选择把"重要梯度"留在 GPU 立刻更新，剩下的丢给 CPU 异步累积。代码在 <code>deepspeed/runtime/zenflow/</code>。</p>
+
+<p><strong>关键配置</strong>（<code>zenflow_config.py</code> 第 12 行附近的 <code>ZenFlowConfig</code>）：</p>
+
+<table>
+  <thead><tr><th style="width:230px">字段</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>topk_ratio</code></td>           <td>留在 GPU 立即更新的梯度比例，默认 0.1</td></tr>
+    <tr><td><code>select_strategy</code></td>       <td><code>"auto" / "step" / "epoch"</code>——多久重新选一次 top-k 索引</td></tr>
+    <tr><td><code>select_interval</code></td>       <td>选择间隔（与 strategy 配合）</td></tr>
+    <tr><td><code>update_interval</code></td>       <td>CPU 批量回收更新的间隔</td></tr>
+    <tr><td><code>overlap_step</code></td>          <td>True → 用 <code>ZenFlowZeroOptimizerParallel</code>（CPU 更新与 forward 并发）；False → Sequential 工厂</td></tr>
+    <tr><td><code>offload</code></td>               <td>是否真把 CPU 备份偏移到 disk</td></tr>
+    <tr><td><code>full_warm_up_rounds</code></td>    <td>训练初期跑几个 "选择性失效" 的 full update，先校准</td></tr>
+    <tr><td><code>pt_reserved_cores_perc</code></td><td>留给 PyTorch 的 CPU 核数百分比，默认 0.5</td></tr>
+  </tbody>
+</table>
+
+<p>两种工厂在 <code>zenflow_stage_1_and_2.py:82</code> 的 <code>ZenFlowZeroOptimizer.create()</code> 里分发：Sequential 简单稳定，Parallel 更快但要求 PyTorch ≥ 2.1。前置：必须开 <code>cpu_offload=true</code>，ZenFlow 才有意义。</p>
+
+<h2>5.15 进阶：SuperOffload vs ZeRO-Infinity 的本质区别</h2>
+
+<p>初看 SuperOffload 像是"ZeRO-Infinity 的升级版"，实际定位完全不同：</p>
+
+<table>
+  <thead><tr><th style="width:230px">维度</th><th>ZeRO-Infinity</th><th>SuperOffload</th></tr></thead>
+  <tbody>
+    <tr><td>把什么搬到 CPU/NVMe</td>     <td><strong>内存</strong>（参数/梯度/优化器状态）</td><td><strong>内存 + 优化器计算</strong></td></tr>
+    <tr><td>GPU 在 step 时干什么</td>    <td>等：CPU 算完 optimizer step，把更新后的参数搬回</td><td>不等：GPU 在 worker 进程算 step 的同时继续下一个 micro batch 的 forward/backward</td></tr>
+    <tr><td>IPC 机制</td>                 <td>无（同进程内 H↔D 拷贝）</td><td>跨进程 <code>torch.multiprocessing.SimpleQueue</code></td></tr>
+    <tr><td>典型硬件</td>                  <td>4090 / 老 V100 等"硬件不够先续命"场景</td><td>Grace Hopper 等"CPU 内存巨大、PCIe 慢、用 worker 隐藏延迟"</td></tr>
+  </tbody>
+</table>
+
+<p>源码在 <code>deepspeed/runtime/superoffload/</code>。<code>superoffload_stage3.py:27</code> 的 <code>SuperOffloadOptimizer_Stage3</code> 继承自 <code>DeepSpeedZeroOptimizer_Stage3</code>，只重写了 <code>_optimizer_step()</code> —— 不直接调 cpu_adam，而是把任务发到 worker 进程。<code>superoffload_utils.py:19–36</code> 定义 IPC 协议的 <code>TaskKeys / ResultKeys / EventTypes</code>。预分配 pinned buffer 通过 <code>max_grad_numel</code> 估算（避免运行时再 alloc）。</p>
+
+<p>启用前置：</p>
+
+<ul>
+  <li>必须 ZeRO-3 + <code>offload_optimizer.device=cpu</code>；</li>
+  <li>config 段加 <code>"offload_optimizer": { ..., "super_offload": true, "cpuadam_cores_perc": 0.8 }</code>（<code>offload_config.py:96/99</code>）；</li>
+  <li>CPU 核心数要够——worker 进程会吃掉一部分 thread。</li>
+</ul>
+
+<h2>5.16 调 stage / 调字段的经验法则</h2>
+
+<ol>
+  <li>能 ZeRO-1 不 ZeRO-2，能 ZeRO-2 不 ZeRO-3 —— stage 越高通信越重；</li>
+  <li>ZeRO-3 必须开 <code>overlap_comm: true</code>；</li>
+  <li>通信慢的网络（千兆以下）尽量不用 ZeRO-3；</li>
+  <li>显存边界一旦突破，立即降一档 batch / 升一档 stage / 加 offload，不要恋战；</li>
+  <li>能用 auto 字段就用 <code>"auto"</code>，让 HF Trainer 或框架去填，减少自己出错。</li>
+</ol>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch04.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">核心概念：DeepSpeedEngine 与初始化流程</div>
+  </a>
+  <a class="next" href="ch06.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">Offload：CPU / NVMe 卸载的代价与收益</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

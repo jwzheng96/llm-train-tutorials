@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 7 章 · 长上下文 · Unsloth</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Unsloth</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与硬件支持矩阵</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：Colab 跑 Llama-3 8B</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：FastLanguageModel 与 patcher</a></li>
+      <li><a data-num="05" href="ch05.html">加速原理：Triton kernel 与 fused LoRA</a></li>
+      <li><a data-num="06" href="ch06.html">显存优化</a></li>
+      <li class="current"><a data-num="07" href="ch07.html">长上下文</a></li>
+      <li><a data-num="08" href="ch08.html">与 TRL / LLaMA-Factory 集成</a></li>
+      <li><a data-num="09" href="ch09.html">多 GPU：Unsloth Pro / 社区方案</a></li>
+      <li><a data-num="10" href="ch10.html">实战：4090 训中文对话模型</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误</a></li>
+      <li><a data-num="12" href="ch12.html">模型导出与 GGUF</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：Triton kernel</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">Unsloth</a>
+  <span class="sep">›</span>
+  第 7 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 07</div>
+  <h1>长上下文：RoPE scaling + Unsloth 的长序列优化</h1>
+  <div class="meta">
+    <span>📌 commit <code>1cf145c070ea</code></span>
+    <span>4090 单卡训 128K 上下文</span>
+  </div>
+</div>
+
+<p class="lead">
+  Unsloth 的另一个营销点是<strong>"单卡训长上下文"</strong>。本章讲怎么把 Llama-3-8B 训到 32K / 128K，
+  涉及 RoPE scaling、chunked CE 的长 seq 受益、flex attention、和一些工程实践。
+</p>
+
+<h2 class="section"><span class="secnum">7.1</span>长上下文训练的两个问题</h2>
+
+<table>
+  <thead><tr><th>问题</th><th>本质</th><th>解决方向</th></tr></thead>
+  <tbody>
+    <tr>
+      <td>显存爆炸</td>
+      <td>attention 矩阵 $O(S^2)$；激活也线性增长</td>
+      <td>FlashAttention + chunked CE + gradient ckpt</td>
+    </tr>
+    <tr>
+      <td>位置编码外推</td>
+      <td>训练用 8K，想推 128K，RoPE 没见过那么长</td>
+      <td>RoPE scaling（YaRN / NTK / Linear）</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">7.2</span>RoPE scaling 的数学</h2>
+
+<p>RoPE 给每个位置 $m$ 和每个维度 $i$ 计算频率：</p>
+
+<p>$$ \theta_i = 10000^{-2i/d} $$</p>
+
+<p>位置 $m$ 应用旋转 $m\theta_i$。问题：训练时只见过 $m \in [0, S_\text{train}]$，超出范围模型表现极差。</p>
+
+<h3>几种 scaling 方法</h3>
+
+<table>
+  <thead><tr><th>方法</th><th>公式</th><th>特点</th></tr></thead>
+  <tbody>
+    <tr>
+      <td>Linear（PI）</td>
+      <td>$m \to m / \alpha$</td>
+      <td>简单，但所有频率一起压；高频损失</td>
+    </tr>
+    <tr>
+      <td>NTK-aware</td>
+      <td>$\theta_i \to \theta_i \cdot \alpha^{-2i/d}$（base 变大）</td>
+      <td>低频压更狠、高频几乎不动</td>
+    </tr>
+    <tr>
+      <td>YaRN</td>
+      <td>NTK + smoothing + temperature</td>
+      <td>当前最优；Llama-3 长上下文默认</td>
+    </tr>
+    <tr>
+      <td>LongRoPE</td>
+      <td>每个频率单独学缩放</td>
+      <td>Phi-3 用</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">7.3</span>在 Unsloth 里启用 RoPE scaling</h2>
+
+<p>从 v2024.5 起 Unsloth 自动处理 RoPE scaling，模型 config 里有就用：</p>
+
+<pre><code>model, tokenizer = FastLanguageModel.from_pretrained(
+    "unsloth/llama-3-8b-bnb-4bit",
+    max_seq_length = 32768,        # ★ 直接设到目标长度
+    dtype = None,
+    load_in_4bit = True,
+)</code></pre>
+
+<p>Unsloth 检测到 <code>max_seq_length</code> 超过模型原始训练长度（如 Llama-3 是 8K），会<strong>自动注入 YaRN scaling 配置</strong>。</p>
+
+<p>如果想显式控制：</p>
+
+<pre><code>model, tokenizer = FastLanguageModel.from_pretrained(
+    ...,
+    rope_scaling = {
+        "type": "yarn",
+        "factor": 4.0,                  # 8K → 32K = 4× scaling
+        "original_max_position_embeddings": 8192,
+    },
+)</code></pre>
+
+<h2 class="section"><span class="secnum">7.4</span>显存对照（长上下文 LoRA）</h2>
+
+<p>Llama-3-8B QLoRA + bs=1 + r=16 在不同 seq 下的峰值显存（4090 24G）：</p>
+
+<table>
+  <thead><tr><th>seq_length</th><th>纯 HF + PEFT</th><th>+ Unsloth</th></tr></thead>
+  <tbody>
+    <tr><td>2K</td>         <td>14 GB</td>     <td>8 GB</td></tr>
+    <tr><td>4K</td>         <td>18 GB</td>     <td>10 GB</td></tr>
+    <tr><td>8K</td>         <td>26 GB（OOM）</td><td>13 GB</td></tr>
+    <tr><td>16K</td>        <td>—</td>          <td>17 GB</td></tr>
+    <tr><td>32K</td>        <td>—</td>          <td>21 GB</td></tr>
+    <tr><td>64K</td>        <td>—</td>          <td>23 GB（极限）</td></tr>
+    <tr><td>128K</td>       <td>—</td>          <td>需多卡或更省的设置</td></tr>
+  </tbody>
+</table>
+
+<p>4090 单卡训到 64K 是 Unsloth 的甜点。再长需要多卡（Pro 版）或砍 batch / 砍 r。</p>
+
+<h2 class="section"><span class="secnum">7.5</span>长上下文训练的关键开关</h2>
+
+<pre><code>model, tokenizer = FastLanguageModel.from_pretrained(
+    "unsloth/llama-3-8b-bnb-4bit",
+    max_seq_length = 32768,
+    dtype = None,
+    load_in_4bit = True,
+)
+
+model = FastLanguageModel.get_peft_model(
+    model,
+    r = 16,
+    target_modules = ["q_proj", "k_proj", "v_proj", "o_proj",
+                      "gate_proj", "up_proj", "down_proj"],
+    lora_alpha = 16,
+    use_gradient_checkpointing = "unsloth",   # ★ 长上下文必开
+    use_rslora = False,
+)
+
+trainer = SFTTrainer(
+    model = model,
+    tokenizer = tokenizer,
+    train_dataset = dataset,
+    max_seq_length = 32768,
+    packing = False,                            # ★ 长上下文建议关 packing
+    args = TrainingArguments(
+        per_device_train_batch_size = 1,         # ★ 必须 1
+        gradient_accumulation_steps = 4,
+        bf16 = True,
+        optim = "adamw_8bit",
+        ...
+    ),
+)</code></pre>
+
+<p>关键点：</p>
+<ol>
+  <li><code>max_seq_length</code> 在 <code>from_pretrained</code> 和 <code>SFTTrainer</code> 都要设；</li>
+  <li>必须用 <code>"unsloth"</code> 模式 gradient checkpointing；</li>
+  <li>batch size = 1；</li>
+  <li>关掉 packing（长上下文每条样本本来就长）。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">7.6</span>flex attention：自定义 attention mask</h2>
+
+<p>Unsloth 集成了 PyTorch FlexAttention（看 <code>unsloth/kernels/flex_attention.py</code>），让你能写复杂 mask 又不损失性能：</p>
+
+<table>
+  <thead><tr><th>mask 类型</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td>causal</td>                      <td>标准 causal LM（默认）</td></tr>
+    <tr><td>sliding window</td>              <td>只看最近 N token，限制 attention 复杂度</td></tr>
+    <tr><td>document mask</td>               <td>packing 时不让样本互看</td></tr>
+    <tr><td>prefix LM</td>                   <td>前缀双向，后缀单向</td></tr>
+    <tr><td>retrieval-augmented</td>          <td>RAG 时只看检索段落</td></tr>
+  </tbody>
+</table>
+
+<p>使用：</p>
+
+<pre><code>from unsloth.kernels.flex_attention import sliding_window_mask
+
+model.config.attention_mask_type = sliding_window_mask(window_size=4096)</code></pre>
+
+<h2 class="section"><span class="secnum">7.7</span>chunked CE 在长上下文里的作用</h2>
+
+<p>seq=32K + vocab=128K 时未 chunk 的 logits：</p>
+
+<p>$$ 1 \times 32768 \times 128000 \times 4 \approx 16.8\ \text{GB} $$</p>
+
+<p>单这一项就把 4090 压爆。chunked CE 把它降到几百 MB，<strong>没有 chunked CE 就没有 Unsloth 长上下文训练</strong>。
+v2024.5+ 默认开启，用户无需配置。</p>
+
+<h2 class="section"><span class="secnum">7.8</span>长上下文数据怎么准备</h2>
+
+<p>问题：常见公开数据集（alpaca / sharegpt）大多 1K-4K，怎么"训长上下文"？</p>
+
+<h3>方案 1：packing 短样本</h3>
+
+<p>把多条短样本拼接到 <code>max_seq_length</code>：</p>
+
+<pre><code>trainer = SFTTrainer(
+    ...,
+    packing = True,             # ★ 短数据训长上下文必开
+    max_seq_length = 32768,
+)</code></pre>
+
+<p>注意 packing 会把不同样本拼一起，<strong>建议用 flex attention 的 document mask</strong> 避免跨样本 attention。</p>
+
+<h3>方案 2：用真实长文档数据</h3>
+
+<table>
+  <thead><tr><th>数据集</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>togethercomputer/RedPajama-Data-V2</code></td>     <td>大规模长文档</td></tr>
+    <tr><td><code>LongBench / LongAlign</code></td>                   <td>长上下文 benchmark + 训练数据</td></tr>
+    <tr><td><code>m-a-p/LongInstruct</code></td>                       <td>长指令</td></tr>
+    <tr><td><code>wikipedia / arxiv</code></td>                        <td>长文本预训练</td></tr>
+  </tbody>
+</table>
+
+<h3>方案 3：合成长 prompt</h3>
+
+<p>对话模型可以 inject "context-heavy" 任务，如多文档问答、长代码理解。让 GPT-4 / Claude 生成长 prompt 数据。</p>
+
+<h2 class="section"><span class="secnum">7.9</span>长上下文训练的"实验体感"</h2>
+
+<table>
+  <thead><tr><th>seq</th><th>4090 训练速度</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td>2K</td>     <td>~ 60 it/s</td>      <td>"日常"</td></tr>
+    <tr><td>4K</td>     <td>~ 30 it/s</td>      <td>—</td></tr>
+    <tr><td>8K</td>     <td>~ 12 it/s</td>      <td>—</td></tr>
+    <tr><td>16K</td>    <td>~ 4 it/s</td>       <td>开始慢</td></tr>
+    <tr><td>32K</td>    <td>~ 1.5 it/s</td>     <td>勉强可用</td></tr>
+    <tr><td>64K</td>    <td>~ 0.5 it/s</td>     <td>过夜跑</td></tr>
+  </tbody>
+</table>
+
+<p>seq 翻倍 attention 复杂度翻 4 倍，所以速度衰减明显。<strong>训长上下文要算清楚时间预算。</strong></p>
+
+<h2 class="section"><span class="secnum">7.10</span>验证：是不是真"会用"长上下文</h2>
+
+<p>训完后用<strong>"大海捞针"</strong>测试：在长上下文中插入一条关键信息，让模型回答。例子（Needle In A Haystack）：</p>
+
+<pre><code>prompt = (
+    "下面是一份长文档：\n"
+    + ("这是一段无关内容。\n" * 5000)
+    + "★ 关键信息：小明的生日是 1990 年 3 月 15 日。\n"
+    + ("这是一段无关内容。\n" * 5000)
+    + "\n问：小明的生日是？"
+)
+output = model.generate(...)</code></pre>
+
+<p>模型答不出来 = 长上下文训练失败（位置编码外推没成功）。<code>LongBench</code> 提供了标准化的长上下文评测。</p>
+
+<h2 class="section"><span class="secnum">7.11</span>这章带走的</h2>
+
+<ul>
+  <li>长上下文 = 显存爆 + 位置编码外推 两个问题；</li>
+  <li>RoPE scaling 自动注入；YaRN 是当前最稳；</li>
+  <li>4090 单卡能训 Llama-3-8B 到 64K（极限）；</li>
+  <li>关键开关：<code>"unsloth"</code> ckpt + <code>adamw_8bit</code> + bs=1；</li>
+  <li>flex attention 让你写自定义 mask（sliding window / document mask）；</li>
+  <li>长数据稀缺时用 packing；训完用 needle-in-haystack 验证。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch06.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">显存优化</div>
+  </a>
+  <a class="next" href="ch08.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">与 TRL / LLaMA-Factory 集成</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

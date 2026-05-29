@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 3 章 · 快速上手 QLoRA · Axolotl</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Axolotl</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装：Docker / Modal / 本地</a></li>
+    <li class="current"><a data-num="03" href="ch03.html">快速上手 QLoRA</a></li>
+    <li><a data-num="04" href="ch04.html">配置文件结构</a></li>
+    <li><a data-num="05" href="ch05.html">数据集格式与 type</a></li>
+    <li><a data-num="06" href="ch06.html">训练算法</a></li>
+    <li><a data-num="07" href="ch07.html">PEFT 与量化</a></li>
+    <li><a data-num="08" href="ch08.html">DeepSpeed / FSDP</a></li>
+    <li><a data-num="09" href="ch09.html">自定义 prompt 模板</a></li>
+    <li><a data-num="10" href="ch10.html">实战:Hermes 风格对话</a></li>
+    <li><a data-num="11" href="ch11.html">常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">导出与 Inference</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">Axolotl</a><span class="sep">›</span>第 3 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 03</div>
+  <h1>快速上手：Llama-3 8B QLoRA</h1>
+  <div class="meta"><span>📌 commit <code>ab1a0d8</code></span><span>一个 YAML 跑完一次微调</span></div>
+</div>
+
+<p class="lead">Axolotl 的哲学是<strong>"一切都在 YAML 里"</strong>。本章用 30 行 YAML 训出一个 Llama-3 8B QLoRA。</p>
+
+<h2 class="section"><span class="secnum">3.1</span>最小 YAML</h2>
+
+<pre><code># my_qlora.yml
+base_model: meta-llama/Meta-Llama-3-8B
+
+load_in_4bit: true
+adapter: qlora
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.05
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_proj
+  - up_proj
+  - down_proj
+
+datasets:
+  - path: tatsu-lab/alpaca
+    type: alpaca
+
+dataset_prepared_path: ./prepared
+val_set_size: 0.02
+sequence_len: 2048
+sample_packing: true
+
+micro_batch_size: 2
+gradient_accumulation_steps: 8
+num_epochs: 2
+learning_rate: 2e-4
+optimizer: adamw_bnb_8bit
+lr_scheduler: cosine
+warmup_ratio: 0.03
+
+bf16: auto
+flash_attention: true
+gradient_checkpointing: true
+
+output_dir: ./out
+logging_steps: 10
+save_steps: 200
+save_total_limit: 3</code></pre>
+
+<h2 class="section"><span class="secnum">3.2</span>三个命令</h2>
+
+<pre><code># 1) 预处理数据（可选，train 也会自动跑）
+axolotl preprocess my_qlora.yml
+
+# 2) 训练
+axolotl train my_qlora.yml
+
+# 3) 推理验证
+axolotl inference my_qlora.yml --lora_model_dir ./out</code></pre>
+
+<h2 class="section"><span class="secnum">3.3</span>YAML 字段速读</h2>
+
+<table>
+  <thead><tr><th>字段</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>base_model</code></td><td>HF 模型 ID 或本地路径</td></tr>
+    <tr><td><code>load_in_4bit / load_in_8bit</code></td><td>开 4bit / 8bit 量化加载</td></tr>
+    <tr><td><code>adapter</code></td><td>lora / qlora / "" 全参</td></tr>
+    <tr><td><code>lora_target_modules</code></td><td>替换哪些 Linear</td></tr>
+    <tr><td><code>datasets</code></td><td>list[dict]，每个有 path + type</td></tr>
+    <tr><td><code>val_set_size</code></td><td>从 train 切出 valid 比例</td></tr>
+    <tr><td><code>sequence_len</code></td><td>截断</td></tr>
+    <tr><td><code>sample_packing</code></td><td>多样本打包</td></tr>
+    <tr><td><code>micro_batch_size / gradient_accumulation_steps</code></td><td>有效 batch = 两者乘积 × GPU 数</td></tr>
+    <tr><td><code>optimizer</code></td><td>adamw_torch / adamw_bnb_8bit / paged_adamw_8bit / ...</td></tr>
+    <tr><td><code>flash_attention</code></td><td>true 开 flash-attn-2</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">3.4</span>多卡</h2>
+
+<pre><code>accelerate launch -m axolotl.cli.train my_qlora.yml
+# 或
+axolotl train my_qlora.yml --num-processes 8</code></pre>
+
+<p>多机加 <code>accelerate config</code> 时配置 NCCL / IB / master 地址。</p>
+
+<h2 class="section"><span class="secnum">3.5</span>训练过程中看什么</h2>
+
+<pre><code>tail -f ./out/training.log
+
+# wandb 集成
+wandb_project: my-axolotl-run
+wandb_name: llama3-qlora-v1</code></pre>
+
+<p>观察：</p>
+
+<ul>
+  <li>train_loss：典型 SFT 从 2.5 → 0.8；</li>
+  <li>eval_loss：跟着降不发散；</li>
+  <li>tokens/s/GPU：A100 80G 上 ~4-6k。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">3.6</span>常见踩坑</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>"Datasets must have 'type'"</td><td>每个 dataset dict 必须有 <code>type</code> 字段</td></tr>
+    <tr><td>OOM</td><td>开 gradient_checkpointing；降 micro_batch_size</td></tr>
+    <tr><td>训 1 epoch 后 NaN</td><td>lr 太大；QLoRA 用 2e-4 偏上限</td></tr>
+    <tr><td>tokenizer 报 chat_template missing</td><td>显式 <code>chat_template: llama3</code></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">3.7</span>入口背后：<code>axolotl train</code> 调用栈</h2>
+
+<p>"一行命令"背后真实路径（来源 <code>src/axolotl/cli/main.py</code> + <code>src/axolotl/train.py</code>）：</p>
+
+<table>
+  <thead><tr><th style="width:50px">步</th><th>位置</th><th>做什么</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td><code>cli/main.py:41</code> <code>cli()</code></td>           <td>Click @group dispatcher；初始化 env / dotenv / CUDA alloc</td></tr>
+    <tr><td>2</td><td><code>cli/main.py:98–137</code> <code>train()</code></td>     <td>多卡时自动 <code>accelerate launch</code> / <code>torchrun</code> 重新拉子进程</td></tr>
+    <tr><td>3</td><td><code>src/axolotl/train.py</code></td>                          <td>子进程入口；YAML → <code>AxolotlInputConfig</code>（Pydantic 校验）</td></tr>
+    <tr><td>4</td><td>train.py:54–100 <code>setup_model_and_tokenizer()</code></td>  <td>加 model / tokenizer / processor / PEFT config</td></tr>
+    <tr><td>5</td><td><code>loaders/model.py:72</code> <code>ModelLoader</code></td>  <td>pre-config patches → 量化 → 注意力实现 → load → post-model patches</td></tr>
+    <tr><td>6</td><td><code>utils/data/wrappers.py:119</code></td>                     <td>按 dataset.type 通过 <code>prompt_strategies.load()</code> 选 strategy</td></tr>
+    <tr><td>7</td><td><code>core/builders/causal.py:53</code> 或 <code>rl.py:24</code></td><td>按 <code>rl</code> 字段选 <code>HFCausalTrainerBuilder</code> 或 <code>HFRLTrainerBuilder</code></td></tr>
+    <tr><td>8</td><td>builder.build()</td>                                            <td>构造 <code>AxolotlTrainer</code>（8 mixin）或 <code>AxolotlDPOTrainer</code> / <code>AxolotlGRPOTrainer</code>...</td></tr>
+    <tr><td>9</td><td><code>trainer.train()</code></td>                               <td>调到 HF Trainer.train()，forward / loss 被 mixin patch</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">3.8</span>Builder pattern：两条路</h2>
+
+<p>看 <code>core/builders/</code>，Axolotl 不是只有一个 Trainer。两条 builder：</p>
+
+<table>
+  <thead><tr><th style="width:280px">Builder</th><th>位置</th><th>触发条件</th></tr></thead>
+  <tbody>
+    <tr><td><code>HFCausalTrainerBuilder</code></td>     <td><code>causal.py:53</code></td>     <td>YAML 不写 <code>rl</code>（标准 SFT / pretrain）</td></tr>
+    <tr><td><code>HFRLTrainerBuilder</code></td>          <td><code>rl.py:24</code></td>         <td>YAML 写 <code>rl: dpo/kto/orpo/grpo/simpo/ipo/ebft</code></td></tr>
+  </tbody>
+</table>
+
+<p>父类 <code>TrainerBuilderBase</code>（<code>base.py:56–76</code>）三件事：<code>(cfg, model, tokenizer, processor=None)</code> 注入、模型 tag、RNG 初始化、trainer patch 管理。</p>
+
+<h2 class="section"><span class="secnum">3.9</span>这章你需要带走的</h2>
+<ul>
+  <li>Axolotl 的核心是一份 YAML + <code>axolotl train</code>；</li>
+  <li>必填字段：base_model / datasets / adapter / sequence_len；</li>
+  <li>多卡用 accelerate launch；</li>
+  <li>训完用 <code>axolotl inference</code> 直接验证。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch02.html"><div class="direction">← 上一章</div><div class="title">安装：Docker / Modal / 本地</div></a>
+  <a class="next" href="ch04.html"><div class="direction">下一章 →</div><div class="title">配置文件结构</div></a>
+</div>
+</main></div></body></html>

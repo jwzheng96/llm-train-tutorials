@@ -1,0 +1,414 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 4 章 · 核心概念 · verl</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({
+  startOnLoad: true,
+  theme: 'neutral',
+  themeVariables: {
+    fontFamily: '-apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", sans-serif',
+    fontSize: '14px',
+    primaryColor: '#fbfaf6',
+    primaryTextColor: '#2a2723',
+    primaryBorderColor: '#8b1538',
+    lineColor: '#4d4a44',
+    secondaryColor: '#f3f1e8',
+    tertiaryColor: '#e9e6d9',
+    background: '#fbfaf6',
+    mainBkg: '#fbfaf6',
+    secondBkg: '#f3f1e8',
+    tertiaryTextColor: '#2a2723',
+    nodeBorder: '#c2bea9',
+    clusterBkg: '#f6f4eb',
+    clusterBorder: '#d6d3c4',
+    titleColor: '#8b1538',
+    edgeLabelBackground: '#fbfaf6',
+    textColor: '#2a2723'
+  },
+  flowchart: { htmlLabels: true, curve: 'basis' }
+});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">verl</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：单机 GRPO 例子</a></li>
+      <li class="current"><a data-num="04" href="ch04.html">核心概念：Controller / WorkerGro…</a></li>
+      <li><a data-num="05" href="ch05.html">HybridFlow 架构详解</a></li>
+      <li><a data-num="06" href="ch06.html">训练后端：FSDP / Megatron 两条路</a></li>
+      <li><a data-num="07" href="ch07.html">采样后端：vLLM / SGLang / Tensor…</a></li>
+      <li><a data-num="08" href="ch08.html">配置系统：Hydra YAML</a></li>
+      <li><a data-num="09" href="ch09.html">算法：PPO / GRPO / DAPO 及变体</a></li>
+      <li><a data-num="10" href="ch10.html">自定义算法与 reward</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与性能调优</a></li>
+      <li><a data-num="12" href="ch12.html">案例：长思考链 GRPO（R1 风格）</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：调用栈与文件地图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">verl</a>
+  <span class="sep">›</span>
+  第 4 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 04</div>
+  <h1>核心概念：Controller / WorkerGroup / ResourcePool</h1>
+  <div class="meta"><span>📌 本章源码引用基于 verl/single_controller/ · commit 9c38b8bb1876 。</span></div>
+</div>
+
+<h2>4.1 阅读本章前先记住的"三角形"</h2>
+
+<p>verl 全部代码都建立在这三个抽象上。先把名字记住，后面所有源码都会反复出现：</p>
+
+<table>
+  <thead><tr><th style="width:180px">抽象</th><th>类</th><th>角色（一句话）</th></tr></thead>
+  <tbody>
+    <tr><td><strong>Controller</strong></td>      <td><code>verl/single_controller/base/single_controller.py</code></td><td>单进程、跑算法控制流，发起 RPC</td></tr>
+    <tr><td><strong>WorkerGroup</strong></td>     <td><code>verl/single_controller/ray/base.py · RayWorkerGroup</code></td><td>一组同质 Ray Actor，比如所有 actor</td></tr>
+    <tr><td><strong>ResourcePool</strong></td>    <td><code>verl/single_controller/ray/base.py · RayResourcePool</code></td><td>一片 GPU 资源池，给 WorkerGroup 用</td></tr>
+  </tbody>
+</table>
+
+<h2>4.2 ResourcePool：硬件抽象</h2>
+
+<p><code>RayResourcePool</code> 就是"我有 N 台机器，每台机器 K 张 GPU，告诉 Ray 把它们记成一个池"。</p>
+
+<pre><code>resource_pool = RayResourcePool(
+    process_on_nodes=[8, 8],     # 2 节点，每台 8 卡
+    use_gpu=True,
+    name_prefix="actor_pool",
+)</code></pre>
+
+<p>这一对 <code>[8, 8]</code> 在 Ray 内部会变成一组 <code>PlacementGroup</code>，告诉 Ray scheduler "这 16 张 GPU 要打包在一起调度"。</p>
+
+<p>verl 允许定义<strong>多个 ResourcePool</strong>，这样可以做"actor 用一片、rollout 用另一片"的<strong>异构放置</strong>。这是 HybridFlow 的核心 idea，第 5 章会讲。</p>
+
+<h2>4.3 WorkerGroup：一组同质 Ray Actor</h2>
+
+<p>每个 WorkerGroup 是一组同样代码、同样配置的 worker 进程，分别绑在 ResourcePool 的一张张 GPU 上。verl 里典型的 WorkerGroup 包括：</p>
+
+<table>
+  <thead><tr><th style="width:240px">WorkerGroup 类</th><th>跑什么</th></tr></thead>
+  <tbody>
+    <tr><td><code>ActorRolloutRefWorker</code></td>            <td>训练 actor + reference + 内嵌 rollout（hybrid engine 模式）</td></tr>
+    <tr><td><code>CriticWorker</code></td>                     <td>价值函数</td></tr>
+    <tr><td><code>RewardModelWorker</code></td>                <td>神经 reward 模型</td></tr>
+    <tr><td><code>AsyncActorRolloutRefWorker</code></td>       <td>异步 rollout 的变体（fully_async）</td></tr>
+  </tbody>
+</table>
+
+<p>WorkerGroup 让 controller "看上去像调用单机方法一样调多卡 worker"：</p>
+
+<pre><code>actor_wg = RayWorkerGroup(
+    resource_pool=resource_pool,
+    ray_cls_with_init=RayClassWithInitArgs(cls=ActorRolloutRefWorker, config=cfg),
+)
+actor_wg.init_model()                   # 实际在 16 张卡上同时跑 init
+log_probs = actor_wg.compute_log_prob(data)   # 实际是分布式 forward
+actor_wg.update_actor(data)              # 实际是分布式 train step</code></pre>
+
+<p>这就是"看起来单机、跑起来分布式"的精髓——<strong>RPC 透明化</strong>。</p>
+
+<h2>4.4 Controller：算法主控</h2>
+
+<p>Controller 是<strong>单进程的 Python 脚本</strong>（<code>verl/trainer/main_ppo.py</code> + <code>verl/trainer/ppo/ray_trainer.py</code>）。它做的事可以一句话总结：</p>
+
+<blockquote>
+  调度 WorkerGroup 的方法，写"看起来像单机的算法主循环"。
+</blockquote>
+
+<p>例如，PPO 主循环在 controller 里大致是：</p>
+
+<pre><code>for epoch in range(total_epochs):
+    for batch in dataloader:
+        # 1. rollout（采样）
+        rollouts = actor_wg.generate_sequences(batch)
+
+        # 2. 计算 reference logp（用于 KL）
+        ref_log_probs = ref_wg.compute_log_prob(rollouts)
+
+        # 3. 算 reward
+        rewards = reward_wg.compute_reward(rollouts)
+
+        # 4. 算 advantage
+        advantages = compute_advantages(rollouts, ref_log_probs, rewards)
+
+        # 5. 训练 actor
+        for ppo_epoch in range(ppo_epochs):
+            actor_wg.update_actor(rollouts, advantages)
+
+        # 6. 训练 critic
+        critic_wg.update_critic(rollouts, returns)</code></pre>
+
+<p>这段代码<strong>看起来是单线程的 6 步</strong>，实际上每一行背后都是 Ray RPC + 多卡分布式计算。算法工程师只要懂 PPO，就能改这个循环，<strong>不用懂 Ray</strong>。</p>
+
+<h2>4.5 Worker：每个 RPC 节点</h2>
+
+<p>Worker 是真正跑在 GPU 上的进程。所有 worker 都继承自 <code>verl/single_controller/base/worker.py · Worker</code>。它的关键属性：</p>
+
+<table>
+  <thead><tr><th style="width:200px">属性</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>self.rank</code></td>          <td>本 worker 在所属 group 内的 rank</td></tr>
+    <tr><td><code>self.world_size</code></td>   <td>group 大小</td></tr>
+    <tr><td><code>self.local_rank</code></td>   <td>本机内 rank</td></tr>
+    <tr><td><code>self.distributed_global_info</code></td><td>group 间的全局拓扑</td></tr>
+  </tbody>
+</table>
+
+<p>Worker 通过<strong>装饰器 <code>@register</code></strong> 把方法标注为"controller 可调用"：</p>
+
+<pre><code>class ActorRolloutRefWorker(Worker):
+    @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
+    def update_actor(self, data: DataProto) -&gt; DataProto:
+        ...
+
+    @register(dispatch_mode=Dispatch.ALL_TO_ALL)
+    def init_model(self):
+        ...</code></pre>
+
+<p><code>dispatch_mode</code> 控制 RPC 时数据怎么切分：</p>
+
+<table>
+  <thead><tr><th style="width:240px">dispatch_mode</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>ALL_TO_ALL</code></td>         <td>每个 worker 都收到完整的 args（如 init_model）</td></tr>
+    <tr><td><code>DP_COMPUTE_PROTO</code></td>  <td>按 data parallel rank 切 DataProto（如 update_actor）</td></tr>
+    <tr><td><code>ONE_TO_ALL</code></td>        <td>主 rank 拿到结果后广播</td></tr>
+  </tbody>
+</table>
+
+<h2>4.6 DataProto：worker 间的"数据信封"</h2>
+
+<p>verl 不用 Python dict / torch.Tensor 直接传，而是包了一层 <code>DataProto</code>（<code>verl/protocol.py</code>）。它的好处：</p>
+
+<ul>
+  <li>带元信息（batch size、device、dtype）；</li>
+  <li>支持<strong>跨 worker 切分</strong>（<code>chunk()</code>）和<strong>合并</strong>（<code>concat()</code>）；</li>
+  <li>支持<strong>选择性传输</strong>：rollout 阶段只传 prompt token，不传 logits。</li>
+</ul>
+
+<p>controller 和 worker 之间所有 RPC 的 payload 都是 <code>DataProto</code>。看 verl 源码时，<strong>遇到 <code>data: DataProto</code> 就知道这个函数被 RPC 调用</strong>。</p>
+
+<h2>4.7 一张全景图把这些串起来</h2>
+
+<div class="mermaid">
+flowchart TB
+  Ctrl["Controller<br/>(main_ppo.py + ray_trainer.py)"]
+  RP1["ResourcePool A<br/>GPU 0-7"]
+  RP2["ResourcePool B<br/>GPU 8-15"]
+  ActorWG["ActorRolloutRefWorkerGroup<br/>(同时持有 actor / ref / rollout)"]
+  CriticWG["CriticWorkerGroup"]
+  RewardWG["RewardModelWorkerGroup"]
+  Ctrl -->|init| ActorWG
+  Ctrl -->|init| CriticWG
+  Ctrl -->|init| RewardWG
+  ActorWG -.- RP1
+  CriticWG -.- RP2
+  RewardWG -.- RP2
+  Ctrl -->|RPC: generate_sequences| ActorWG
+  Ctrl -->|RPC: compute_value| CriticWG
+  Ctrl -->|RPC: compute_reward| RewardWG
+  Ctrl -->|RPC: compute_log_prob| ActorWG
+  Ctrl -->|RPC: update_actor| ActorWG
+  Ctrl -->|RPC: update_critic| CriticWG
+</div>
+
+<h2>4.8 hybrid engine：rollout 和 actor 共置</h2>
+
+<p>verl 默认<strong>把 actor 和 rollout 放在同一组 GPU 上</strong>（<code>actor_rollout_ref.hybrid_engine: true</code>）。原因：</p>
+
+<ul>
+  <li>训练阶段 actor 在用 GPU；rollout 阶段 actor 闲着；</li>
+  <li>把同一片 GPU 既给 actor 又给 rollout，能在<strong>不同阶段切换角色</strong>，省一半显存。</li>
+</ul>
+
+<p>这就是 README 标题里说的 <strong>"3D-HybridEngine"</strong>。第 5 章会展开它的"权重 resharding"细节。</p>
+
+<h2>4.9 为什么这种抽象比 OpenRLHF 优雅</h2>
+
+<p>OpenRLHF 也用 Ray，但<strong>把 controller 也写成 Ray Actor</strong>，每个 worker 之间用 Ray 对象引用传数据。这种风格的好处是非常 Ray-native，但缺点是<strong>算法代码长得像 Ray 代码而不是 RL 算法</strong>。</p>
+
+<p>verl 选择的"controller 是单进程 + worker 是 Ray Actor"路线：</p>
+
+<ul>
+  <li>算法工程师写的代码<strong>看起来就是单机 PPO</strong>，可读；</li>
+  <li>系统工程师改 worker 实现时，<strong>不会影响算法逻辑</strong>；</li>
+  <li>调试时可以<strong>把 worker group 改成 <code>NaiveWorkerGroup</code></strong>，所有 RPC 直接走本地函数，绕开 Ray。</li>
+</ul>
+
+<h2>4.11 完整的 <code>Dispatch</code> 枚举</h2>
+
+<p>4.5 列了 3 个最常见的 dispatch mode。实际上 <code>verl/single_controller/base/decorator.py</code>（line 26–47）枚举了 8 种。下表是<strong>读源码遇到陌生 mode 时的查表</strong>：</p>
+
+<table>
+  <thead><tr><th style="width:240px">Dispatch</th><th>含义</th><th>典型用在</th></tr></thead>
+  <tbody>
+    <tr><td><code>RANK_ZERO</code></td>           <td>只有 rank 0 收到调用</td>                                       <td>checkpoint save / 全局 logging</td></tr>
+    <tr><td><code>ONE_TO_ALL</code></td>           <td>同一份参数广播到所有 rank</td>                                <td><code>init_model</code> / <code>update_weights</code> 触发</td></tr>
+    <tr><td><code>ALL_TO_ALL</code></td>           <td>每个 rank 各自有一份不同的 args</td>                          <td>少用；明确每 rank 独立的初始化</td></tr>
+    <tr><td><code>DP_COMPUTE</code></td>           <td>调用方<strong>预先</strong>把 args 切成 world_size 个 tuple</td><td>已 chunked 的低阶 RPC</td></tr>
+    <tr><td><code>DP_COMPUTE_PROTO</code></td>     <td>自动把 <code>DataProto</code> / <code>TensorDict</code> 沿 dim 0 切到所有 DP rank</td><td>训练 / log_prob / value 的主要路径</td></tr>
+    <tr><td><code>DP_COMPUTE_PROTO_WITH_FUNC</code></td><td>同上 + 把一个函数 broadcast 给每个 rank</td>             <td>per-rank 定制 reward 等</td></tr>
+    <tr><td><code>DP_COMPUTE_METRIC</code></td>    <td>各 rank 返回的 metric 不拼接，只汇总</td>                     <td>训练 loss / KL 等单值统计</td></tr>
+    <tr><td><code>DIRECT_ROLLOUT_METHOD</code></td>  <td>vLLM <code>ExternalRayDistributedExecutor</code> 直连</td>     <td>vLLM 路径下不经过 worker_group 直发 vllm engine</td></tr>
+  </tbody>
+</table>
+
+<p>对于 <code>DP_COMPUTE_PROTO</code>，dispatch 函数是 <code>dispatch_dp_compute_data_proto()</code>（decorator.py:167）：</p>
+
+<ol>
+  <li>调 <code>_split_args_kwargs_data_proto_with_auto_padding()</code>（line 91）把 DataProto / TensorDict 按 world_size 切；</li>
+  <li>不够整除时<strong>自动 padding</strong>（<code>VERL_AUTO_PADDING=true</code>，默认行为）；</li>
+  <li>collect 时通过 <code>BatchData(output).concat()</code> 把各 rank 输出按原顺序拼回，并丢弃 padding 尾部（<code>_padding_size_key</code> 标记，ray/base.py:52–62）。</li>
+</ol>
+
+<div class="callout">
+  <span class="label">坑</span>
+  自定义 worker 方法只写 <code>@register</code> 不写 dispatch_mode 时，默认是
+  <code>ALL_TO_ALL</code> —— 每个 rank 都拿到完整数据，<strong>不是你想要的"切到本 rank"</strong>。
+  写训练 / inference 方法必须显式 <code>@register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)</code>。
+</div>
+
+<h2>4.12 <code>DataProto</code> 不只是个字典</h2>
+
+<p><code>verl/protocol.py</code> 的 <code>DataProto</code>（class 起于 line 318）远比 4.6 简介里描述的复杂。读源码时该知道的几个事实：</p>
+
+<table>
+  <thead><tr><th style="width:200px">字段</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>batch</code></td>                <td>一个 <code>TensorDict</code>，所有张量字段都在这里，沿 dim 0 是 batch 维</td></tr>
+    <tr><td><code>non_tensor_batch</code></td>      <td>numpy 数组字典，存"按样本"的非张量元信息（uid、原始 prompt 字符串、tools 字段等）</td></tr>
+    <tr><td><code>meta_info</code></td>             <td>整个 batch 共享的算法元数据（learning rate、scheduler step、KL coef ...）</td></tr>
+  </tbody>
+</table>
+
+<p>关键方法（都在 protocol.py，对应行号）：</p>
+
+<table>
+  <thead><tr><th style="width:200px">方法</th><th>行号</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>chunk(chunks)</code></td>         <td>864</td><td>沿 dim 0 切；<code>auto_padding=True</code> 时自动 pad（line 74–107）</td></tr>
+    <tr><td><code>concat([list])</code></td>        <td>917</td><td>拼回；<strong>metric 字段不拼接而是 list of dict</strong>（line 958）</td></tr>
+    <tr><td><code>select_idxs(idxs)</code></td>      <td>635</td><td>布尔 / 整数索引；rollout 后过滤垃圾样本常用</td></tr>
+    <tr><td><code>make_iterator(mini_batch_size, epochs)</code></td><td>800</td><td>包成 PyTorch DataLoader 给训练循环用</td></tr>
+  </tbody>
+</table>
+
+<p><code>DataProtoFuture</code>（line 1173–1228）是一个延迟版本——controller 调 worker 拿回的不是数据本身，而是一个 future。后续 <code>collect_fn / dispatch_fn</code> 在数据真正落地前就能链式组合。</p>
+
+<p>跨进程序列化通过 <code>VERL_DATAPROTO_SERIALIZATION_METHOD</code> 在 <code>numpy</code>（省内存）和 <code>torch.save</code>（cache 友好）之间切换，<strong>嵌套张量（如 ragged）走 <code>torch.nested.as_nested_tensor</code></strong>（line 287）。这是排查"为什么我 DataProto 跨 worker 后 shape 不对"时第一档查的地方。</p>
+
+<h2>4.13 <code>@register</code> 装饰器的真实签名</h2>
+
+<p>读 verl 源码时会看到形形色色的 <code>@register</code> 注解，比如：</p>
+
+<pre><code># engine_workers.py 大约这样
+@register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
+def update_weights(self, global_steps): ...
+
+@register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
+def compute_log_prob(self, data: DataProto) -&gt; DataProto: ...</code></pre>
+
+<p>解读：</p>
+
+<ul>
+  <li><code>dispatch_mode</code>：可以是 <code>Dispatch</code> 枚举（4.11 那 8 个），也可以是<strong>一个返回 (dispatch_fn, collect_fn) 二元组的工厂函数</strong>；</li>
+  <li><code>blocking</code>：False 时 controller 立刻拿到 future，可以并发发下一条 RPC（异步训练用）；True 时同步等结果；</li>
+  <li><code>make_nd_compute_dataproto_dispatch_fn(mesh_name="...")</code>：N-D 并行（TP + PP + DP）下，把 batch 沿 "mesh_name" 那一维切；这就是 FSDP 和 Megatron 都能复用同一个 worker 方法的关键。</li>
+</ul>
+
+<h2>4.14 <code>NaiveWorkerGroup</code>：把分布式 RL 退化为单进程</h2>
+
+<p>调试 verl 时第一招就是把 RPC 关掉。<code>verl/single_controller/</code> 提供了 <code>NaiveWorkerGroup</code>（基类在 <code>base/worker_group.py</code>），把 <code>@register</code> 的方法<strong>直接在本地进程里同步调用</strong>，不走 Ray。</p>
+
+<p>用法：</p>
+
+<pre><code># 把 RayWorkerGroup 换成 NaiveWorkerGroup
+from verl.single_controller.base.worker_group import NaiveWorkerGroup
+
+actor_wg = NaiveWorkerGroup(
+    resource_pool=None,
+    ray_cls_with_init=RayClassWithInitArgs(cls=ActorRolloutRefWorker, config=cfg),
+)
+# RPC 都变成本地函数调用 —— 可以 pdb 单步</code></pre>
+
+<p>代价：没有真正的分布式，只能跑单卡小模型。但 algorithm 层的 bug（GRPO 算错 advantage、loss 公式写错、DataProto 字段缺）<strong>99% 能在 Naive 模式下复现</strong>，比开着 Ray 调试快十倍。</p>
+
+<h2>4.15 <code>RayResourcePool</code> 的 placement 细节</h2>
+
+<p>4.2 给的是 <code>RayResourcePool</code> 的"一句话"用法。读 <code>verl/single_controller/ray/base.py</code>（line 112 起）能看到几个值得知道的事实：</p>
+
+<table>
+  <thead><tr><th style="width:260px">特性</th><th>行号</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>strategy="STRICT_PACK"</code></td>          <td>130</td><td>同一 PG 里的 bundle 必须打包在<strong>同一节点</strong>，否则报错。RLHF 同 actor group 必须同节点共享 NVLink</td></tr>
+    <tr><td>bundle = <code>{"CPU": max_colocate_count, "GPU": 1, &lt;accelerator_type&gt;: 1e-4}</code></td><td>148</td><td>每张 GPU 一个 bundle，附带最多 10 个 CPU，可加 accelerator label（H100/A100 选定）</td></tr>
+    <tr><td>NPU 时 GPU 字段重命名</td>                       <td>138</td><td>Ascend NPU 用 <code>"NPU"</code> 而不是 <code>"GPU"</code></td></tr>
+    <tr><td><code>sort_placement_group_by_node_ip(pgs)</code></td><td>69–77</td><td><strong>关键</strong>：PG 在分配 rank 前按节点 IP 排序——保证 Ray 重启后 rank 编号不变，FSDP checkpoint 能 resume</td></tr>
+  </tbody>
+</table>
+
+<p>"PG 按 IP 排序"这件事看似 trivial，但<strong>它是 verl 在跑多机训练能稳定 resume 的根本原因</strong>。其他 RLHF 框架经常因为重启后 rank 重映射，导致 sharded checkpoint 对不齐。</p>
+
+<h2>4.16 一份"controller 在做什么"的速读路径</h2>
+
+<p>第一次读 verl 源码时建议这样推进：</p>
+
+<ol>
+  <li><code>verl/trainer/main_ppo.py:39</code> → 入口和 ray.init；</li>
+  <li><code>verl/trainer/main_ppo.py:111 TaskRunner</code> → controller 怎么装配 workers；</li>
+  <li><code>verl/trainer/ppo/ray_trainer.py:1361 fit()</code> → 主循环；</li>
+  <li><code>verl/single_controller/base/decorator.py:26 Dispatch</code> → RPC 数据分发；</li>
+  <li><code>verl/single_controller/ray/base.py:48 func_generator</code> → RPC dispatch → execute → collect 的具体串接；</li>
+  <li><code>verl/protocol.py:318 DataProto</code> → 数据信封；</li>
+  <li><code>verl/workers/engine_workers.py:434 ActorRolloutRefWorker</code> → 真正干活的 worker。</li>
+</ol>
+
+<p>读完这 7 步，整个 controller-worker 的工作流应该完全清晰。</p>
+
+<h2>4.17 这章你需要带走什么</h2>
+
+<ul>
+  <li><strong>ResourcePool</strong> = GPU 池；</li>
+  <li><strong>WorkerGroup</strong> = 一组同质 worker 进程；</li>
+  <li><strong>Controller</strong> = 单进程算法主控；</li>
+  <li>三者通过 <code>DataProto</code> 通信，<code>@register</code> 装饰器声明 RPC 方法；</li>
+  <li>actor + rollout 默认 hybrid engine，省一半显存。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch03.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">快速上手：单机 GRPO 例子</div>
+  </a>
+  <a class="next" href="ch05.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">HybridFlow 架构详解</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

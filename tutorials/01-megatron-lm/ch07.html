@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 7 章 · 张量并行 TP · Megatron-LM</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({
+  startOnLoad: true,
+  theme: 'neutral',
+  themeVariables: {
+    fontFamily: '-apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", sans-serif',
+    fontSize: '14px',
+    primaryColor: '#fbfaf6',
+    primaryTextColor: '#2a2723',
+    primaryBorderColor: '#8b1538',
+    lineColor: '#4d4a44',
+    secondaryColor: '#f3f1e8',
+    tertiaryColor: '#e9e6d9',
+    background: '#fbfaf6',
+    mainBkg: '#fbfaf6',
+    secondBkg: '#f3f1e8',
+    tertiaryTextColor: '#2a2723',
+    nodeBorder: '#c2bea9',
+    clusterBkg: '#f6f4eb',
+    clusterBorder: '#d6d3c4',
+    titleColor: '#8b1538',
+    edgeLabelBackground: '#fbfaf6',
+    textColor: '#2a2723'
+  },
+  flowchart: { htmlLabels: true, curve: 'basis' }
+});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Megatron-LM</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">环境准备与安装</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：跑通最小可见的训练循环</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：rank / parallel state …</a></li>
+      <li><a data-num="05" href="ch05.html">配置系统：arguments.py 全字段拆解</a></li>
+      <li><a data-num="06" href="ch06.html">数据流水线：indexed dataset 与 mmap</a></li>
+      <li class="current"><a data-num="07" href="ch07.html">张量并行 TP 与列并行 / 行并行的实现</a></li>
+      <li><a data-num="08" href="ch08.html">流水线并行 PP 与 interleaved sche…</a></li>
+      <li><a data-num="09" href="ch09.html">序列并行 SP / 上下文并行 CP</a></li>
+      <li><a data-num="10" href="ch10.html">性能优化：fused kernel / flash-a…</a></li>
+      <li><a data-num="11" href="ch11.html">OOM、NCCL hang、loss spike 排查…</a></li>
+      <li><a data-num="12" href="ch12.html">Checkpoint：Megatron ↔ Huggi…</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：从 pretrain_gpt.py 顺藤摸瓜</a></li>
+      <li><a data-num="A" href="appendix-a.html">论文与延伸阅读</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">Megatron-LM</a>
+  <span class="sep">›</span>
+  第 7 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 07</div>
+  <h1>张量并行 TP 与列并行 / 行并行的实现</h1>
+  <div class="meta"><span>📌 源码引用基于 megatron/core/tensor_parallel/ · commit 432d76b2b8bf 。</span></div>
+</div>
+
+<h2>7.1 为什么需要张量并行</h2>
+
+<p>看一个具体数字：Llama-3 70B 的一层 FFN 包含 $W_1 \in \mathbb{R}^{8192 \times 28672}$，仅这一个矩阵 fp16 就是 $8192\times 28672\times 2 = 470$ MB；fp32 master + Adam $m,v$ 加起来 $\times 5 = 2.35$ GB。整层带来的状态接近 5 GB。70B 模型 80 层，<strong>纯 DDP 是绝无可能</strong>。</p>
+
+<p>解决办法之一是把这个大矩阵<strong>沿一个维度切到不同 GPU 上</strong>，每张卡只算自己负责的"竖条"或"横条"，最后 all-reduce 拼起来。这就是 Megatron 的张量并行（Tensor Parallelism, TP）。</p>
+
+<h2>7.2 列并行 vs 行并行：两种切法</h2>
+
+<p>Megatron 把所有 <code>nn.Linear</code> 替换成两种特殊版本：</p>
+
+<table>
+  <thead><tr><th style="width:200px">名字</th><th>切 $W$ 的哪一维</th><th>输入</th><th>输出</th><th>通信</th></tr></thead>
+  <tbody>
+    <tr><td><strong>ColumnParallelLinear</strong></td><td>列方向（output_dim）</td><td>完整复制</td><td>切分</td><td>反向 all-reduce 梯度</td></tr>
+    <tr><td><strong>RowParallelLinear</strong></td>   <td>行方向（input_dim）</td><td>切分</td><td>完整（需 all-reduce）</td><td>前向 all-reduce 激活</td></tr>
+  </tbody>
+</table>
+
+<h3>列并行（ColumnParallelLinear）</h3>
+
+<p>设输入 $X \in \mathbb{R}^{B \times H}$，权重 $W \in \mathbb{R}^{H \times K}$，普通线性是 $Y = XW$。</p>
+
+<p>把 $W$ 沿列切成 $W = [W_1, W_2, \dots, W_T]$，每个 $W_i \in \mathbb{R}^{H \times K/T}$ 放在 GPU $i$ 上：</p>
+
+<p>$$ Y_i = X W_i,\qquad Y = [Y_1, Y_2, \dots, Y_T] $$</p>
+
+<p>每张卡得到 $Y$ 的一片，<strong>不需要通信</strong>。反向时需要 all-reduce 输入梯度 $\partial L/\partial X$。</p>
+
+<h3>行并行（RowParallelLinear）</h3>
+
+<p>把 $W$ 沿行切成 $W = \begin{bmatrix}W_1\\W_2\\\vdots\\W_T\end{bmatrix}$，每个 $W_i \in \mathbb{R}^{H/T \times K}$。输入 $X = [X_1, X_2, \dots, X_T]$（沿 hidden 维切）：</p>
+
+<p>$$ Y_i = X_i W_i,\qquad Y = \sum_{i=1}^{T} Y_i $$</p>
+
+<p>每张卡算出部分和，<strong>前向需要 all-reduce</strong>。反向时输入梯度不需要通信。</p>
+
+<h2>7.3 Megatron 怎么"两次切"组合成 attention / FFN</h2>
+
+<p>Megatron 的核心 trick：把 attention / FFN 拆成 "Col → Row" 的组合，<strong>把两次通信合并成一次 all-reduce</strong>。</p>
+
+<h3>FFN（两层 Linear + 激活）</h3>
+
+<div class="mermaid">
+flowchart LR
+  X[X, 完整复制] --> CP1["ColumnParallel(W1)<br/>每卡得 Y1_i = X·W1_i"]
+  CP1 --> Act[GeLU/SwiGLU<br/>无通信，逐元素]
+  Act --> RP2["RowParallel(W2)<br/>每卡得 Y2_i = Y1_i·W2_i"]
+  RP2 --> AR["All-reduce<br/>Σ Y2_i = Y"]
+  AR --> Y[Y, 完整复制]
+</div>
+
+<p><strong>整个 FFN 只在末尾做一次 all-reduce</strong>，不是两次。这就是论文里说的 "MLP requires only one all-reduce per layer"。</p>
+
+<h3>Attention（QKV + Output Projection）</h3>
+
+<p>同样的思想：</p>
+
+<p>$$
+\underbrace{\mathrm{QKV} = X \cdot W_{qkv}}_{\text{ColumnParallel}} \;\rightarrow\; \mathrm{Attn}(Q,K,V) \;\rightarrow\; \underbrace{\mathrm{Out} = Y \cdot W_o}_{\text{RowParallel + all-reduce}}
+$$</p>
+
+<p>QKV 矩阵被合并成一个 column parallel linear，attention 内部每张卡算自己负责的 heads，最后 output projection 是行并行 + all-reduce 拼起来。</p>
+
+<div class="callout">
+  <span class="label">为什么这样切</span>
+  attention head 之间天然解耦（每个 head 算自己的 softmax），所以"按 head 切"和"按列切 QKV"是同一件事。<strong>num_attention_heads 必须能被 TP 整除</strong>。
+</div>
+
+<h2>7.4 通信量计算</h2>
+
+<p>每个 transformer block 的 TP 通信量：</p>
+
+<p>$$ C_\text{block} = 2 \cdot (B \cdot S \cdot H) \cdot \text{bytes} \quad (\text{2 个 all-reduce: attention + FFN}) $$</p>
+
+<p>$B$ batch, $S$ seq length, $H$ hidden size。Llama-70B 单层每张卡每步通信量约 $2 \cdot 4 \cdot 4096 \cdot 8192 \cdot 2\,\text{bytes} \approx 540$ MB（bf16）。整 80 层就是 43 GB/step。这就是<strong>为什么 TP 必须配 NVLink</strong>——PCIe 跨节点带宽不够，性能会塌方。</p>
+
+<h2>7.5 显存收益</h2>
+
+<p>设 TP 度 $T$，单个 transformer block 参数从 $P_\text{block}$ 降到 $P_\text{block}/T$。但要注意：</p>
+
+<ul>
+  <li><strong>embedding / norm 不切</strong>（除非开 SP）；</li>
+  <li>激活内存只在 attention/FFN 中部省 $1/T$，其他位置（如 LayerNorm 输入）仍然是完整的；</li>
+  <li>这就是为什么后来加了 <strong>Sequence Parallel</strong>（第 9 章），把 norm / dropout 的激活也切了。</li>
+</ul>
+
+<h2>7.6 关键源码地图</h2>
+
+<table>
+  <thead><tr><th style="width:280px">文件</th><th>角色</th></tr></thead>
+  <tbody>
+    <tr><td><code>megatron/core/tensor_parallel/layers.py</code></td>      <td><code>ColumnParallelLinear</code> 与 <code>RowParallelLinear</code> 主实现</td></tr>
+    <tr><td><code>megatron/core/tensor_parallel/mappings.py</code></td>    <td>核心通信原语：<code>copy_to_tensor_model_parallel_region</code>、<code>reduce_from_tensor_model_parallel_region</code>、<code>gather_from_tensor_model_parallel_region</code>、<code>scatter_to_tensor_model_parallel_region</code></td></tr>
+    <tr><td><code>megatron/core/tensor_parallel/cross_entropy.py</code></td><td>vocab parallel cross entropy（输出层也切 vocab）</td></tr>
+    <tr><td><code>megatron/core/tensor_parallel/random.py</code></td>      <td>跨卡同步随机种子（dropout 一致性）</td></tr>
+    <tr><td><code>megatron/core/tensor_parallel/data.py</code></td>        <td>跨 TP rank 的数据广播</td></tr>
+  </tbody>
+</table>
+
+<h2>7.7 mappings.py 里的 4 个通信原语</h2>
+
+<p>这是整个 TP 的"灵魂 4 函数"，每个都有自己的<strong>前向 / 反向定义</strong>，因为反向时通信方向反过来：</p>
+
+<table>
+  <thead><tr><th style="width:260px">函数</th><th>前向</th><th>反向</th></tr></thead>
+  <tbody>
+    <tr><td><code>copy_to_tp_region</code></td>           <td>恒等（identity）</td><td>all-reduce</td></tr>
+    <tr><td><code>reduce_from_tp_region</code></td>        <td>all-reduce</td><td>恒等</td></tr>
+    <tr><td><code>scatter_to_tp_region</code></td>         <td>scatter</td><td>all-gather</td></tr>
+    <tr><td><code>gather_from_tp_region</code></td>        <td>all-gather</td><td>scatter</td></tr>
+  </tbody>
+</table>
+
+<p>读 Megatron TP 源码的<strong>正确顺序</strong>：</p>
+<ol>
+  <li>先读 <code>mappings.py</code>，把 4 个原语吃透；</li>
+  <li>再读 <code>layers.py</code>，看 ColumnParallelLinear / RowParallelLinear 怎么调这 4 个；</li>
+  <li>最后看模型层（如 <code>megatron/core/models/gpt/gpt_layer_specs.py</code>），看怎么把 ColumnParallel / RowParallel 拼成 attention + FFN。</li>
+</ol>
+
+<h2>7.8 vocab parallel cross-entropy</h2>
+
+<p>输出层 logits 维度 = vocab_size，对 Llama-3 是 128K。完整 logits 矩阵在每张卡上是 $B \cdot S \cdot 128000 \cdot 4\,\text{bytes}$，很容易 OOM。Megatron 的招：</p>
+
+<ol>
+  <li>把 output embedding 沿 vocab 维切到不同 TP rank（每卡持有 $V/T$ 个 vocab）；</li>
+  <li>每卡只算<strong>自己负责那段 vocab 的 logits 与 loss</strong>；</li>
+  <li>用 <code>cross_entropy.py</code> 里特殊的 <code>VocabParallelCrossEntropy</code>，跨卡 max 找全局 max（数值稳定），跨卡 sum 找 exp sum，然后算 NLL。</li>
+</ol>
+
+<p>这一步把 output layer 的激活内存也降了 $T$ 倍。<strong>千亿模型 + 大词表必须开这个</strong>。Megatron 中默认就走这条路径。</p>
+
+<h2>7.9 dropout 一致性问题</h2>
+
+<p>TP 把 attention 切到 $T$ 张卡上，但每张卡都要做同样的 dropout —— 如果 mask 不一致，反向梯度就错。<code>tensor_parallel/random.py</code> 维护两套 RNG：</p>
+
+<ul>
+  <li><strong>data parallel RNG</strong>：所有 TP rank 内同步（用于 dataloader、不被切的位置）；</li>
+  <li><strong>model parallel RNG</strong>：每个 TP rank 不同（用于切了的位置上的独立 dropout）。</li>
+</ul>
+
+<p>这是 TP 实现里最容易踩坑的地方，新人改 dropout 行为时经常忘记切 RNG context。</p>
+
+<h2>7.10 调 TP 的经验法则</h2>
+
+<table>
+  <thead><tr><th style="width:200px">情况</th><th>TP 建议</th></tr></thead>
+  <tbody>
+    <tr><td>单机 8 卡</td>                 <td>TP=1（DP=8）或 TP=2</td></tr>
+    <tr><td>单机 8 卡 + 模型偏大</td>      <td>TP=4 或 TP=8</td></tr>
+    <tr><td>多节点</td>                    <td>TP 不要跨节点，TP $\leq$ 单节点 GPU 数</td></tr>
+    <tr><td>有 NVLink</td>                <td>TP=8 是甜点（NVLink 内带宽够）</td></tr>
+    <tr><td>无 NVLink（PCIe）</td>         <td>TP $\leq$ 2，超过性能塌方</td></tr>
+    <tr><td>MoE 模型</td>                  <td>TP=2 + EP 配合</td></tr>
+    <tr><td>num_heads = $h$</td>           <td>TP 必须能整除 $h$（或 num_query_groups）</td></tr>
+  </tbody>
+</table>
+
+<h2>7.11 与第三方框架的关系</h2>
+
+<table>
+  <thead><tr><th style="width:200px">框架</th><th>TP 实现来源</th></tr></thead>
+  <tbody>
+    <tr><td>Megatron-LM</td>          <td>自家</td></tr>
+    <tr><td>Megatron-Core</td>         <td>同上，抽出来给外部用</td></tr>
+    <tr><td>Megatron-DeepSpeed</td>    <td>用 Megatron 的 TP + DeepSpeed 的 ZeRO</td></tr>
+    <tr><td>NeMo</td>                  <td>Megatron-Core</td></tr>
+    <tr><td>ColossalAI</td>            <td>自家实现（思路相同）</td></tr>
+    <tr><td>TorchTitan</td>            <td>PyTorch DTensor 原生</td></tr>
+    <tr><td>verl</td>                  <td>训练时调 Megatron 或 FSDP；推理时 vLLM 自家 TP</td></tr>
+  </tbody>
+</table>
+
+<h2>7.12 源码定位：四个核心 TP 类</h2>
+
+<p>所有 TP 实现集中在 <code>megatron/core/tensor_parallel/layers.py</code>（54KB），打开它直奔以下四个类：</p>
+
+<table>
+  <thead><tr><th style="width:280px">类 / 函数</th><th>位置</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>_initialize_affine_weight_gpu</code></td>     <td><code>layers.py:136</code></td>  <td>weight 初始化：fan-in scaling + 跨 TP 一致性</td></tr>
+    <tr><td><code>VocabParallelEmbedding</code></td>             <td><code>layers.py:197</code></td>  <td>词表沿 vocab 维切；forward 后 all-reduce</td></tr>
+    <tr><td><code>ColumnParallelLinear</code></td>               <td><code>layers.py:770</code></td>  <td>沿列切（Y = XA, A 列切）；QKV / FFN.up / out_proj_input</td></tr>
+    <tr><td><code>RowParallelLinear</code></td>                  <td><code>layers.py:1134</code></td> <td>沿行切（Y = XA, A 行切）；FFN.down / attn.output</td></tr>
+  </tbody>
+</table>
+
+<p>四个原语在 <code>mappings.py</code>：<code>copy_to / gather_from / reduce_from / scatter_to_tensor_model_parallel_region</code>。配合 autograd 反向自动反演（copy 反 → reduce, gather 反 → scatter, reduce 反 → copy, scatter 反 → gather）。</p>
+
+<h2>7.13 MLA：Multi-head Latent Attention（DeepSeek 风格）</h2>
+
+<p>2025-Q3 加入。<code>megatron/core/transformer/multi_latent_attention.py:1437</code> 实现，<code>arguments.py:3150</code> 注册 CLI。要点：</p>
+
+<ul>
+  <li>把 K/V 投影通过低秩 latent <strong>压缩</strong>：先到小维度 <code>kv_lora_rank</code>，再恢复，相当于 QKV 上挂了 LoRA；</li>
+  <li>显存收益主要在 <strong>KV cache</strong>（推理）；训练时计算量略升；</li>
+  <li>CLI：<code>--multi-latent-attention --kv-lora-rank 512 --qk-nope-head-dim 128 --qk-rope-head-dim 64 --v-head-dim 128</code>；</li>
+  <li>与 GQA 不冲突，但常单选一个；</li>
+  <li>fused 算子在 <code>core/fusions/fused_mla_yarn_rope_apply.py</code>（含 YaRN RoPE 联合融合）。</li>
+</ul>
+
+<h2>7.14 TransformerLayer：TP 怎么进到一个 layer 里</h2>
+
+<p>看 <code>megatron/core/transformer/transformer_layer.py:291</code> 的 <code>TransformerLayer</code>：</p>
+
+<ul>
+  <li>继承 <code>GraphableMegatronModule + BaseTransformerLayer</code>（前者支持 CUDA Graph）；</li>
+  <li><code>__init__</code>（line 298）按 <code>TransformerLayerSubmodules</code>（line 232）这一 dataclass 组装：input_norm / self_attn / post_attn_norm / mlp / post_mlp_norm；</li>
+  <li>每个子组件可以替换成 TE 版本（<code>core/extensions/transformer_engine.py</code>）或 MCore 版本，<strong>spec 系统</strong>就是干这个；</li>
+  <li><code>forward</code>（line 733）按 "norm → attn → residual → norm → mlp → residual" 走，SP 在 norm 前自动 all-gather、之后 reduce-scatter。</li>
+</ul>
+
+<h2>7.15 这章你需要带走什么</h2>
+
+<ul>
+  <li>知道 TP 把 weight 矩阵沿列 / 行切到不同 GPU；</li>
+  <li>"Column → Row" 组合让 FFN / attention 只需一次 all-reduce；</li>
+  <li>num_heads 必须能被 TP 整除；</li>
+  <li><code>mappings.py</code> 的 4 个原语是 TP 的灵魂；</li>
+  <li>vocab parallel cross-entropy 处理大词表 OOM；</li>
+  <li>TP 不应该跨节点（NVLink-only）。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch06.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">数据流水线：indexed dataset 与 mmap</div>
+  </a>
+  <a class="next" href="ch08.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">流水线并行 PP 与 interleaved schedule</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

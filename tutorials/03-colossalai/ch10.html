@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 10 章 · 性能优化 · ColossalAI</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">ColossalAI</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：单卡到 8 卡</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念:Booster / Plugin / ShardFormer</a></li>
+      <li><a data-num="05" href="ch05.html">Gemini 异构显存</a></li>
+      <li><a data-num="06" href="ch06.html">HybridParallelPlugin</a></li>
+      <li><a data-num="07" href="ch07.html">ShardFormer 自动切模型</a></li>
+      <li><a data-num="08" href="ch08.html">实战:Colossal-LLaMA 中文增强</a></li>
+      <li><a data-num="09" href="ch09.html">实战:ColossalChat RLHF</a></li>
+      <li class="current"><a data-num="10" href="ch10.html">性能优化</a></li>
+      <li><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+      <li><a data-num="12" href="ch12.html">Checkpoint 与 HF 互转</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读与生态</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">ColossalAI</a>
+  <span class="sep">›</span>
+  第 10 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 10</div>
+  <h1>性能优化：fused kernel / chunked communication / grad ckpt</h1>
+  <div class="meta">
+    <span>📌 commit <code>4f9953be335e</code></span>
+    <span>把吞吐从 30% MFU 推到 55%+ 的工程开关一览</span>
+  </div>
+</div>
+
+<p class="lead">
+  跑通了不代表跑得快。本章把 ColossalAI 里影响吞吐的 8 个核心开关讲清楚，
+  让你能按需选用、知道每一项的代价。
+</p>
+
+<h2 class="section"><span class="secnum">10.1</span>性能基线：MFU 怎么算</h2>
+
+<p>MFU（Model FLOPs Utilization）：</p>
+
+<p>$$\text{MFU} = \frac{\text{实际 FLOPs/s}}{\text{硬件 peak FLOPs/s}} = \frac{6 \cdot N \cdot B \cdot T}{\text{step\_time} \cdot \text{TFLOPs\_peak}}$$</p>
+
+<p>其中 $N$ 是模型参数量、$B$ 是 batch tokens（bs × seqlen）、$T$ = 1 step。
+A100 80GB 的 bf16 peak ≈ 312 TFLOPS；H100 ≈ 989 TFLOPS。
+LLaMA-7B 训练在 A100 上 MFU &gt; 50% 算合格、&gt; 55% 优秀。</p>
+
+<h2 class="section"><span class="secnum">10.2</span>开关 1：Flash Attention</h2>
+
+<p>原版 attention 是 O(n²) 显存 + O(n²) 计算；Flash Attention 用 tiling 把显存降到 O(n)，速度也快 2-4 倍。</p>
+
+<pre><code>plugin = HybridParallelPlugin(
+    ...,
+    enable_flash_attention=True,   # ColossalAI 自动用 flash-attn-2 或 SDPA
+)</code></pre>
+
+<p>实现：<code>colossalai/shardformer/modeling/llama.py::llama_attention_forward</code> 会优先调 <code>flash_attn_func</code>。
+长序列收益最大（&gt;= 4K 时 1.8× 加速）。</p>
+
+<h2 class="section"><span class="secnum">10.3</span>开关 2：Fused LayerNorm / RMSNorm</h2>
+
+<p>原版 LayerNorm 在 PyTorch eager 模式下要发多个 kernel；apex 的 fused 版只发一个，速度快 2×。</p>
+
+<pre><code>plugin = HybridParallelPlugin(
+    ...,
+    enable_fused_normalization=True,
+)</code></pre>
+
+<p>实现：<code>colossalai/shardformer/layer/normalization.py::FusedRMSNorm</code> 直接调 apex C++ kernel。
+LLaMA 有 64 个 RMSNorm，开了这个开关 step 时间能减 5%-8%。</p>
+
+<h2 class="section"><span class="secnum">10.4</span>开关 3：Fused QKV 投影</h2>
+
+<p>原版 Attention 的 q_proj / k_proj / v_proj 是三个独立 Linear，发三个 GEMM kernel。Fused QKV 把它们合并成一次 GEMM。</p>
+
+<pre><code>plugin = HybridParallelPlugin(
+    ...,
+    enable_jit_fused=True,
+)</code></pre>
+
+<p>实现：<code>colossalai/shardformer/layer/qkv_fused_linear.py</code>。
+注意有些模型（特别是 GQA 的 K/V head 数和 Q 不一样）不能直接 fuse，需要手动指定。</p>
+
+<h2 class="section"><span class="secnum">10.5</span>开关 4：Gradient Checkpointing</h2>
+
+<p>用计算换显存：每个 transformer block 不保存 activation，反向时重算一遍。显存能减 60-80%，速度损失 20-30%。</p>
+
+<pre><code>from colossalai.shardformer.shard import ShardConfig, GradientCheckpointConfig
+
+gc_config = GradientCheckpointConfig(
+    gradient_checkpointing_ratio=0.5,    # 一半的 layer 开 ckpt
+    # 或 num_ckpt_layers_per_stage=[2, 4, 4, 2]  显式指定
+)
+
+plugin = HybridParallelPlugin(
+    ...,
+    gradient_checkpoint_config=gc_config,
+)</code></pre>
+
+<p>关键参数 <code>gradient_checkpointing_ratio</code>：</p>
+<ul>
+  <li>0.0 = 不开 ckpt（最快但最费显存）；</li>
+  <li>0.5 = 开一半（推荐起点）；</li>
+  <li>1.0 = 全开（最省显存但慢）。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">10.6</span>开关 5：Chunked Sequence All-Reduce</h2>
+
+<p>开 TP 后每层 attention/MLP 都有 all-reduce，short seq 时通信比 = 计算/通信 太低（小通信 latency 主导）。
+解决办法：把 sequence 切 chunk，依次执行 + overlap 通信和计算。</p>
+
+<pre><code># 在 enable_sequence_parallelism + split_gather 模式下自动启用
+plugin = HybridParallelPlugin(
+    ...,
+    enable_sequence_parallelism=True,
+    sequence_parallelism_mode="split_gather",
+)</code></pre>
+
+<h2 class="section"><span class="secnum">10.7</span>开关 6：BF16 / FP8</h2>
+
+<p>bf16 在 A100/H100 上 throughput 是 fp32 的 2×，比 fp16 数值范围更稳定（不会溢出）。
+ColossalAI 全面支持 bf16；fp8 在 ShardFormer 里部分支持（<code>FP8Linear</code>），需要 H100。</p>
+
+<pre><code># bf16（推荐）
+plugin = HybridParallelPlugin(precision="bf16")
+
+# fp8（实验性，H100 only）
+plugin = HybridParallelPlugin(precision="fp8")</code></pre>
+
+<h2 class="section"><span class="secnum">10.8</span>开关 7：Zero-Bubble Pipeline</h2>
+
+<p>1F1B 调度下的气泡比 $(p-1)/m$，pp=4、micro_batch=8 时 ~37.5% 时间是空泡。
+Zero-Bubble pipeline（2024 论文）把 backward 拆成 B_x 和 B_w 两步，能把气泡降到接近 0。</p>
+
+<pre><code>plugin = HybridParallelPlugin(
+    pp_size=4,
+    pp_style="zbv",        # zero-bubble v-shape
+    num_model_chunks=2,
+    num_microbatches=8,
+)</code></pre>
+
+<p>实现在 <code>colossalai/pipeline/schedule/zero_bubble_pp.py</code>，需要配 <code>colossalai/pipeline/weight_grad_store.py</code> 缓存 weight gradient。</p>
+
+<h2 class="section"><span class="secnum">10.9</span>开关 8：Async Gradient All-Reduce</h2>
+
+<p>DP 之间的梯度 all-reduce 默认在 backward 完后做。打开 async 后，backward 进行中就开始 all-reduce 已完成的层，通信和计算 overlap。</p>
+
+<pre><code>plugin = HybridParallelPlugin(
+    ...,
+    overlap_p2p=True,           # PP 的 p2p 也 overlap
+)
+
+# Gemini 路径
+plugin = GeminiPlugin(
+    ...,
+    enable_async_reduce=True,
+)</code></pre>
+
+<h2 class="section"><span class="secnum">10.10</span>性能调优清单</h2>
+
+<p>按这个顺序检查，能命中 90% 的性能问题：</p>
+
+<table>
+  <thead><tr><th style="width:40px">#</th><th>检查项</th><th>影响</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td>bf16 / fp16 是否启用</td>                          <td>+50–100% 吞吐</td></tr>
+    <tr><td>2</td><td>flash_attention 是否启用</td>                       <td>+30–80%（长序列）</td></tr>
+    <tr><td>3</td><td>fused norm 是否启用</td>                            <td>+5–10%</td></tr>
+    <tr><td>4</td><td>TP size 是否过大（&gt; 8）</td>                       <td>通信瓶颈</td></tr>
+    <tr><td>5</td><td>是否在显存够时还开了 Gemini</td>                     <td>用 HybridParallel 更快</td></tr>
+    <tr><td>6</td><td>micro_batch 数 vs PP stage 数比例</td>              <td>气泡比</td></tr>
+    <tr><td>7</td><td>gradient checkpoint ratio 是否过高</td>             <td>显存够就关掉</td></tr>
+    <tr><td>8</td><td>data loader 是否成为瓶颈</td>                       <td>看 GPU SM 利用率</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">10.11</span>profile：用 PyTorch Profiler</h2>
+
+<pre><code>from torch.profiler import profile, ProfilerActivity, schedule, tensorboard_trace_handler
+
+with profile(
+    activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+    schedule=schedule(wait=1, warmup=2, active=3, repeat=1),
+    on_trace_ready=tensorboard_trace_handler("./tb_log"),
+) as prof:
+    for i, batch in enumerate(dl):
+        loss = model(**batch).loss
+        booster.backward(loss, optimizer)
+        optimizer.step()
+        prof.step()
+        if i &gt;= 6: break
+
+# 在另一终端 tensorboard --logdir tb_log</code></pre>
+
+<p>看 timeline，重点观察：</p>
+<ul>
+  <li>kernel 之间是否有大量 gap（kernel launch overhead → 用 CUDA graph 或 torch.compile）；</li>
+  <li>NCCL kernel 占比超过 30% → 通信瓶颈；</li>
+  <li>activation recomputation 在 backward 占比超过 25% → ckpt ratio 调小。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">10.12</span>这章你需要带走的</h2>
+
+<ul>
+  <li>性能优化在 ColossalAI 里是<strong>一堆布尔开关 + 调几个比例</strong>，没有玄学；</li>
+  <li>新项目 default 三连：bf16 + flash_attention + fused_normalization；</li>
+  <li>显存紧再开 gradient_checkpointing，ratio 从 0.5 起步；</li>
+  <li>PP 多 stage 时优先试 <code>zbv</code> schedule 降气泡；</li>
+  <li>Gemini 路径单独有 <code>enable_async_reduce</code>，开了通信和计算 overlap；</li>
+  <li>调优顺序：bf16 → flash_attn → fused → 评估 MFU → 看 profile → 针对性调。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch09.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">ColossalChat RLHF</div>
+  </a>
+  <a class="next" href="ch11.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">调试与常见错误</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

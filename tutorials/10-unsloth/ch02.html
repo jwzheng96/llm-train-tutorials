@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 2 章 · 安装与硬件支持矩阵 · Unsloth</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Unsloth</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li class="current"><a data-num="02" href="ch02.html">安装与硬件支持矩阵</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：Colab 跑 Llama-3 8B</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：FastLanguageModel 与 patcher</a></li>
+      <li><a data-num="05" href="ch05.html">加速原理：Triton kernel 与 fused LoRA</a></li>
+      <li><a data-num="06" href="ch06.html">显存优化</a></li>
+      <li><a data-num="07" href="ch07.html">长上下文</a></li>
+      <li><a data-num="08" href="ch08.html">与 TRL / LLaMA-Factory 集成</a></li>
+      <li><a data-num="09" href="ch09.html">多 GPU：Unsloth Pro / 社区方案</a></li>
+      <li><a data-num="10" href="ch10.html">实战：4090 训中文对话模型</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误</a></li>
+      <li><a data-num="12" href="ch12.html">模型导出与 GGUF</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：Triton kernel</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">Unsloth</a>
+  <span class="sep">›</span>
+  第 2 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 02</div>
+  <h1>安装与硬件支持矩阵</h1>
+  <div class="meta">
+    <span>📌 commit <code>1cf145c070ea</code></span>
+    <span>install.sh + 硬件兼容</span>
+  </div>
+</div>
+
+<p class="lead">
+  Unsloth 的核心优势是手写 Triton kernel 加速，这意味着对 GPU 硬件 / CUDA / PyTorch / Triton 版本要求非常具体。
+  本章给你一份"哪些 GPU 能用、用哪条命令装"的全套指南。
+</p>
+
+<h2 class="section"><span class="secnum">2.1</span>支持的 GPU 矩阵</h2>
+
+<p>Unsloth 通过手写 Triton kernel 提速，<strong>不是所有 GPU 都支持</strong>。看 <code>unsloth/_gpu_init.py</code> 检测逻辑：</p>
+
+<table>
+  <thead>
+    <tr><th>GPU 系</th><th>架构</th><th>支持</th><th>说明</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>H100 / H200</td>          <td>Hopper SM90</td>     <td>✅ 一等公民</td>     <td>fp8 + 所有 fused kernel</td></tr>
+    <tr><td>A100 / A800 / A30</td>    <td>Ampere SM80</td>     <td>✅</td>             <td>bf16 + 全部 fused kernel</td></tr>
+    <tr><td>4090 / 3090 / RTX A6000</td><td>Ampere/Ada SM86/89</td><td>✅ 主力消费卡</td><td>bf16 优化好；Unsloth 营销主战场</td></tr>
+    <tr><td>L40 / L4</td>             <td>Ada SM89</td>        <td>✅</td>             <td>—</td></tr>
+    <tr><td>V100</td>                 <td>Volta SM70</td>       <td>⚠️ 部分支持</td>     <td>仅 fp16（无 bf16）；Triton kernel 兼容性差</td></tr>
+    <tr><td>T4</td>                   <td>Turing SM75</td>     <td>⚠️ Colab 免费档</td><td>必须 fp16；速度比 4090 慢但勉强能跑</td></tr>
+    <tr><td>P100 / K80</td>           <td>Pascal / Kepler</td>   <td>❌</td>             <td>太旧不支持</td></tr>
+    <tr><td>AMD GPU</td>              <td>ROCm</td>             <td>❌</td>             <td>Unsloth 是 NVIDIA-only（截至 v2026.5）</td></tr>
+    <tr><td>Apple Silicon (M 系)</td> <td>MLX</td>              <td>✅ 实验性</td>     <td>v2026 新加 MLX 后端；走 unsloth-zoo</td></tr>
+  </tbody>
+</table>
+
+<div class="callout warn">
+  <span class="label">注意</span>
+  Unsloth 开源版只支持<strong>单 GPU</strong>。多 GPU 训练要付费的 Unsloth Pro 或社区 patch（第 9 章详讲）。
+</div>
+
+<h2 class="section"><span class="secnum">2.2</span>三条安装路线</h2>
+
+<h3>路线 A：官方 install.sh / install.ps1（推荐）</h3>
+
+<p>仓库自带 <code>install.sh</code>（macOS / Linux）和 <code>install.ps1</code>（Windows），是<strong>当前 v2026 后的标准入口</strong>：</p>
+
+<pre><code># macOS / Linux / WSL
+curl -fsSL https://unsloth.ai/install.sh | sh
+
+# Windows PowerShell
+irm https://unsloth.ai/install.ps1 | iex</code></pre>
+
+<p>它会做这些事：</p>
+
+<ol>
+  <li>检测 OS / Python / CUDA 版本；</li>
+  <li>建一个独立的 <code>~/.unsloth/</code> 目录；</li>
+  <li>装 PyTorch（按 CUDA 选 wheel）；</li>
+  <li>装 Triton（CUDA 上是 <code>triton</code>，Windows 是 <code>triton-windows</code>）；</li>
+  <li>装 <code>unsloth</code> + <code>unsloth-zoo</code>（依赖库）；</li>
+  <li>安装 Unsloth Studio（可选 GUI）；</li>
+  <li>建 <code>unsloth</code> CLI shim。</li>
+</ol>
+
+<p>常用 flag：</p>
+
+<pre><code>--local           # 用当前目录的源码装（开发者用）
+--no-torch        # 跳过 PyTorch（仅装 GGUF inference 部分）
+--python 3.12     # 强制 Python 版本</code></pre>
+
+<h3>路线 B：纯 pip 安装</h3>
+
+<p>不想用 install.sh，直接 pip：</p>
+
+<pre><code># 先装好 PyTorch（按 CUDA 12.x 选）
+pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cu126
+
+# 装 Triton
+pip install triton             # Linux / WSL
+# 或 Windows:
+pip install triton-windows
+
+# 装 Unsloth
+pip install unsloth
+
+# 可选：装最新版（commit 级）
+pip install --upgrade --force-reinstall --no-cache-dir \
+  "unsloth[colab-new] @ git+https://github.com/unslothai/unsloth.git"</code></pre>
+
+<h3>路线 C：从本地 repo 装</h3>
+
+<pre><code>cd /Users/zjw/Documents/LLM/train/repos/unsloth
+pip install -e .</code></pre>
+
+<h2 class="section"><span class="secnum">2.3</span>关键依赖版本</h2>
+
+<table>
+  <thead><tr><th>组件</th><th>推荐版本</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td>PyTorch</td>           <td>2.4 / 2.5 / 2.6 / 2.7</td>   <td>选最近的稳定版</td></tr>
+    <tr><td>CUDA</td>               <td>12.1 / 12.4 / 12.6 / 12.8</td><td>必须和 PyTorch wheel 匹配</td></tr>
+    <tr><td>Triton</td>             <td>3.0+</td>                     <td>Unsloth kernel 的命脉，<strong>不要降级</strong></td></tr>
+    <tr><td>Python</td>             <td>3.10 / 3.11 / 3.12</td>      <td>3.13 部分依赖未跟上</td></tr>
+    <tr><td>flash-attn</td>         <td>2.7+（可选）</td>             <td>装上有额外加速</td></tr>
+    <tr><td>bitsandbytes</td>       <td>0.43+</td>                    <td>4bit 量化必需</td></tr>
+    <tr><td>transformers</td>       <td>跟着 Unsloth 自己 pin</td>      <td>Unsloth 经常因 transformers 升级而 break</td></tr>
+    <tr><td>trl</td>                 <td>跟着 Unsloth 自己 pin</td>      <td>同上</td></tr>
+    <tr><td>peft</td>                <td>跟着 Unsloth 自己 pin</td>      <td>LoRA 算法本体</td></tr>
+    <tr><td>unsloth-zoo</td>        <td>≥ 2026.5.4</td>               <td>Unsloth 的支撑库</td></tr>
+  </tbody>
+</table>
+
+<div class="callout">
+  <span class="label">关于版本"为什么 pin"</span>
+  Unsloth 通过 monkey-patch HuggingFace 模型（见第 4 章），<strong>对 transformers 版本极敏感</strong>。
+  每次 transformers 升级都可能让 patch 失效。Unsloth 团队会发版跟上，但有<strong>滞后</strong>，
+  所以最佳实践是用 Unsloth 推荐的版本组合，不要手动升 transformers。
+</div>
+
+<h2 class="section"><span class="secnum">2.4</span>验证安装</h2>
+
+<pre><code># 1. import 不报错
+python -c "import unsloth; print(unsloth.__version__)"
+
+# 2. CUDA + Triton 都识别
+python -c "
+import torch, triton
+print('PyTorch:', torch.__version__, 'CUDA:', torch.version.cuda)
+print('Triton:', triton.__version__)
+print('GPU:', torch.cuda.get_device_name(0))
+"
+
+# 3. 跑一个最小的 FastLanguageModel
+python -c "
+from unsloth import FastLanguageModel
+model, tokenizer = FastLanguageModel.from_pretrained(
+    'unsloth/Llama-3.2-1B',
+    max_seq_length=2048,
+    load_in_4bit=True,
+)
+print('Model OK')
+"</code></pre>
+
+<p>第 3 条会下载一个 1B 模型（约 800 MB），是验证 Triton kernel 能用的"金标准"。</p>
+
+<h2 class="section"><span class="secnum">2.5</span>显存矩阵（典型微调）</h2>
+
+<table>
+  <thead>
+    <tr><th>模型</th><th>纯 LoRA bf16</th><th>+ Unsloth</th><th>QLoRA 4bit</th><th>+ Unsloth</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Llama-3.2-1B</td>          <td>5 GB</td>         <td>3 GB</td>    <td>2 GB</td>     <td>1.5 GB</td></tr>
+    <tr><td>Llama-3-8B</td>            <td>20 GB</td>        <td>14 GB</td>   <td>10 GB</td>    <td>7 GB</td></tr>
+    <tr><td>Llama-3-70B</td>           <td>200 GB</td>       <td>140 GB</td>  <td>48 GB</td>    <td>34 GB</td></tr>
+    <tr><td>Qwen3-4B</td>               <td>12 GB</td>        <td>8 GB</td>    <td>5 GB</td>     <td>3.5 GB</td></tr>
+    <tr><td>Qwen3-32B</td>              <td>80 GB</td>        <td>56 GB</td>   <td>22 GB</td>    <td>16 GB</td></tr>
+    <tr><td>Mistral-7B</td>              <td>18 GB</td>        <td>13 GB</td>   <td>8 GB</td>     <td>6 GB</td></tr>
+    <tr><td>Gemma-3-9B</td>              <td>22 GB</td>        <td>15 GB</td>   <td>11 GB</td>    <td>7.5 GB</td></tr>
+  </tbody>
+</table>
+
+<p>对照"4090 24 GB"这条硬件线，<strong>QLoRA + Unsloth</strong> 让你能训到 70B（极限），常规训 8B-13B 完全宽松。</p>
+
+<h2 class="section"><span class="secnum">2.6</span>Colab / Kaggle 免费档</h2>
+
+<p>Unsloth 大量营销做在<strong>免费 GPU 上微调大模型</strong>这件事上。官方维护了 50+ 个 Colab notebook：</p>
+
+<table>
+  <thead><tr><th>平台</th><th>GPU</th><th>能跑</th></tr></thead>
+  <tbody>
+    <tr><td>Colab 免费</td>      <td>T4 16 GB</td>     <td>Llama-3-8B QLoRA SFT</td></tr>
+    <tr><td>Colab Pro</td>        <td>A100 40 GB</td>   <td>Llama-3-13B / Qwen3-14B QLoRA</td></tr>
+    <tr><td>Kaggle</td>           <td>P100 / T4 ×2</td><td>同 Colab 免费</td></tr>
+    <tr><td>RunPod A100</td>      <td>A100 80 GB</td>  <td>Llama-3-70B QLoRA</td></tr>
+  </tbody>
+</table>
+
+<h3>Colab notebook 入口</h3>
+
+<p>仓库 <code>tests/notebooks/</code> 下有大量参考 notebook，对应每个模型 + 每种训练算法：</p>
+
+<pre><code>tests/notebooks/
+  ├── Llama3_(8B)-Alpaca.ipynb              # 经典 SFT
+  ├── Llama3_(8B)-ORPO.ipynb                # 偏好对齐
+  ├── Llama3_(8B)-Inference.ipynb           # 推理
+  ├── Qwen3_(8B)-GRPO.ipynb                 # GRPO RL
+  ├── Gemma-3_(9B)-Vision.ipynb             # 多模态
+  ├── ...</code></pre>
+
+<p>Colab 直接打开（仓库 README 列了 URL），运行环境 install + 数据预处理 + 训练全包，<strong>不要去自己 pip install</strong>。</p>
+
+<h2 class="section"><span class="secnum">2.7</span>常见安装错误</h2>
+
+<table>
+  <thead>
+    <tr><th style="width:300px">现象</th><th>原因</th><th>修复</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>ImportError: cannot import name 'XXX' from 'transformers'</code></td>
+      <td>transformers 升级后破坏 Unsloth patch</td>
+      <td>用 Unsloth 推荐的 transformers 版本；或升 Unsloth 到匹配版</td>
+    </tr>
+    <tr>
+      <td><code>RuntimeError: Triton requires CUDA &gt; 12.x</code></td>
+      <td>CUDA 太旧</td>
+      <td>升级 CUDA 至少 12.1</td>
+    </tr>
+    <tr>
+      <td><code>bitsandbytes: GPU not detected</code></td>
+      <td>bitsandbytes 装的是 CPU-only 版</td>
+      <td><code>pip install -U bitsandbytes</code>；Windows 用 jllllll 预编译 whl</td>
+    </tr>
+    <tr>
+      <td>Windows 上 Triton 装不上</td>
+      <td>没装 <code>triton-windows</code></td>
+      <td><code>pip install triton-windows</code>（不是 <code>triton</code>）</td>
+    </tr>
+    <tr>
+      <td>flash-attn 编译失败</td>
+      <td>未限制并行编译</td>
+      <td><code>MAX_JOBS=4 pip install flash-attn --no-build-isolation</code>；或不装 flash-attn，Unsloth 默认走 fa2 fallback</td>
+    </tr>
+    <tr>
+      <td>跑训练时报 Triton kernel 错误</td>
+      <td>Triton 版本和 Unsloth 不匹配</td>
+      <td>降到 Triton 3.0.0 试</td>
+    </tr>
+    <tr>
+      <td>多卡训练 Unsloth 不工作</td>
+      <td>开源版只支持单 GPU</td>
+      <td>看第 9 章，社区有 patch</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">2.8</span>装完后第一件事</h2>
+
+<p>跑 <code>tests/notebooks/Llama3_(8B)-Alpaca.ipynb</code> 第一个 cell，确认能下模型 + Triton 能 compile：</p>
+
+<pre><code>from unsloth import FastLanguageModel
+import torch
+
+max_seq_length = 2048
+dtype = None  # 自动选 bf16 / fp16
+load_in_4bit = True
+
+model, tokenizer = FastLanguageModel.from_pretrained(
+    model_name = "unsloth/llama-3-8b-bnb-4bit",
+    max_seq_length = max_seq_length,
+    dtype = dtype,
+    load_in_4bit = load_in_4bit,
+)
+print("Unsloth setup OK!")</code></pre>
+
+<p>如果这一段能跑 30 秒内打印 "Unsloth setup OK!"，整套环境就 ready 了。</p>
+
+<h2 class="section"><span class="secnum">2.9</span>这章带走的</h2>
+
+<ul>
+  <li>Unsloth 是<strong>NVIDIA-only + 单 GPU</strong>（多 GPU 要 Pro 或社区 patch）；</li>
+  <li>消费卡（4090 / 3090）是营销主战场，Ampere+ 都能用；</li>
+  <li>装法首选 <code>curl install.sh</code>；纯 pip 也行但要先装好 PyTorch + Triton；</li>
+  <li><strong>不要手动升级 transformers</strong>，跟着 Unsloth pin 走；</li>
+  <li>跑通 <code>FastLanguageModel.from_pretrained</code> = 环境 ready；</li>
+  <li>免费档（Colab T4）能训 Llama-3-8B QLoRA，是 Unsloth 的"看家戏"。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch01.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">项目背景与定位</div>
+  </a>
+  <a class="next" href="ch03.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">快速上手：Colab 跑 Llama-3 8B</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 1 章 · 项目背景与定位 · XTuner</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">XTuner</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+    <li class="current"><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手：XTuner CLI</a></li>
+    <li><a data-num="04" href="ch04.html">MMEngine Runner</a></li>
+    <li><a data-num="05" href="ch05.html">配置文件结构</a></li>
+    <li><a data-num="06" href="ch06.html">数据集与内置格式</a></li>
+    <li><a data-num="07" href="ch07.html">训练算法</a></li>
+    <li><a data-num="08" href="ch08.html">LoRA / QLoRA / 全参</a></li>
+    <li><a data-num="09" href="ch09.html">DeepSpeed 与 sequence parallel</a></li>
+    <li><a data-num="10" href="ch10.html">多模态 InternVL</a></li>
+    <li><a data-num="11" href="ch11.html">常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">导出与 LMDeploy 部署</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">XTuner</a>
+  <span class="sep">›</span>
+  第 1 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 01</div>
+  <h1>项目背景与定位</h1>
+  <div class="meta"><span>📌 本章基于 InternLM/xtuner · commit 964f70e2da61 （2026-05-26）。</span></div>
+</div>
+
+<h2>1.1 一句话定位</h2>
+<p>XTuner 是上海人工智能实验室（OpenMMLab / InternLM 团队）开源的、<strong>主打"消费级 GPU 高效微调"的大模型微调框架</strong>。它建立在 MMEngine（OpenMMLab 的通用训练引擎）之上，配合 DeepSpeed / FlashAttention，号称能"用 8 GB 显存微调 7B 模型、24 GB 微调 70B 模型"。</p>
+<p>XTuner 是 InternLM 模型家族的官方训练工具，对 InternLM2.5 / InternVL 等模型支持深度更高。同时也支持 Llama、Qwen、Mistral 等主流模型。</p>
+
+<h2>1.2 为什么会有 XTuner</h2>
+<p>上海 AI Lab 在 2023 年发布 InternLM，需要一份配套的微调工具。当时面对的诉求和 LLaMA-Factory 类似，但侧重不同：</p>
+<ul>
+  <li><strong>OpenMMLab 体系积淀</strong>：MMDetection / MMSegmentation / MMPose 等项目已经把 MMEngine 用得很熟；</li>
+  <li><strong>InternLM 系深度集成</strong>：需要一份对 InternLM 一等公民待遇的微调代码；</li>
+  <li><strong>消费级 GPU 优化</strong>：把"在 4090 单卡上能跑多大模型"的极限做到尽可能高，配合 sequence parallel 与 FlashAttention；</li>
+  <li><strong>打通多模态</strong>：InternVL 出来后，XTuner 也要能微调视觉模型。</li>
+</ul>
+
+<h2>1.3 它和 LLaMA-Factory / ms-swift 的对比</h2>
+
+<table>
+  <thead><tr><th style="width:130px">维度</th><th>XTuner</th><th>LLaMA-Factory</th><th>ms-swift</th></tr></thead>
+  <tbody>
+    <tr><td>维护方</td>      <td>上海 AI Lab</td>            <td>个人 + 社区</td>     <td>阿里魔搭官方</td></tr>
+    <tr><td>旗舰模型</td>    <td>InternLM / InternVL</td>    <td>中立</td>           <td>Qwen</td></tr>
+    <tr><td>配置风格</td>    <td>MMEngine Python config</td> <td>YAML / argparse / WebUI</td><td>argparse CLI</td></tr>
+    <tr><td>WebUI</td>       <td>较弱</td>                    <td>强</td>             <td>中等</td></tr>
+    <tr><td>多模态</td>      <td>强（InternVL）</td>          <td>强</td>             <td>强</td></tr>
+    <tr><td>上下文长度</td>  <td>sequence parallel 加持，长上下文好</td><td>一般</td>   <td>一般</td></tr>
+    <tr><td>部署生态</td>    <td>配套 LMDeploy</td>           <td>多种</td>           <td>阿里云生态</td></tr>
+  </tbody>
+</table>
+
+<h2>1.4 设计哲学：MMEngine 生态 + 长上下文优化</h2>
+<ul>
+  <li><strong>配置即 Python</strong>：<code>config.py</code> 是真正的 Python 文件，类似 MMDetection 的写法。优点是可以 import / 继承 / 函数调用；缺点是学习曲线比 YAML 陡。</li>
+  <li><strong>Runner 模式</strong>：训练循环不是写在用户脚本里，而是由 MMEngine 的 <code>Runner</code> 接管，用户提供 model、dataloader、optimizer 三要素。</li>
+  <li><strong>Sequence Parallel 是亮点</strong>：XTuner 提供了相对易用的 sequence parallel 实现（沿 sequence 维度切，配合 FlashAttention），让长上下文训练（32K / 128K）变得可行。</li>
+  <li><strong>配套 LMDeploy 部署</strong>：训练后无缝衔接 LMDeploy 推理引擎（同样上海 AI Lab 出品）。</li>
+</ul>
+
+<h2>1.5 它适合用来做什么、不适合做什么</h2>
+
+<table>
+  <thead><tr><th style="width:90px">判断</th><th>典型场景</th></tr></thead>
+  <tbody>
+    <tr><td><strong>✅ 适合</strong></td><td>微调 InternLM / InternVL / 书生·浦语 系列模型</td></tr>
+    <tr><td></td><td>想在 24 GB 单卡 / 8 卡服务器上跑长上下文训练</td></tr>
+    <tr><td></td><td>已经用 OpenMMLab 体系，熟悉 MMEngine 配置</td></tr>
+    <tr><td></td><td>需要 SFT + DPO + 增量预训练这种"研究风"组合</td></tr>
+    <tr><td><strong>❌ 不适合</strong></td><td>完全没用过 OpenMMLab，希望 GUI 一键启动 —— LLaMA-Factory 更合适</td></tr>
+    <tr><td></td><td>千亿模型预训练</td></tr>
+    <tr><td></td><td>想要极简单机依赖、不要 MMEngine 等中间层</td></tr>
+  </tbody>
+</table>
+
+<h2>1.6 本书将怎么带你走完这趟旅程</h2>
+<ul>
+  <li><strong>第 2-3 章</strong>装好 XTuner，跑通官方 demo；</li>
+  <li><strong>第 4 章</strong>讲清楚 MMEngine Runner 与 XTuner 之间的边界；</li>
+  <li><strong>第 5-6 章</strong>配置文件结构、数据集格式；</li>
+  <li><strong>第 7-8 章</strong>SFT / DPO / 增量预训练 + LoRA / QLoRA / 全参；</li>
+  <li><strong>第 9 章</strong>DeepSpeed 与 sequence parallel 怎么配；</li>
+  <li><strong>第 10 章</strong>多模态 InternVL 微调；</li>
+  <li><strong>第 11-12 章</strong>踩坑、模型导出与 LMDeploy 部署；</li>
+  <li><strong>第 13 章</strong>源码导读。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="index.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">本书目录</div>
+  </a>
+  <span></span>
+</div>
+</main>
+</div>
+</body>
+</html>

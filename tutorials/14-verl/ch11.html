@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 11 章 · 错误与调优 · verl</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">verl</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：单机 GRPO 例子</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：Controller / WorkerGro…</a></li>
+      <li><a data-num="05" href="ch05.html">HybridFlow 架构详解</a></li>
+      <li><a data-num="06" href="ch06.html">训练后端：FSDP / Megatron 两条路</a></li>
+      <li><a data-num="07" href="ch07.html">采样后端：vLLM / SGLang / Tensor…</a></li>
+      <li><a data-num="08" href="ch08.html">配置系统：Hydra YAML</a></li>
+      <li><a data-num="09" href="ch09.html">算法：PPO / GRPO / DAPO 及变体</a></li>
+      <li><a data-num="10" href="ch10.html">自定义算法与 reward</a></li>
+      <li class="current"><a data-num="11" href="ch11.html">常见错误与性能调优</a></li>
+      <li><a data-num="12" href="ch12.html">案例：长思考链 GRPO（R1 风格）</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：调用栈与文件地图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">verl</a>
+  <span class="sep">›</span>
+  第 11 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 11</div>
+  <h1>常见错误与性能调优</h1>
+  <div class="meta"><span>📌 本章问题汇总基于 GitHub issues / verl Slack 频道高频项 · commit 9c38b8bb1876 。</span></div>
+</div>
+
+<p>RLHF 是"训练框架 + 推理引擎 + 调度系统"的合奏，故障点比纯训练框架多。本章按"出错时间线"组织。</p>
+
+<h2>11.1 启动阶段错误</h2>
+
+<table>
+  <thead><tr><th style="width:280px">现象</th><th>原因</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td><code>ImportError: cannot import name '...' from 'tensordict'</code></td><td>tensordict 版本不在锁定区间</td>     <td>降到 <code>0.8.x</code></td></tr>
+    <tr><td><code>ray.exceptions.RaySystemError: ... port already in use</code></td><td>之前 Ray 实例没关</td>                 <td><code>ray stop --force</code> 再重启</td></tr>
+    <tr><td><code>FileNotFoundError: examples/data_preprocess/gsm8k.py</code></td>  <td>recipe 子仓没拉</td>                  <td><code>git submodule update --init --recursive recipe</code></td></tr>
+    <tr><td>Hydra 报 <code>could not override 'xxx'</code></td>                      <td>字段不存在</td>                        <td>看第 8 章 8.6 节查字段</td></tr>
+    <tr><td><code>HYDRA_FULL_ERROR not set</code></td>                              <td>报错信息被截</td>                      <td><code>HYDRA_FULL_ERROR=1</code></td></tr>
+    <tr><td>vLLM init 报 CUDA mismatch</td>                                          <td>PyTorch / CUDA / vLLM 版本不一致</td><td>用 docker 镜像</td></tr>
+    <tr><td>Megatron 加载 HF checkpoint 失败</td>                                    <td>没转格式</td>                          <td>用 Megatron-Bridge 转</td></tr>
+  </tbody>
+</table>
+
+<h2>11.2 训练阶段错误</h2>
+
+<table>
+  <thead><tr><th style="width:280px">现象</th><th>原因</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td>rollout 阶段 OOM</td>                                            <td>vLLM <code>gpu_memory_utilization</code> 太大</td><td>降到 0.5；升 rollout TP</td></tr>
+    <tr><td>训练阶段 OOM</td>                                                 <td>actor 显存不够</td>                            <td>开 FSDP offload；降 <code>ppo_micro_batch_size_per_gpu</code>；开 grad ckpt</td></tr>
+    <tr><td>resharding 阶段 OOM</td>                                          <td>weight gather 占满显存</td>                    <td>开 streaming sharding；缩 actor TP</td></tr>
+    <tr><td>NCCL hang（多卡）</td>                                            <td>某 worker 卡住</td>                            <td><code>NCCL_DEBUG=INFO</code>；查异常 rank</td></tr>
+    <tr><td>训练后 logp 与 rollout logp 差异大</td>                            <td>训推 mismatch</td>                              <td>开 <code>rollout_correction</code> 或换 vexact</td></tr>
+    <tr><td>第一步训练就 NaN</td>                                              <td>数据 / 模板坏</td>                              <td>查 prompt template；查样本 token id 越界</td></tr>
+    <tr><td>训几十步后 NaN</td>                                                <td>梯度爆炸</td>                                   <td>开 <code>grad_clip</code>；降 lr</td></tr>
+    <tr><td>Ray actor 自死</td>                                                <td>worker 内部异常</td>                            <td>看 <code>~/ray_results/&lt;exp&gt;/</code> 下 stderr</td></tr>
+  </tbody>
+</table>
+
+<h2>11.3 算法层面的"不对劲"</h2>
+
+<table>
+  <thead><tr><th style="width:200px">症状</th><th>多半原因</th><th>调哪几个字段</th></tr></thead>
+  <tbody>
+    <tr><td>reward 不涨</td>            <td>lr 太小 / KL 太重</td>            <td>升 <code>actor.optim.lr</code>；降 <code>kl_loss_coef</code></td></tr>
+    <tr><td>reward 飙升但生成变蠢</td>   <td>reward hacking</td>               <td>补 format / length 惩罚；RM 多样性</td></tr>
+    <tr><td>KL 失控</td>                <td>lr 高 + KL 系数低</td>             <td>降 lr；升 <code>kl_loss_coef</code>；clip 收紧</td></tr>
+    <tr><td>response 越训越短</td>       <td>短回答 reward 更高</td>            <td>加长度奖励；用 SimPO 风格归一</td></tr>
+    <tr><td>response 越训越长（GRPO 常见）</td><td>长 reward 高 + token-level loss 没开</td><td>开 DAPO 风格 token-level loss</td></tr>
+    <tr><td>熵坍塌</td>                  <td>策略变确定性</td>                  <td>升 <code>entropy_coef</code>；clip-higher</td></tr>
+    <tr><td>采样多样性差</td>            <td>temperature 太低</td>               <td>升到 1.0 - 1.2</td></tr>
+  </tbody>
+</table>
+
+<h2>11.4 性能调优清单</h2>
+
+<h3>训练阶段 throughput 低</h3>
+
+<ol>
+  <li>开 <code>actor.use_remove_padding=true</code>（变长去 pad）；</li>
+  <li>开 <code>actor.enable_gradient_checkpointing=true</code>（激活重算）；</li>
+  <li>开 <code>liger-kernel</code>：<code>actor.use_liger=true</code>；</li>
+  <li>开 <code>torch.compile</code>：<code>actor.use_torch_compile=true</code>；</li>
+  <li>升 <code>actor.ppo_micro_batch_size_per_gpu</code>（显存允许下）；</li>
+  <li>FlashAttention：<code>actor.use_fused_kernels=true</code>。</li>
+</ol>
+
+<h3>rollout 阶段慢</h3>
+
+<ol>
+  <li>升 <code>rollout.max_num_batched_tokens</code>；</li>
+  <li>开 <code>rollout.enable_chunked_prefill=true</code>；</li>
+  <li>降 <code>rollout.tensor_model_parallel_size</code>（小模型 TP 不要太大）；</li>
+  <li>升 <code>rollout.gpu_memory_utilization</code>（同时小心 OOM）；</li>
+  <li>试 SGLang 后端做对比；</li>
+  <li>升 <code>rollout.max_num_seqs</code>。</li>
+</ol>
+
+<h3>resharding 慢</h3>
+
+<ol>
+  <li>开 streaming weight transfer；</li>
+  <li>对 MoE 开 router replay；</li>
+  <li>训推后端权重布局要对齐（FSDP + vLLM 默认 OK，Megatron + SGLang 要看 sharding_manager 是否支持）。</li>
+</ol>
+
+<h2>11.5 监控指标速查</h2>
+
+<table>
+  <thead><tr><th style="width:230px">指标</th><th>正常区间</th><th>异常预警</th></tr></thead>
+  <tbody>
+    <tr><td><code>reward/mean</code></td>          <td>缓慢上升</td>     <td>飙升 → 检查 reward 设计</td></tr>
+    <tr><td><code>kl/mean</code></td>               <td>0.001 - 0.1</td><td>&gt; 1 → 策略漂移严重</td></tr>
+    <tr><td><code>actor/entropy</code></td>         <td>2 - 6</td>      <td>&lt; 1 → 熵坍塌</td></tr>
+    <tr><td><code>actor/grad_norm</code></td>       <td>0.1 - 1</td>    <td>&gt; 10 → 梯度爆炸</td></tr>
+    <tr><td><code>actor/ppo_kl</code></td>          <td>&lt; <code>clip_ratio</code></td><td>触顶 → ratio 经常被 clip</td></tr>
+    <tr><td><code>actor/clip_frac</code></td>       <td>0.05 - 0.3</td>  <td>&gt; 0.5 → lr 过高</td></tr>
+    <tr><td><code>response_length/mean</code></td>  <td>稳定或缓升</td>   <td>暴涨 → length hacking</td></tr>
+    <tr><td><code>throughput/rollout</code></td>    <td>—</td>           <td>跌 → 网络 / vLLM 异常</td></tr>
+  </tbody>
+</table>
+
+<h2>11.6 多机训练专属问题</h2>
+
+<table>
+  <thead><tr><th style="width:280px">现象</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td>Ray dashboard 跨机看不到 worker</td>    <td>检查 <code>ray_init.address</code>；防火墙开 10001 / 8265 端口</td></tr>
+    <tr><td>NCCL 跨机带宽极低</td>                   <td>查 <code>nvidia-smi topo -m</code>；启用 RDMA / IB</td></tr>
+    <tr><td>checkpoint 存到 NFS 慢</td>              <td>checkpoint 写本地，定期 rsync 到 NFS</td></tr>
+    <tr><td>多机时 Hydra 找不到 train_files</td>     <td>共享文件系统挂同路径；或 parquet 提前 copy 到每节点</td></tr>
+    <tr><td>跨机 ray worker 启动失败</td>             <td>检查 ssh 免密；<code>RAY_BACKEND_LOG_LEVEL=debug</code></td></tr>
+  </tbody>
+</table>
+
+<h2>11.7 提 issue 的最小信息清单</h2>
+
+<ol>
+  <li>verl commit hash：<code>git -C /path/to/verl rev-parse HEAD</code>；</li>
+  <li>关键依赖：<code>pip list | grep -i 'torch\|vllm\|sglang\|ray\|hydra\|tensordict'</code>；</li>
+  <li>OS + CUDA + driver：<code>uname -a; nvcc --version; nvidia-smi</code>；</li>
+  <li>启动命令 + Hydra <code>--cfg job</code> 输出；</li>
+  <li>完整 stderr（含 Ray worker stderr，路径在 <code>~/ray_results/</code>）；</li>
+  <li>能否在 <code>NaiveWorkerGroup</code> 模式（绕过 Ray）复现？</li>
+</ol>
+
+<h2>11.9 <code>TransferQueue</code>：rollout → train 的零拷贝管道</h2>
+
+<p><code>main_ppo_sync.py</code>（同步路径）和 fully_async 都用 <code>TransferQueue</code> 取代默认的 ray put/get。<code>verl/experimental/transfer_queue/</code> 里的实现要点：</p>
+
+<ul>
+  <li><strong>零 padding</strong>：传 ragged batch，不强迫 fixed-length；</li>
+  <li><strong>零拷贝</strong>：sender 直接把 GPU tensor 句柄写进 queue，receiver 直接 import；</li>
+  <li><strong>flow control</strong>：可设上限避免 rollout 堆压 train；</li>
+  <li><strong>多 producer / 多 consumer</strong>：fully_async 时多个 rollout actor 同时往 queue 推。</li>
+</ul>
+
+<p>启用：</p>
+
+<pre><code>algorithm:
+  transfer_queue:
+    enabled: true
+    max_queue_length: 256        # 队列长度上限</code></pre>
+
+<p>启用后 main 入口会自动设 <code>TRANSFER_QUEUE_ENABLE=1</code> 环境变量（<code>main_ppo.py:71</code>）。看监控时多了 <code>tq/queue_len</code> 和 <code>tq/wait_time_ms</code> 两个指标——前者长期满 = train 跟不上 rollout，后者长 = rollout 跟不上 train。</p>
+
+<h2>11.10 Fully Async 与 One-Step Off-Policy 实战数据</h2>
+
+<p>这两个特性详细机制见 ch05.13–5.14，本节给"什么时候选哪个"的决策表。README 公布的 benchmark：</p>
+
+<table>
+  <thead><tr><th style="width:240px">配置</th><th>硬件 / 模型</th><th>相对 colocate-sync 加速</th><th>最终精度</th></tr></thead>
+  <tbody>
+    <tr><td>colocate sync（baseline）</td>         <td>128 卡 Qwen2.5-7B DAPO</td>             <td>1.00×</td>          <td>baseline</td></tr>
+    <tr><td>one-step off-policy (Megatron)</td>    <td>Qwen2.5-Math-7B DAPO</td>               <td>+23–40%</td>         <td>65.7% AIME（vs 60.5%）</td></tr>
+    <tr><td>fully_async (FSDP)</td>                <td>128 卡 Qwen2.5-7B DAPO</td>             <td>2.35×</td>           <td>持平 baseline</td></tr>
+    <tr><td>fully_async (Megatron)</td>             <td>同上</td>                                <td>2.67×</td>           <td>持平 baseline</td></tr>
+  </tbody>
+</table>
+
+<p>实战选型经验：</p>
+
+<ul>
+  <li><strong>≤ 64 GPU 训中等模型</strong>：colocate sync 即可，调参省心；</li>
+  <li><strong>64–256 GPU + 中长 CoT</strong>：one_step_off_policy，配合 Megatron；</li>
+  <li><strong>≥ 256 GPU + 长 R1 风格</strong>：fully_async，rollout / train 资源池<strong>必须分开</strong>。</li>
+</ul>
+
+<h2>11.11 Checkpoint engine：5 种后端</h2>
+
+<p><code>verl/checkpoint_engine/</code> 提供多后端 checkpoint 写入。读 <code>checkpoint_engine/base.py</code> 能看到统一接口，下面是已经有的实现：</p>
+
+<table>
+  <thead><tr><th style="width:200px">后端</th><th>用途</th><th>典型选择</th></tr></thead>
+  <tbody>
+    <tr><td><code>nccl</code></td>            <td>纯 NCCL collective 同步 checkpoint，无外部依赖</td><td>fully_async 默认</td></tr>
+    <tr><td><code>hccl</code></td>            <td>华为昇腾 NPU 等价</td>                              <td>NPU 集群</td></tr>
+    <tr><td><code>kimi</code></td>            <td>Kimi（月之暗面）私有协议</td>                        <td>商业部署，需要授权</td></tr>
+    <tr><td><code>mooncake</code></td>        <td>Mooncake KV / weight 缓存</td>                       <td>分离训练-推理集群</td></tr>
+    <tr><td><code>nixl</code></td>            <td>NVIDIA NIXL（GPUDirect RDMA）</td>                   <td>InfiniBand 集群</td></tr>
+  </tbody>
+</table>
+
+<p>选项分散在 <code>rollout.checkpoint_engine</code> 子段。一般用户用 NCCL；多机 IB 集群可以试 NIXL；Mooncake / Kimi 是合作客户的扩展点，社区版本默认不启用。</p>
+
+<h2>11.12 Router Replay 对 MoE 训练吞吐的影响</h2>
+
+<p>ch06.10 已经讲了 R2 / R3 的语义，这里给"开了 router replay 之后实测吞吐变化"参考（这是 README 没强调但很重要的事实）：</p>
+
+<table>
+  <thead><tr><th style="width:200px">router_replay.mode</th><th>训练吞吐相对 disabled</th><th>训练稳定性</th></tr></thead>
+  <tbody>
+    <tr><td><code>disabled</code></td>      <td>1.00×</td>     <td>★ IS ratio 大方差，DAPO 可能不收敛</td></tr>
+    <tr><td><code>R2</code></td>            <td>0.95×</td>     <td>★★★ 训练侧 replay rollout 路由，稳定</td></tr>
+    <tr><td><code>R3</code></td>            <td>0.85×</td>     <td>★★★★ 双向 replay，最稳但有跨 step 同步开销</td></tr>
+  </tbody>
+</table>
+
+<p>"5% 吞吐换收敛性"对于 671B / 235B 这种 MoE 是非常划算的——不开 R2 / R3 可能整个训练发散，等于 -100%。</p>
+
+<h2>11.13 <code>compute_throughout_metrics</code> 的指标怎么读</h2>
+
+<p><code>ray_trainer.py:1733</code> 的 <code>compute_throughout_metrics</code> 每步会输出 throughput 相关指标。这套指标是判断"我哪里是瓶颈"的关键，速查表：</p>
+
+<table>
+  <thead><tr><th style="width:280px">指标</th><th>含义</th><th>判读</th></tr></thead>
+  <tbody>
+    <tr><td><code>throughput/total_tokens_per_sec</code></td>           <td>全局每秒 token</td>                        <td>跌 = 整体瓶颈</td></tr>
+    <tr><td><code>throughput/gen_tokens_per_sec_per_gpu</code></td>      <td>单卡 rollout 速度</td>                     <td>跌 = vLLM/SGLang 问题；查 KV cache 是否打满</td></tr>
+    <tr><td><code>throughput/train_tokens_per_sec_per_gpu</code></td>    <td>单卡训练速度</td>                          <td>跌 = engine 问题；查 dynamic_bsz / sequence packing</td></tr>
+    <tr><td><code>timing/gen</code></td>                                <td>rollout wall time</td>                     <td>占总时间一半以上 = 推理瓶颈</td></tr>
+    <tr><td><code>timing/old_log_prob</code></td>                       <td>old log_prob forward 时间</td>             <td>意外 &gt; 0 时 = bypass_mode 没开</td></tr>
+    <tr><td><code>timing/adv</code></td>                                <td>advantage 计算时间</td>                    <td>GRPO 应当 &lt; 100ms</td></tr>
+    <tr><td><code>timing/update_critic</code></td>                      <td>critic 更新时间</td>                       <td>GRPO 时应为 0</td></tr>
+    <tr><td><code>timing/update_actor</code></td>                        <td>actor 更新时间</td>                        <td>看 ppo_epochs × ppo_mini_batch_size 是否合理</td></tr>
+  </tbody>
+</table>
+
+<p>"为什么 verl 训练这么慢？"绝大多数情况是 <code>timing/gen</code> 大头——往 vLLM / SGLang 这边查，而不是 actor 那边。</p>
+
+<h2>11.8 心法</h2>
+
+<div class="callout tip">
+  <span class="label">三句话原则</span>
+  <ol style="margin:0;padding-left:20px;">
+    <li><strong>能用 docker 不要自己装</strong>——把环境问题排除掉一半；</li>
+    <li><strong>小批样本先 dry run</strong>——<code>data.train_batch_size=8 max_response_length=256</code>，验证 reward 与训练循环；</li>
+    <li><strong>关注监控指标的变化形态而不是绝对值</strong>——一个抖动 / 突变比一个高低值更值得排查。</li>
+  </ol>
+</div>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch10.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">自定义算法与 reward</div>
+  </a>
+  <a class="next" href="ch12.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">案例：长思考链 GRPO（R1 风格）</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

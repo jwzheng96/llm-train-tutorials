@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 2 章 · 安装与最小依赖 · nanotron</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">nanotron</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li class="current"><a data-num="02" href="ch02.html">安装与最小依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 tiny GPT</a></li>
+    <li><a data-num="04" href="ch04.html">ParallelContext</a></li>
+    <li><a data-num="05" href="ch05.html">TP/PP/DP 实现</a></li>
+    <li><a data-num="06" href="ch06.html">Distributed Optimizer</a></li>
+    <li><a data-num="07" href="ch07.html">配置：dataclass + YAML</a></li>
+    <li><a data-num="08" href="ch08.html">Nanoset 数据流水线</a></li>
+    <li><a data-num="09" href="ch09.html">模型层实现</a></li>
+    <li><a data-num="10" href="ch10.html">训练循环与 checkpoint</a></li>
+    <li><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">nanotron → HF</a></li>
+    <li><a data-num="13" href="ch13.html">5000 行通读路线</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">nanotron</a><span class="sep">›</span>第 2 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 02</div>
+  <h1>安装与最小依赖</h1>
+  <div class="meta"><span>📌 commit <code>2411b02</code></span><span>HF 的极简预训练库</span></div>
+</div>
+
+<p class="lead">nanotron 的设计就是"最小依赖"。本章把它装起来——比绝大多数训练框架都简单。</p>
+
+<h2 class="section"><span class="secnum">2.1</span>装机</h2>
+
+<pre><code>git clone https://github.com/huggingface/nanotron
+cd nanotron
+git checkout 2411b02         # 本书基线
+
+# 安装
+pip install -e .
+
+# 可选：flash-attn / wandb
+pip install flash-attn --no-build-isolation
+pip install wandb</code></pre>
+
+<h2 class="section"><span class="secnum">2.2</span>依赖矩阵</h2>
+
+<table>
+  <thead><tr><th>包</th><th>版本</th><th>角色</th></tr></thead>
+  <tbody>
+    <tr><td>torch</td><td>&gt;= 2.1</td><td>底座</td></tr>
+    <tr><td>transformers</td><td>&gt;= 4.40</td><td>仅 tokenizer + 模型 config 读取</td></tr>
+    <tr><td>datasets</td><td>&gt;= 2.20</td><td>数据加载</td></tr>
+    <tr><td>safetensors</td><td>&gt;= 0.4</td><td>checkpoint</td></tr>
+    <tr><td>flash-attn</td><td>可选</td><td>性能</td></tr>
+    <tr><td>wandb</td><td>可选</td><td>日志</td></tr>
+  </tbody>
+</table>
+
+<p>无 Megatron-Core、无 Apex、无 DeepSpeed、无 ColossalAI。所有分布式由 nanotron 自己用 PyTorch 原生 API 实现。</p>
+
+<h2 class="section"><span class="secnum">2.3</span>仓库结构</h2>
+
+<pre><code>nanotron/                          https://github.com/huggingface/nanotron
+├── src/nanotron/
+│   ├── trainer.py                 ★ 主训练 loop
+│   ├── config/                     ★ dataclass 配置
+│   │   ├── config.py
+│   │   └── ...
+│   ├── parallel/
+│   │   ├── context.py             ★ ParallelContext
+│   │   ├── parameters.py
+│   │   ├── pipeline_parallel/
+│   │   ├── tensor_parallel/
+│   │   ├── data_parallel/
+│   │   └── ...
+│   ├── models/                     模型实现（Llama / Starcoder2）
+│   ├── data/                       Nanoset / blended dataset
+│   ├── optim/                      DistributedOptimizer
+│   ├── helpers.py
+│   └── serialize/                  checkpoint
+├── examples/                       配置 + 启动脚本
+├── docs/
+└── tests/</code></pre>
+
+<h2 class="section"><span class="secnum">2.4</span>仓库代码量</h2>
+
+<pre><code>$ tokei src/nanotron --exclude tests
+================================================================
+ Language       Files    Lines     Code  Comments    Blanks
+================================================================
+ Python           ~80    ~9000    ~5500     ~2000     ~1500
+================================================================</code></pre>
+
+<p>核心 Python 代码约 5500 行。比 Megatron 的 50K 小一个数量级。</p>
+
+<h2 class="section"><span class="secnum">2.5</span>验证</h2>
+
+<pre><code>python -c "import nanotron; print(nanotron.__version__)"
+
+# 跑最小 toy example
+torchrun --nproc_per_node=1 run_train.py --config-file examples/config_tiny_llama.yaml</code></pre>
+
+<h2 class="section"><span class="secnum">2.6</span>常见装机问题</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>flash-attn 编译失败</td><td>装预编译 wheel；或先 <code>pip install ninja</code></td></tr>
+    <tr><td>torch 太老</td><td>升 torch ≥ 2.1</td></tr>
+    <tr><td>datasets 版本冲突</td><td><code>pip install -U datasets</code></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">2.7</span>这章你需要带走的</h2>
+<ul>
+  <li>nanotron 装机一行 <code>pip install -e .</code>；</li>
+  <li>无外部分布式库（自家用 PyTorch 实现）；</li>
+  <li>核心代码 ~5500 行，比同类框架小 10×；</li>
+  <li>可选 flash-attn / wandb。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch01.html"><div class="direction">← 上一章</div><div class="title">项目背景与定位</div></a>
+  <a class="next" href="ch03.html"><div class="direction">下一章 →</div><div class="title">快速上手 tiny GPT</div></a>
+</div>
+</main></div></body></html>

@@ -1,0 +1,438 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 13 章 · 源码导读 · Megatron-LM</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({
+  startOnLoad: true,
+  theme: 'neutral',
+  themeVariables: {
+    fontFamily: '-apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", sans-serif',
+    fontSize: '14px',
+    primaryColor: '#fbfaf6',
+    primaryTextColor: '#2a2723',
+    primaryBorderColor: '#8b1538',
+    lineColor: '#4d4a44',
+    secondaryColor: '#f3f1e8',
+    tertiaryColor: '#e9e6d9',
+    background: '#fbfaf6',
+    mainBkg: '#fbfaf6',
+    secondBkg: '#f3f1e8',
+    tertiaryTextColor: '#2a2723',
+    nodeBorder: '#c2bea9',
+    clusterBkg: '#f6f4eb',
+    clusterBorder: '#d6d3c4',
+    titleColor: '#8b1538',
+    edgeLabelBackground: '#fbfaf6',
+    textColor: '#2a2723'
+  },
+  flowchart: { htmlLabels: true, curve: 'basis' }
+});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Megatron-LM</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">环境准备与安装</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：跑通最小可见的训练循环</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：rank / parallel state …</a></li>
+      <li><a data-num="05" href="ch05.html">配置系统：arguments.py 全字段拆解</a></li>
+      <li><a data-num="06" href="ch06.html">数据流水线：indexed dataset 与 mmap</a></li>
+      <li><a data-num="07" href="ch07.html">张量并行 TP 与列并行 / 行并行的实现</a></li>
+      <li><a data-num="08" href="ch08.html">流水线并行 PP 与 interleaved sche…</a></li>
+      <li><a data-num="09" href="ch09.html">列并行 SP / 上下文并行 CP</a></li>
+      <li><a data-num="10" href="ch10.html">性能优化：fused kernel / flash-a…</a></li>
+      <li><a data-num="11" href="ch11.html">OOM、NCCL hang、loss spike 排查…</a></li>
+      <li><a data-num="12" href="ch12.html">Checkpoint：Megatron ↔ Huggi…</a></li>
+      <li class="current"><a data-num="13" href="ch13.html">源码导读：从 pretrain_gpt.py 顺藤摸瓜</a></li>
+      <li><a data-num="A" href="appendix-a.html">论文与延伸阅读</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">Megatron-LM</a>
+  <span class="sep">›</span>
+  第 13 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 13</div>
+  <h1>源码导读：从 pretrain_gpt.py 顺藤摸瓜</h1>
+  <div class="meta"><span>📌 所有路径基于 NVIDIA/Megatron-LM · commit 432d76b2b8bf （v0.15.0）。 目标：读完之后你 给 Megatron 提 PR 时知道改哪个文件 。</span></div>
+</div>
+
+<h2>13.1 仓库地图</h2>
+
+<pre><code>Megatron-LM/
+├── pretrain_gpt.py             ★ GPT 训练主入口（用户写法）
+├── pretrain_mamba.py           Mamba 主入口
+├── pretrain_hybrid.py          Hybrid 主入口
+├── pretrain_vlm.py             视觉语言模型主入口
+├── train_rl.py                  RL 训练主入口
+├── gpt_builders.py             ★ GPT model_provider
+├── mamba_builders.py           Mamba builder
+├── hybrid_builders.py          Hybrid builder
+├── model_provider.py           通用 model provider 入口
+├── megatron/
+│   ├── training/                ★ 训练循环 + arguments
+│   │   ├── arguments.py         ★ CLI 入口（第 5 章）
+│   │   ├── training.py          ★ 主循环 setup_model_and_optimizer / pretrain
+│   │   ├── checkpointing.py     ★ checkpoint save/load
+│   │   ├── tokenizer/           tokenizer 抽象
+│   │   ├── initialize.py        分布式初始化
+│   │   └── utils.py
+│   ├── core/                    ★ Megatron-Core 库（独立 pip 包）
+│   │   ├── tensor_parallel/     第 7 章
+│   │   ├── pipeline_parallel/   第 8 章
+│   │   ├── transformer/         核心 transformer 实现
+│   │   ├── models/              模型架构（GPT / Mamba / T5 / Bert）
+│   │   ├── datasets/            第 6 章
+│   │   ├── distributed/         distributed optimizer 等
+│   │   ├── fusions/             fused kernel
+│   │   ├── extensions/          TransformerEngine 集成
+│   │   ├── dist_checkpointing/  第 12 章
+│   │   ├── inference/           推理引擎
+│   │   ├── export/              导出工具
+│   │   ├── moe/                  MoE 实现
+│   │   └── ...
+│   ├── post_training/           RL / SFT 后训练
+│   ├── elastification/          弹性扩缩容
+│   └── inference/                推理服务
+├── tools/                       命令行工具
+│   ├── preprocess_data.py       第 6 章
+│   ├── checkpoint/              第 12 章
+│   ├── report_theoretical_memory.py  第 11 章
+│   └── ...
+├── examples/                    各种训练脚本
+├── tests/                       单元测试
+├── docker/                      Dockerfile
+├── docs/                        文档源
+└── scripts/                     辅助脚本</code></pre>
+
+<h2>13.2 主调用栈：pretrain_gpt.py 启动后发生了什么</h2>
+
+<div class="mermaid">
+flowchart TB
+  CLI["torchrun ... pretrain_gpt.py &lt;一长串 args&gt;"]
+  CLI --> Main["pretrain_gpt.py · main()"]
+  Main --> Init["megatron/training/initialize.py<br/>initialize_megatron()"]
+  Init --> A["torch.distributed.init_process_group"]
+  Init --> B["parallel_state.initialize_model_parallel(TP, PP, CP, EP)"]
+  Init --> C["set seeds / RNG tracker"]
+  Init --> D["build tokenizer"]
+  Main --> Pretrain["megatron/training/training.py<br/>pretrain(...)"]
+  Pretrain --> MP["setup_model_and_optimizer()"]
+  MP --> ModelProv["gpt_builders.py · gpt_builder()<br/>构 GPTModel"]
+  MP --> Optim["build optimizer (Adam/Lamb/Muon)"]
+  MP --> Sched["build LR scheduler"]
+  Pretrain --> DL["build_train_valid_test_data_iterators()"]
+  Pretrain --> Loop[train(...) 主循环]
+  Loop --> Step["train_step(...)"]
+  Step --> FB["pipeline_parallel/schedules.py<br/>get_forward_backward_func()()"]
+  FB --> Fwd[forward_step_func]
+  FB --> Bwd[backward via autograd]
+  Step --> Opt[optimizer.step]
+  Step --> Save["checkpointing.py · save_checkpoint() 每 N 步"]
+</div>
+
+<h2>13.3 关键文件逐个看</h2>
+
+<h3>pretrain_gpt.py（用户脚本侧）</h3>
+
+<p>从 ch04 学到的"用户要提供两个 callback"在这里具体化：</p>
+
+<pre><code># pretrain_gpt.py（简化）
+from megatron.training import pretrain
+from gpt_builders import gpt_builder
+
+def forward_step_func(data_iterator, model):
+    batch = next(data_iterator)
+    output = model(batch["tokens"], position_ids=..., attention_mask=...)
+    return output, partial(loss_func, batch["loss_mask"])
+
+if __name__ == "__main__":
+    pretrain(
+        train_valid_test_dataset_provider=...,
+        model_provider=gpt_builder,
+        model_type=ModelType.encoder_or_decoder,
+        forward_step_func=forward_step_func,
+        ...
+    )</code></pre>
+
+<h3>megatron/training/training.py</h3>
+
+<p>这是 Megatron 的"框架本体"，约 2000 行。核心函数：</p>
+
+<table>
+  <thead><tr><th style="width:280px">函数</th><th>做什么</th></tr></thead>
+  <tbody>
+    <tr><td><code>pretrain(...)</code></td>                       <td>顶层入口；初始化 + 调 <code>train</code></td></tr>
+    <tr><td><code>setup_model_and_optimizer(...)</code></td>      <td>用 model_provider 造模型，挂上 distributed wrapper</td></tr>
+    <tr><td><code>train(...)</code></td>                          <td>主循环：iter → train_step → log → save</td></tr>
+    <tr><td><code>train_step(...)</code></td>                     <td>单步：调 forward_backward_func + optimizer.step</td></tr>
+    <tr><td><code>evaluate_and_print_results(...)</code></td>      <td>验证</td></tr>
+  </tbody>
+</table>
+
+<h3>megatron/core/transformer/</h3>
+
+<p>核心模型实现，分层组织：</p>
+
+<table>
+  <thead><tr><th style="width:300px">文件</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>transformer_config.py</code></td>     <td><code>TransformerConfig</code> dataclass，所有结构超参</td></tr>
+    <tr><td><code>transformer_block.py</code></td>     <td>多层 transformer block 堆叠</td></tr>
+    <tr><td><code>transformer_layer.py</code></td>     <td>单层 transformer（attention + MLP + norm）</td></tr>
+    <tr><td><code>attention.py</code></td>             <td>self-attention 实现</td></tr>
+    <tr><td><code>dot_product_attention.py</code></td>  <td>不同 backend 的 attention</td></tr>
+    <tr><td><code>mlp.py</code></td>                     <td>MLP / SwiGLU</td></tr>
+    <tr><td><code>moe/</code></td>                       <td>MoE 实现（router、experts、token dispatch）</td></tr>
+    <tr><td><code>spec_utils.py</code></td>             <td>ModuleSpec 抽象（让 attention/MLP 可替换）</td></tr>
+  </tbody>
+</table>
+
+<h2>13.4 ModuleSpec 抽象：Megatron 的"积木"</h2>
+
+<p>从 Megatron-Core 起，attention / MLP / norm 等都通过 <code>ModuleSpec</code> 注入：</p>
+
+<pre><code>from megatron.core.transformer.spec_utils import ModuleSpec
+from megatron.core.tensor_parallel import ColumnParallelLinear
+
+mlp_spec = ModuleSpec(
+    module=MLP,
+    submodules=MLPSubmodules(
+        linear_fc1=ModuleSpec(module=ColumnParallelLinear),
+        linear_fc2=ModuleSpec(module=RowParallelLinear),
+    ),
+)</code></pre>
+
+<p>好处：</p>
+
+<ul>
+  <li>切 backend（TE 替换 PyTorch）只要换 ModuleSpec；</li>
+  <li>SwiGLU / GeLU / Mamba 块都能注入；</li>
+  <li>不用为每种模型重写整套 transformer 代码。</li>
+</ul>
+
+<p>看 <code>megatron/core/models/gpt/gpt_layer_specs.py</code> 是理解 ModuleSpec 怎么"组装模型"的最好入口。</p>
+
+<h2>13.5 阅读路线总结</h2>
+
+<p>"读完 Megatron"是个工程量惊人的任务（~50 万行 Python + C++）。建议这样推进：</p>
+
+<ol>
+  <li><strong>跑通 ch03 最小例子</strong>：建立感觉；</li>
+  <li>读 <code>pretrain_gpt.py</code> + <code>gpt_builders.py</code>：理解用户侧 callback；</li>
+  <li>读 <code>megatron/training/training.py · pretrain → train → train_step</code>：理解主循环；</li>
+  <li>读 <code>megatron/training/initialize.py</code>：理解分布式初始化；</li>
+  <li>读 <code>megatron/core/tensor_parallel/mappings.py</code> + <code>layers.py</code>（ch07）：理解 TP；</li>
+  <li>读 <code>megatron/core/pipeline_parallel/schedules.py</code>（ch08）：理解 1F1B；</li>
+  <li>读 <code>megatron/core/transformer/transformer_block.py</code>：理解 model forward；</li>
+  <li>读 <code>megatron/core/datasets/blended_megatron_dataset_builder.py</code>（ch06）：理解数据；</li>
+  <li>挑一个 PR 提交（哪怕修 typo）：跑通 contribution 流程。</li>
+</ol>
+
+<h2>13.6 想提 PR？从这里入手</h2>
+
+<table>
+  <thead><tr><th style="width:300px">改动类型</th><th>对应文件</th></tr></thead>
+  <tbody>
+    <tr><td>新模型架构</td>                  <td><code>megatron/core/models/&lt;new&gt;/</code> + 一个 layer_specs.py</td></tr>
+    <tr><td>新 attention backend</td>       <td><code>megatron/core/transformer/dot_product_attention.py</code></td></tr>
+    <tr><td>新 fused kernel</td>             <td><code>megatron/core/fusions/&lt;new&gt;.py</code></td></tr>
+    <tr><td>新优化器</td>                     <td><code>megatron/core/optimizer/&lt;new&gt;_optimizer.py</code></td></tr>
+    <tr><td>新 schedule</td>                  <td><code>megatron/core/pipeline_parallel/schedules.py</code></td></tr>
+    <tr><td>新 dataset 类型</td>              <td><code>megatron/core/datasets/&lt;new&gt;_dataset.py</code></td></tr>
+    <tr><td>新 tokenizer</td>                <td><code>megatron/training/tokenizer/tokenizer.py</code></td></tr>
+    <tr><td>新 checkpoint format</td>        <td><code>megatron/core/dist_checkpointing/</code> + <code>tools/checkpoint/</code></td></tr>
+    <tr><td>新 CLI flag</td>                 <td><code>megatron/training/arguments.py</code> 加 <code>add_argument</code></td></tr>
+    <tr><td>新 MoE 路由策略</td>             <td><code>megatron/core/transformer/moe/router.py</code></td></tr>
+  </tbody>
+</table>
+
+<p>提 PR 前看 <code>CONTRIBUTING.md</code> 和 <code>tests/</code>，每个新 feature 都要带<strong>单元测试 + 性能 regression test</strong>。NVIDIA 对合入要求严格但反馈很快。</p>
+
+<h2>13.7 与外部生态的对应关系</h2>
+
+<table>
+  <thead><tr><th style="width:240px">外部框架</th><th>与 Megatron 的依赖</th></tr></thead>
+  <tbody>
+    <tr><td>Megatron-Core (pip)</td>          <td>= <code>megatron/core/</code> 部分，独立发版</td></tr>
+    <tr><td>NeMo</td>                          <td>用 Megatron-Core 当底座</td></tr>
+    <tr><td>Megatron-DeepSpeed</td>           <td>fork 仓库，DS ZeRO + Megatron 并行</td></tr>
+    <tr><td>verl</td>                          <td>训练后端之一是 Megatron-Core</td></tr>
+    <tr><td>ColossalAI</td>                    <td>borrowing TP/PP 思想，独立实现</td></tr>
+    <tr><td>TorchTitan</td>                    <td>PyTorch DTensor 路线，独立实现</td></tr>
+    <tr><td>Megatron-Bridge</td>              <td>NV 出，做 HF ↔ Megatron 互转</td></tr>
+  </tbody>
+</table>
+
+<h2>13.8 megatron/core/ 真实子目录树（v2026）</h2>
+
+<p>13.1 那份是简化版。下面是 <code>ls megatron/core/</code> 真实输出加用途批注，配合源码读时<strong>必备</strong>：</p>
+
+<pre><code>megatron/core/
+├── parallel_state.py            ★ 53 个 get_*_world_size/get_*_rank
+├── transformer/                  Transformer 算子层
+│   ├── transformer_config.py    ★ TransformerConfig (208 字段)
+│   ├── transformer_layer.py:291 ★ TransformerLayer 主类
+│   ├── multi_latent_attention.py:1437  MLA
+│   ├── multi_token_prediction.py        MTP
+│   ├── moe/                              MoE 全部组件
+│   │   ├── router.py:138                 TopKRouter
+│   │   ├── token_dispatcher.py:53/354/1395  AllGather/AllToAll/Flex 三 dispatcher
+│   │   └── experts.py:1080               SequentialMLP
+│   ├── attention.py / spec_utils.py / module.py
+│   └── identity_op.py / mlp.py / dot_product_attention.py
+│
+├── tensor_parallel/                ★ TP 实现
+│   ├── layers.py:770/1134/197    ColumnParallel / RowParallel / VocabParallel
+│   ├── mappings.py                4 个核心原语
+│   ├── random.py                  CUDA RNG tracker
+│   └── cross_entropy.py           VocabParallel CE
+│
+├── pipeline_parallel/              ★ PP 调度
+│   ├── schedules.py:48/592/896/2039  dispatch + 三 schedule
+│   ├── hybrid_cp_schedule.py             PP+CP 联合
+│   └── p2p_communication.py
+│
+├── distributed/                    ★ DDP / param overlap
+│   ├── distributed_data_parallel.py:22   DDP wrapper
+│   ├── ddp_config.py
+│   ├── finalize_model_grads.py
+│   ├── param_and_grad_buffer.py
+│   └── fsdp/                              MCore 自家 FSDP
+│
+├── optimizer/                      ★ 12 个文件
+│   ├── __init__.py:962             get_megatron_optimizer 工厂
+│   ├── distrib_optimizer.py:102    DistributedOptimizer（ZeRO-1 风格）
+│   ├── clip_grads.py / grad_scaler.py
+│   └── optimizer_param_scheduler.py
+│
+├── dist_checkpointing/             ★ 分布式 ckpt
+│   ├── core.py                     save() / load() 顶层 API
+│   ├── serialization.py / mapping.py
+│   └── strategies/
+│       ├── async_utils.py          ★ async I/O
+│       ├── filesystem_async.py     ★ 非阻塞磁盘写
+│       ├── fully_parallel.py / torch.py / nvrx.py / two_stage.py
+│
+├── datasets/                       ★ 21 个文件
+│   ├── blended_megatron_dataset_builder.py
+│   ├── gpt_dataset.py
+│   ├── indexed_dataset.py
+│   ├── packed_seq_params.py        ★ 变长打包
+│   └── megatron_tokenizer.py
+│
+├── fusions/                        ★ 14 个 fused 算子
+│   ├── fused_mla_yarn_rope_apply.py  ★ MLA + YaRN RoPE
+│   ├── fused_bias_geglu.py / fused_bias_swiglu.py
+│   ├── fused_softmax.py / fused_layer_norm.py
+│   └── fused_indices_converter.py
+│
+├── extensions/                     ★ TE / Triton wrapper
+│   ├── transformer_engine.py        TE 集成入口
+│   └── transformer_engine_spec_provider.py
+│
+├── models/                         ★ 顶层模型
+│   ├── gpt/                          GPT / Llama / Mistral 系
+│   ├── t5/                            T5 encoder-decoder
+│   ├── mamba/                         Mamba SSM
+│   ├── multimodal/                    VLM
+│   ├── bert/
+│   └── retro/                         RETRO 检索增强
+│
+├── inference/                      ★ 推理引擎
+│   ├── engines/
+│   ├── text_generation/
+│   ├── sampling/
+│   └── moe/                           MoE 推理 dispatch
+│
+└── ssm/                             ★ Mamba SSM 子模块
+    ├── mamba.py
+    └── mamba_context_parallel.py
+</code></pre>
+
+<h2>13.9 megatron/ 顶层非 core 子目录</h2>
+
+<table>
+  <thead><tr><th style="width:240px">目录</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>megatron/training/</code></td>          <td>训练 loop / launcher / arguments.py / 数据加载</td></tr>
+    <tr><td><code>megatron/inference/</code></td>          <td>推理时的工具函数（生成 / 解码）；底层调 <code>core/inference</code></td></tr>
+    <tr><td><code>megatron/legacy/</code></td>             <td>★ 老 API（2024 前），新代码请用 <code>core/</code></td></tr>
+    <tr><td><code>megatron/elastification/</code></td>     <td>★ 弹性训练（动态加减节点）</td></tr>
+    <tr><td><code>megatron/post_training/</code></td>      <td>★ SFT / DPO 后训练</td></tr>
+    <tr><td><code>megatron/rl/</code></td>                  <td>★ 强化学习（reward 模型 / PPO）</td></tr>
+  </tbody>
+</table>
+
+<h2>13.10 examples/ 模型清单</h2>
+
+<p>NV 官方 recipe 都在这里，<strong>从这里复制比读 docs 快</strong>：</p>
+
+<table>
+  <thead><tr><th style="width:200px">目录</th><th>模型</th></tr></thead>
+  <tbody>
+    <tr><td><code>examples/gpt3/</code></td>         <td>GPT-3 175B baseline</td></tr>
+    <tr><td><code>examples/llama/</code></td>         <td>Llama 2 / 3（RoPE + GQA）</td></tr>
+    <tr><td><code>examples/mixtral/</code></td>       <td>Mixtral 8x7B（稀疏 MoE）</td></tr>
+    <tr><td><code>examples/mamba/</code></td>          <td>Mamba SSM（S6 层）</td></tr>
+    <tr><td><code>examples/gptoss/</code></td>        <td>GPT-OSS（YaRN 长上下文 + attention sink）</td></tr>
+    <tr><td><code>examples/t5/</code></td>             <td>T5 encoder-decoder</td></tr>
+    <tr><td><code>examples/bert/</code></td>           <td>BERT MLM</td></tr>
+    <tr><td><code>examples/multimodal/</code></td>     <td>VLM（CLIP / LLaVA 风格）</td></tr>
+    <tr><td><code>examples/megatron_fsdp/</code></td>  <td>MCore 自家 FSDP recipe</td></tr>
+  </tbody>
+</table>
+
+<h2>13.11 三条推荐阅读路径</h2>
+
+<ul>
+  <li><strong>路线 A · 工程师"我要跑大模型"</strong>：<code>pretrain_gpt.py</code> → <code>arguments.py</code>（5 章已列）→ <code>training.py:train_step</code> → <code>schedules.py:48</code>；</li>
+  <li><strong>路线 B · 研究员"我要改 attention"</strong>：<code>transformer_layer.py:291</code> → 子模块 spec 系统 → <code>multi_latent_attention.py:1437</code> 抄一份；测试在 <code>tests/unit_tests/transformer/</code>；</li>
+  <li><strong>路线 C · 性能工程师"我要榨吞吐"</strong>：<code>fusions/</code> 全过一遍 → <code>extensions/transformer_engine.py</code> → <code>distrib_optimizer.py:102</code> → <code>schedules.py</code> 的 overlap 逻辑。</li>
+</ul>
+
+<h2>13.12 这章你需要带走什么</h2>
+
+<ul>
+  <li>知道 <code>pretrain_gpt.py → training.py → train_step → forward_backward_func</code> 这条主调用栈；</li>
+  <li>知道 <code>megatron/core/</code> 是可独立 pip 装的库；</li>
+  <li>知道 ModuleSpec 是 Megatron-Core 的"可替换积木"机制；</li>
+  <li>知道想动哪类功能就改哪个目录；</li>
+  <li>提 PR 必须配测试，NVIDIA 风格严谨。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch12.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">Checkpoint：Megatron ↔ HuggingFace 互转</div>
+  </a>
+  <a class="next" href="appendix-a.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">论文与延伸阅读</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

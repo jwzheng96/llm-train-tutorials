@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 7 章 · AdaLoRA / DoRA · PEFT</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">PEFT</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与最小 LoRA 例子</a></li>
+      <li><a data-num="03" href="ch03.html">QLoRA 4bit 最小例子</a></li>
+      <li><a data-num="04" href="ch04.html">三大抽象</a></li>
+      <li><a data-num="05" href="ch05.html">LoRA 深挖</a></li>
+      <li><a data-num="06" href="ch06.html">QLoRA 深挖</a></li>
+      <li class="current"><a data-num="07" href="ch07.html">AdaLoRA / DoRA</a></li>
+      <li><a data-num="08" href="ch08.html">IA³ 与其他低成本方法</a></li>
+      <li><a data-num="09" href="ch09.html">Prompt / Prefix / P-Tuning</a></li>
+      <li><a data-num="10" href="ch10.html">多 adapter 高级用法</a></li>
+      <li><a data-num="11" href="ch11.html">调试与踩坑</a></li>
+      <li><a data-num="12" href="ch12.html">写一个新的 PEFT 方法</a></li>
+      <li><a data-num="13" href="ch13.html">源码走读路线图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">PEFT</a>
+  <span class="sep">›</span>
+  第 7 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 07</div>
+  <h1>AdaLoRA 与 DoRA：两条改进 LoRA 的路径</h1>
+  <div class="meta">
+    <span>📌 commit <code>a106ff4c7061</code></span>
+    <span>动态分配 rank vs 拆 magnitude / direction</span>
+  </div>
+</div>
+
+<p class="lead">
+  LoRA 训得多了大家会发现两个问题：(1) 不同 layer 对 rank 的需求不一样、固定 r 浪费；
+  (2) LoRA 的更新方向和模长耦合在一起，不够灵活。
+  AdaLoRA 和 DoRA 各自解决一个，本章拆开讲。
+</p>
+
+<h2 class="section"><span class="secnum">7.1</span>问题：固定 rank 的浪费</h2>
+
+<p>LLaMA-7B 有 32 个 transformer block × 7 个 Linear = 224 个目标 layer。它们的"信息复杂度"差异很大：</p>
+<ul>
+  <li>底层 (layer 0-4) 主要学语法和 token embedding，新信息少；</li>
+  <li>中层 (layer 5-20) 学语义，需要的容量最大；</li>
+  <li>顶层 (layer 28-31) 主要学输出格式，需求小。</li>
+</ul>
+
+<p>统一 r=16 → 底层和顶层的 rank 大多没学到什么。这是 AdaLoRA 想解决的问题。</p>
+
+<h2 class="section"><span class="secnum">7.2</span>AdaLoRA 的核心思想</h2>
+
+<p>AdaLoRA 把 LoRA 的 $BA$ 显式写成 SVD 形式：</p>
+
+<p>$$\Delta W = P\,\Lambda\,Q,\quad \Lambda = \text{diag}(\sigma_1,\sigma_2,\ldots,\sigma_r)$$</p>
+
+<p>$P, Q$ 是低秩矩阵、$\Lambda$ 是对角线（奇异值）。训练中按"敏感度"动态把不重要的奇异值<strong>剪掉</strong>，并用预算控制总秩：</p>
+
+<p>$$\sum_{l, h} r_l^h \;\le\; r_\text{total}$$</p>
+
+<p>不同 layer / head 上的 $r$ 在训练过程中此消彼长。</p>
+
+<h2 class="section"><span class="secnum">7.3</span>用 AdaLoRA</h2>
+
+<pre><code>from peft import AdaLoraConfig, get_peft_model, TaskType
+
+cfg = AdaLoraConfig(
+    task_type=TaskType.CAUSAL_LM,
+    # —— 容量 ——
+    init_r=12,        # 初始 r（每个 layer 都从这开始）
+    target_r=8,       # 训练结束时平均 r（小于 init_r）
+    # —— 调度 ——
+    tinit=200,        # 前 200 步不剪（warmup）
+    tfinal=1000,      # 1000 步后停止剪
+    deltaT=10,        # 每 10 步检查一次哪些奇异值要剪
+    # —— 正则 ——
+    orth_reg_weight=0.5,   # 强制 P, Q 正交的正则强度
+    # —— 普通 LoRA 字段 ——
+    target_modules=["q_proj", "v_proj", "k_proj", "o_proj"],
+    lora_alpha=32,
+    lora_dropout=0.05,
+)
+model = get_peft_model(model, cfg)</code></pre>
+
+<p>实现：<code>src/peft/tuners/adalora/</code>。关键文件：</p>
+<ul>
+  <li><code>layer.py::AdaLoraLayer</code>：在 LoRA 基础上加 <code>lora_E</code>（奇异值 diag）；</li>
+  <li><code>model.py::RankAllocator</code>：训练时分配 rank 预算。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">7.4</span>训练循环要加一行</h2>
+
+<p>AdaLoRA 的 rank 分配需要在每个 backward 之后通知一下：</p>
+
+<pre><code>from peft import AdaLoraModel
+
+for step, batch in enumerate(dl):
+    loss = model(**batch).loss
+    loss.backward()
+    optimizer.step()
+    # ★ 关键这行：告诉 rank allocator 更新内部状态
+    model.base_model.update_and_allocate(step)
+    optimizer.zero_grad()</code></pre>
+
+<p>看 <code>AdaLoraModel.update_and_allocate</code>：</p>
+<ol>
+  <li>step &lt; tinit：什么都不做；</li>
+  <li>tinit ≤ step ≤ tfinal：按梯度统计计算"敏感度"，剪重要性最低的奇异值；</li>
+  <li>step &gt; tfinal：固定下来不再剪。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">7.5</span>AdaLoRA 的实战效果</h2>
+
+<table>
+  <thead><tr><th>设置</th><th>trainable%</th><th>GLUE 平均</th><th>训练时间</th></tr></thead>
+  <tbody>
+    <tr><td>LoRA r=8</td>     <td>0.30%</td>   <td>85.6</td>   <td>1.0×</td></tr>
+    <tr><td>LoRA r=16</td>    <td>0.60%</td>   <td>86.4</td>   <td>1.1×</td></tr>
+    <tr><td>AdaLoRA target_r=8</td><td>0.30%</td><td>86.3</td>   <td>1.3×</td></tr>
+    <tr><td>AdaLoRA target_r=16</td><td>0.60%</td><td>87.1</td>   <td>1.4×</td></tr>
+  </tbody>
+</table>
+
+<p>同等参数预算下 AdaLoRA 比 LoRA 稳定提 0.5-1pp，代价是训练时间多 30%。</p>
+
+<h2 class="section"><span class="secnum">7.6</span>DoRA 的核心：拆开 magnitude 和 direction</h2>
+
+<p>分析全参微调时发现：权重的<strong>方向变化和模长变化是分离的</strong>。LoRA 只是加一个低秩 $\Delta W$，这个分解被忽略了。DoRA 显式拆：</p>
+
+<p>$$W = m \cdot \frac{V}{\lVert V \rVert_c}, \quad V \in \mathbb{R}^{d_{\text{out}}\times d_{\text{in}}},\; m \in \mathbb{R}^{1\times d_{\text{in}}}$$</p>
+
+<p>其中 $\lVert \cdot \rVert_c$ 是逐列范数。微调时：</p>
+
+<p>$$V' = W_0 + (\alpha/r) BA, \quad m\;\text{独立可学}$$</p>
+
+<p>$$W' = m \cdot V' / \lVert V' \rVert_c$$</p>
+
+<p>m 是单独可训的 vector（每列一个标量）。<strong>方向用 LoRA 学，模长用 m 学</strong>。</p>
+
+<h2 class="section"><span class="secnum">7.7</span>用 DoRA（一行开关）</h2>
+
+<pre><code>cfg = LoraConfig(
+    r=16, lora_alpha=32,
+    target_modules="all-linear",
+    use_dora=True,            # ★ 仅此一行
+    lora_dropout=0.05,
+)</code></pre>
+
+<p>实现：<code>src/peft/tuners/lora/dora.py::DoraLinearLayer</code>，把额外的 magnitude vector 注册成 <code>nn.Parameter</code>。</p>
+
+<h2 class="section"><span class="secnum">7.8</span>DoRA 的代价</h2>
+
+<table>
+  <thead><tr><th>项</th><th>LoRA</th><th>DoRA</th></tr></thead>
+  <tbody>
+    <tr><td>trainable params</td>            <td>$2dr$</td>      <td>$2dr + d$</td></tr>
+    <tr><td>新增 m 占比</td>                  <td>0</td>            <td>~0.5% of LoRA</td></tr>
+    <tr><td>forward 计算</td>                <td>1× linear</td>   <td>1× linear + 1× column-norm</td></tr>
+    <tr><td>训练时间</td>                    <td>1.0×</td>         <td>~1.3×</td></tr>
+    <tr><td>效果（MMLU / GLUE）</td>          <td>baseline</td>    <td>+1-2pp</td></tr>
+  </tbody>
+</table>
+
+<p>结论：<strong>显存不紧、又想多 1-2% 效果，就开 use_dora=True</strong>。</p>
+
+<h2 class="section"><span class="secnum">7.9</span>AdaLoRA vs DoRA 怎么选</h2>
+
+<table>
+  <thead><tr><th>需求</th><th>选</th></tr></thead>
+  <tbody>
+    <tr><td>想用更少参数达到 LoRA 同等效果</td>     <td>AdaLoRA</td></tr>
+    <tr><td>不在乎参数量，想刷点 1-2%</td>           <td>DoRA</td></tr>
+    <tr><td>训练数据 ≥ 100k 条、长跑</td>            <td>AdaLoRA（动态分配收益大）</td></tr>
+    <tr><td>训练数据 &lt; 10k、想快</td>             <td>DoRA（不动 rank，少调度开销）</td></tr>
+    <tr><td>同时上 QLoRA</td>                       <td>DoRA（AdaLoRA + QLoRA 配合差）</td></tr>
+    <tr><td>同时上 multi-adapter</td>               <td>DoRA</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">7.10</span>能不能两个都开</h2>
+
+<p>不能直接组合——AdaLoRA 的 SVD 拆分和 DoRA 的 magnitude-direction 拆分相互冲突。如果实在想要"两者结合"的效果，可以：</p>
+<ol>
+  <li>先 AdaLoRA 训一遍，拿到每层最优 r；</li>
+  <li>用这些 r 配置一份新 LoRA + use_dora=True 再训。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">7.11</span>AdaLoRA 的 <code>RankAllocator</code> 三阶段</h2>
+
+<p>AdaLoRA 的关键调度逻辑在 <code>tuners/adalora/layer.py:350+</code> 的 <code>RankAllocator</code>。它把训练分三阶段，由 <code>tinit / tfinal / total_step</code> 三个字段切分：</p>
+
+<table>
+  <thead><tr><th style="width:180px">阶段</th><th>step 范围</th><th>做什么</th></tr></thead>
+  <tbody>
+    <tr><td><strong>Init</strong></td>           <td>0 → tinit</td>                          <td>warm-up：所有层都用 <code>init_r</code> 训练，先稳一稳</td></tr>
+    <tr><td><strong>Reduction</strong></td>      <td>tinit → total_step - tfinal</td>        <td>每 <code>deltaT</code> 步重新分配预算：用 EMA 估每个奇异分量重要度，剪低分量</td></tr>
+    <tr><td><strong>Final</strong></td>          <td>total_step - tfinal → total_step</td>   <td>固定 reduction 后的 rank pattern，正常 fine-tune</td></tr>
+  </tbody>
+</table>
+
+<p>关键字段（<code>AdaLoraConfig</code>, <code>tuners/adalora/config.py:24–109</code>）：</p>
+
+<table>
+  <thead><tr><th style="width:200px">字段</th><th>默认</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>target_r</code></td>          <td>8</td>      <td>所有层平均的目标 rank</td></tr>
+    <tr><td><code>init_r</code></td>            <td>12</td>     <td>每层启动时的 rank（&gt; target_r，给 reduction 留空间）</td></tr>
+    <tr><td><code>tinit</code></td>             <td>0</td>      <td>warm-up 步数</td></tr>
+    <tr><td><code>tfinal</code></td>            <td>0</td>      <td>final stage 步数</td></tr>
+    <tr><td><code>deltaT</code></td>            <td>1</td>      <td>多少步分配一次 rank</td></tr>
+    <tr><td><code>beta1 / beta2</code></td>      <td>0.85 / 0.85</td><td>importance / uncertainty 的 EMA 系数</td></tr>
+    <tr><td><code>orth_reg_weight</code></td>   <td>0.5</td>    <td>SVD 形式 LoRA 的正交正则系数</td></tr>
+    <tr><td><code>total_step</code></td>         <td>必填</td>   <td>总训练步数（用于决定三阶段切分）</td></tr>
+  </tbody>
+</table>
+
+<p>"为什么是 SVD-based？" → AdaLoRA 把 LoRA 写成 <code>BPA</code> 三段，中间 <code>P</code> 是对角的奇异值；剪 rank 等于把 <code>P</code> 上小的对角项置 0。这是 AdaLoRA 与普通 LoRA 在 layer 类上的最大差异（<code>SVDLinear</code> at <code>adalora/layer.py:99</code>）。</p>
+
+<h2 class="section"><span class="secnum">7.12</span>DoRA 的 cache 装饰器与 magnitude vector</h2>
+
+<p>DoRA 在 PEFT 的实现非常紧凑（<code>tuners/lora/dora.py</code>，~160 行）。核心两点：</p>
+
+<h3>① <code>DoraLinearLayer</code>（line 62–160）</h3>
+
+<pre><code># dora.py:62 简化版
+class DoraLinearLayer(nn.Module):
+    def __init__(self, fan_in_fan_out):
+        super().__init__()
+        self.weight = None     # ★ magnitude vector m，跟 base 列数一样长
+
+    def update_layer(self, base_weight, lora_A, lora_B, scaling):
+        # 用 base 权重的列范数初始化 magnitude
+        self.weight = nn.Parameter(torch.linalg.norm(base_weight, dim=1))</code></pre>
+
+<p>含义：每个 base 列向量学一个 magnitude scalar；方向部分仍然由 <code>lora_A B</code> 提供。整个 DoRA = <code>m * (W + s·BA) / ||W + s·BA||</code>。</p>
+
+<h3>② <code>cache_decorator</code>（line 27–59）</h3>
+
+<p>DoRA forward 时要算 <code>||W + s·BA||</code>，这个范数很贵。<code>cache_decorator</code> 给它加了一层 cache：<strong>eval 模式下范数被缓存</strong>，下次直接读；进入 train 模式时<strong>自动 invalidate</strong>。</p>
+
+<table>
+  <thead><tr><th>方法</th><th>cache 行为</th></tr></thead>
+  <tbody>
+    <tr><td><code>get_weight_norm</code></td>              <td>L2 norm of <code>W + scaling * BA</code>，列方向</td></tr>
+    <tr><td><code>get_lora_weight</code></td>              <td>用 eye matrix 算 <code>BA</code>（绕开 FSDP 不能直接乘的问题）</td></tr>
+  </tbody>
+</table>
+
+<p>这是 DoRA<strong>推理时比 LoRA 慢 30%</strong>但 eval 完后能 cache 加速的原因。merge 路径：先 dequant base（如果量化）→ 算 <code>W + s·BA</code> → 用 <code>m / ||...||</code> 缩放 → 写回。</p>
+
+<h3>③ 与量化的兼容性</h3>
+
+<p><code>use_dora=True</code> 跟所有量化 backend<strong>都兼容</strong>，包括 bnb / gptq / aqlm / awq / hqq / eetq / torchao。但每个 backend 的 DoRA forward 路径都要自己实现 dequant + norm 计算，因此不同 backend 上 DoRA 速度差异较大（bnb 4bit + DoRA 通常是最慢组合）。</p>
+
+<h2 class="section"><span class="secnum">7.13</span>这章你需要带走的</h2>
+
+<ul>
+  <li>AdaLoRA = LoRA + 动态分配 rank：解决"不同 layer 需要的容量不同"问题；</li>
+  <li>AdaLoRA 训练循环要加一行 <code>update_and_allocate(step)</code>；</li>
+  <li>DoRA = LoRA + 单独学 magnitude vector：把方向和模长分离；</li>
+  <li>DoRA 用一行 <code>use_dora=True</code> 启用，参数量多约 0.5%；</li>
+  <li>两者不能同时开，但可以两阶段先用 AdaLoRA 找 r 再用 DoRA 训。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch06.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">QLoRA 深挖</div>
+  </a>
+  <a class="next" href="ch08.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">IA³ 与其他低成本方法</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

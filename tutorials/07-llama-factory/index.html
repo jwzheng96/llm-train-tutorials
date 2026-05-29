@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>LLaMA-Factory · 中文 Tutorial 入门书</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">LLaMA-Factory</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">环境准备与安装</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：跑通你的第一次 LoRA SFT</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：6 类 args / template / …</a></li>
+      <li><a data-num="05" href="ch05.html">配置系统：YAML 全字段拆解</a></li>
+      <li><a data-num="06" href="ch06.html">SFT：全参 / LoRA / QLoRA / 长上下文</a></li>
+      <li><a data-num="07" href="ch07.html">DPO / ORPO / SimPO：偏好对齐</a></li>
+      <li><a data-num="08" href="ch08.html">PPO 与 GRPO：RLHF 全流程</a></li>
+      <li><a data-num="09" href="ch09.html">多模态：LLaVA / Qwen2-VL / Qwen…</a></li>
+      <li><a data-num="10" href="ch10.html">加速集成：DeepSpeed / FSDP / Uns…</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与调试</a></li>
+      <li><a data-num="12" href="ch12.html">模型导出：merge、量化、推理服务</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：Trainer 继承链与文件地图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  LLaMA-Factory
+</div>
+
+<div class="hero">
+  <h1>LLaMA-Factory</h1>
+  <p class="tagline">中文 Tutorial 入门书</p>
+</div>
+
+<div class="chapter-meta">
+  <strong>📌 版本基线：</strong> <code>hiyouga/LlamaFactory</code> · <code>main</code> ·
+  commit <code>01398eb18dd4</code> (2026-05-26) · 详见 <a href="../../VERSIONS.html">版本基线表</a>。
+</div>
+
+<blockquote>
+  <p><strong>面向</strong>：第一次想微调一个 7B 模型的中文开发者；不想自己写训练循环、希望"改改配置就能跑"的实战派。</p>
+  <p><strong>前置</strong>：会用 Python、会装 conda；最好理解什么是 LoRA。</p>
+</blockquote>
+
+<h2>本书的目标</h2>
+<p>LLaMA-Factory 是中文圈最广泛使用的"一体化微调框架"。读完本书你应该能：</p>
+<ul>
+  <li>用 Web UI 或 YAML 跑完 SFT、DPO、PPO 三种典型训练；</li>
+  <li>在自己的中文数据集上微调 Qwen / Llama / DeepSeek 等模型；</li>
+  <li>把训练好的 LoRA / 全量模型 merge、导出、量化部署。</li>
+</ul>
+
+<h2>目录</h2>
+<table class="toc-table">
+  <thead><tr><th style="width:78px">章节</th><th>标题</th><th style="width:90px">状态</th></tr></thead>
+  <tbody>
+    <tr><td>序</td>      <td>中文社区为什么选 LLaMA-Factory</td>                                              <td>✅</td></tr>
+    <tr><td>第 1 章</td> <td><a href="ch01.html">项目背景与定位</a></td>                                     <td>✅</td></tr>
+    <tr><td>第 2 章</td> <td><a href="ch02.html">环境准备与安装（Docker / 源码 / 本地 repo）</a></td>          <td>✅</td></tr>
+    <tr><td>第 3 章</td> <td><a href="ch03.html">快速上手：跑通你的第一次 LoRA SFT</a></td>                    <td>✅</td></tr>
+    <tr><td>第 4 章</td> <td><a href="ch04.html">核心概念：6 类 args / template / stage / data registry</a></td><td>✅</td></tr>
+    <tr><td>第 5 章</td> <td><a href="ch05.html">配置系统：YAML 全字段拆解</a></td>                            <td>✅</td></tr>
+    <tr><td>第 6 章</td> <td><a href="ch06.html">SFT：全参 / LoRA / QLoRA / 长上下文</a></td>                  <td>✅</td></tr>
+    <tr><td>第 7 章</td> <td><a href="ch07.html">DPO / ORPO / SimPO：偏好对齐</a></td>                         <td>✅</td></tr>
+    <tr><td>第 8 章</td> <td><a href="ch08.html">PPO 与 GRPO：RLHF 全流程</a></td>                             <td>✅</td></tr>
+    <tr><td>第 9 章</td> <td><a href="ch09.html">多模态：LLaVA / Qwen2-VL / Qwen3-VL 微调</a></td>             <td>✅</td></tr>
+    <tr><td>第 10 章</td><td><a href="ch10.html">加速集成：DeepSpeed / FSDP / Unsloth / FlashAttention</a></td><td>✅</td></tr>
+    <tr><td>第 11 章</td><td><a href="ch11.html">常见错误：OOM、数据格式、模板</a></td>                         <td>✅</td></tr>
+    <tr><td>第 12 章</td><td><a href="ch12.html">模型导出：merge、量化、推理服务</a></td>                       <td>✅</td></tr>
+    <tr><td>第 13 章</td><td><a href="ch13.html">源码导读：Trainer 继承链与文件地图</a></td>                    <td>✅</td></tr>
+  </tbody>
+</table>
+
+<div class="chapter-meta">
+  📁 配套源码：<code>../../repos/llama-factory/</code> &nbsp;·&nbsp;
+  🔗 上一级：<a href="../../index.html">总目录</a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

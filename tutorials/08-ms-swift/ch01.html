@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 1 章 · 项目背景与定位 · ms-swift</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">ms-swift</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+    <li class="current"><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 swift sft</a></li>
+    <li><a data-num="04" href="ch04.html">ModelType / Template / Dataset</a></li>
+    <li><a data-num="05" href="ch05.html">命令行参数地图</a></li>
+    <li><a data-num="06" href="ch06.html">训练算法</a></li>
+    <li><a data-num="07" href="ch07.html">PEFT 全谱</a></li>
+    <li><a data-num="08" href="ch08.html">多模态</a></li>
+    <li><a data-num="09" href="ch09.html">Megatron 与多机</a></li>
+    <li><a data-num="10" href="ch10.html">推理与量化</a></li>
+    <li><a data-num="11" href="ch11.html">常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">阿里云 DSW / PAI 部署</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">ms-swift</a>
+  <span class="sep">›</span>
+  第 1 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 01</div>
+  <h1>项目背景与定位</h1>
+  <div class="meta"><span>📌 本章基于 modelscope/ms-swift · commit b58b1bd117e2 （2026-05-26）。</span></div>
+</div>
+
+<h2>1.1 一句话定位</h2>
+<p>ms-swift（<strong>S</strong>calable lightWeight Infrastructure for <strong>F</strong>ine-<strong>T</strong>uning，又叫 Swift）是阿里巴巴达摩院魔搭社区（ModelScope）官方推出的、<strong>主打"200+ 大模型 / 多模态模型 一站式微调与部署"的开源框架</strong>。它的目标客户是国内开发者，尤其是已经在使用魔搭 Hub 的人——下载模型、加载数据集、训练、推理、部署，全部走魔搭一条龙。</p>
+<p>ms-swift 在魔搭官方教程里被推荐为标准微调工具。它和 LLaMA-Factory 是中文圈最常被并列提到的两个微调框架，定位接近但侧重点不同。</p>
+
+<h2>1.2 为什么会有 ms-swift</h2>
+<p>阿里推 ModelScope 的策略是"中国版 HuggingFace"。但仅有模型下载平台不够，需要配套训练工具，于是有了 ms-swift。它的几个核心动机：</p>
+<ol>
+  <li><strong>打通魔搭 Hub</strong>：HF Hub 在国内访问不稳定，魔搭需要自家平替。从 ms-swift 里下载模型，背后调用的就是 ModelScope SDK；</li>
+  <li><strong>配合自家旗舰模型 Qwen</strong>：Qwen 系列需要一份"一等公民"待遇的微调框架；</li>
+  <li><strong>覆盖多模态</strong>：除了文本，魔搭还在大力推多模态、语音、Agent；</li>
+  <li><strong>国产化与云端集成</strong>：阿里云 DSW、PAI、灵积、百炼这些产品都希望有 swift 作为底层训练引擎。</li>
+</ol>
+
+<h2>1.3 它和 LLaMA-Factory 的对比</h2>
+
+<table>
+  <thead><tr><th style="width:140px">维度</th><th>ms-swift</th><th>LLaMA-Factory</th></tr></thead>
+  <tbody>
+    <tr><td>维护方</td>     <td>阿里魔搭官方</td>      <td>个人 + 社区</td></tr>
+    <tr><td>模型 Hub</td>   <td>ModelScope 优先</td>   <td>HF Hub 优先</td></tr>
+    <tr><td>Qwen 系适配</td><td>第一时间 + 深度</td>    <td>同样及时但不如官方深度</td></tr>
+    <tr><td>Web UI</td>     <td>有，但更偏 CLI</td>     <td>Web UI 是核心入口</td></tr>
+    <tr><td>多模态深度</td>  <td>强（Qwen-VL 系深度集成）</td><td>强（LLaVA / Qwen-VL 系）</td></tr>
+    <tr><td>阿里云生态</td>  <td>一等公民</td>           <td>不深度绑定</td></tr>
+    <tr><td>入门难度</td>    <td>中（命令行参数多）</td><td>低（WebUI 直观）</td></tr>
+  </tbody>
+</table>
+
+<p><strong>经验法则</strong>：用过 ModelScope SDK / 在阿里云做训练 / 想第一时间用最新 Qwen 优化，用 ms-swift；不在乎云平台、想 GUI 入门、做中文行业模型，用 LLaMA-Factory。</p>
+
+<h2>1.4 设计哲学：以模型为中心 + 命令行优先</h2>
+<ul>
+  <li>仓库里有 <code>swift/llm/model/</code> 目录，给每一种支持的模型都注册了 <code>ModelType</code>；</li>
+  <li>每个模型对应一份对话模板（<code>Template</code>），处理 prompt 拼接、多模态 token 占位、tool use 格式等；</li>
+  <li>调用入口是统一的 <code>swift sft</code> / <code>swift rlhf</code> / <code>swift infer</code> 命令行；</li>
+  <li><strong>故意把 CLI 设计得很 verbose</strong>：一条命令几十个 <code>--xxx</code>，让"所有可调项都是显式的"。这种风格对老练用户友好，对新手稍重。</li>
+</ul>
+
+<h2>1.5 它适合用来做什么、不适合做什么</h2>
+
+<table>
+  <thead><tr><th style="width:90px">判断</th><th>典型场景</th></tr></thead>
+  <tbody>
+    <tr><td><strong>✅ 适合</strong></td><td>微调 Qwen 全家桶（Qwen2.5、Qwen3、Qwen2-VL、Qwen-Audio 等）</td></tr>
+    <tr><td></td><td>国内网络下做训练，希望模型与数据集都从魔搭拉</td></tr>
+    <tr><td></td><td>多模态微调（视觉 / 语音 / Agent）</td></tr>
+    <tr><td></td><td>阿里云 DSW / PAI 上做训练任务调度</td></tr>
+    <tr><td></td><td>想用命令行写 reproducible 训练脚本而不是 WebUI</td></tr>
+    <tr><td><strong>❌ 不适合</strong></td><td>完全 HF 生态、不想引 ModelScope 依赖</td></tr>
+    <tr><td></td><td>想用 GUI 拖拽训练 —— LLaMA-Factory 更顺手</td></tr>
+    <tr><td></td><td>千亿参数预训练</td></tr>
+  </tbody>
+</table>
+
+<h2>1.6 本书将怎么带你走完这趟旅程</h2>
+<ul>
+  <li><strong>第 2-3 章</strong>装好环境、跑通第一个 <code>swift sft</code> 命令；</li>
+  <li><strong>第 4 章</strong>讲清楚 ModelType / Template / Dataset 三大核心抽象；</li>
+  <li><strong>第 5 章</strong>给出"完整命令行参数地图"；</li>
+  <li><strong>第 6-8 章</strong>逐个剖析 SFT、DPO/KTO/GRPO、PEFT 各算法、多模态训练；</li>
+  <li><strong>第 9 章</strong>讲 ms-swift 中集成 Megatron 后端、做多机训练；</li>
+  <li><strong>第 10-12 章</strong>推理、量化、阿里云部署的实战；</li>
+  <li><strong>第 13 章</strong>给出 <code>swift</code> CLI 调度链的源码地图。</li>
+</ul>
+
+<h2>1.7 ms-swift 2024–2026 时间线</h2>
+
+<p>本书基线 commit <code>b58b1bd</code>（2026-05-26）。README "🔥 News" 把过去两年的演进交代得很完整：</p>
+
+<table>
+  <thead><tr><th style="width:130px">时间</th><th style="width:220px">特性</th><th>说明</th><th style="width:140px">本书章节</th></tr></thead>
+  <tbody>
+    <tr><td>2026-03</td><td><strong>ms-swift v4.0</strong></td>                            <td>重大重构，目录扁平化（<code>swift/llm/*</code> → <code>swift/*</code>）</td><td>ch13</td></tr>
+    <tr><td>2025-11</td><td><strong>Megatron GRPO</strong> + <strong>mcore-bridge</strong></td><td>HF ↔ Megatron 双向转换</td><td>ch09</td></tr>
+    <tr><td>2025-10</td><td>Ray 分布式训练（MegatronRayPipeline）</td>                     <td>train/rollout 分集群编排</td><td>ch09 / ch12</td></tr>
+    <tr><td>2025-09</td><td><strong>CHORD 训练算法</strong> + <strong>Ulysses + Ring SP</strong></td><td>无限长 seq 切分；CHORD 新策略</td><td>ch06.10 / ch09.7</td></tr>
+    <tr><td>2025-09</td><td>Megatron 多模态训练</td>                                      <td>Megatron 路径下 VLM 支持</td><td>ch08 / ch09</td></tr>
+    <tr><td>2025-08</td><td>Dynamic Fine-Tuning (DFT) loss</td>                            <td>SFT 时按 token-level 动态加权</td><td>ch06.5</td></tr>
+    <tr><td>2025-07</td><td>Megatron LoRA</td>                                            <td>MoE LoRA 训练加速</td><td>ch09.5</td></tr>
+    <tr><td>2025-06</td><td>Reranker 微调 + <strong>GKD</strong>（生成式 KD）</td>            <td>Reranker / 蒸馏一等公民</td><td>ch06.9</td></tr>
+    <tr><td>2025-06</td><td>Megatron RLHF</td>                                            <td>Megatron 后端跑 DPO / PPO / GRPO</td><td>ch09.4</td></tr>
+    <tr><td>2025-05</td><td>Sequence parallel（pretrain/SFT/DPO/GRPO）</td>                <td>全栈 SP，长 CoT 必需</td><td>ch09.7</td></tr>
+    <tr><td>2025-04</td><td>AAAI 2025 论文录用</td>                                       <td>ms-swift 系统论文</td><td>—</td></tr>
+    <tr><td>2025-03</td><td>多轮 GRPO（agent 工具调用）</td>                              <td>RL 训练 tool-use</td><td>ch08.6</td></tr>
+    <tr><td>2025-03</td><td>Megatron 5D 并行（TP/PP/CP/EP/VPP）全栈</td>                   <td>v3.16+；MoE 性能跳跃</td><td>ch09.3</td></tr>
+    <tr><td>2025-03</td><td>Embedding / Reranker 文本与多模态微调</td>                    <td>—</td><td>ch06.8</td></tr>
+    <tr><td>2024-12</td><td><strong>ms-swift v3.0</strong></td>                            <td>架构重构，统一 Pipeline 风格</td><td>—</td></tr>
+    <tr><td>2024-08</td><td>arXiv 论文（2408.05517）+ EvalScope 集成</td>                 <td>评测一站式</td><td>ch10.7</td></tr>
+    <tr><td>2024-07</td><td>vLLM + LMDeploy 推理 + 多模态偏好对齐</td>                    <td>5 个 infer engine 雏形 + VLM RLHF</td><td>ch10 / ch08.4</td></tr>
+    <tr><td>2024-02</td><td>Agent 训练支持</td>                                          <td>ReAct / function-calling 模板</td><td>ch08.6 / ch12.4</td></tr>
+  </tbody>
+</table>
+
+<h2>1.8 支持矩阵（700+ LLM / 400+ VLM）</h2>
+
+<p>README 公开的官方支持名单（截至本书基线）：</p>
+
+<table>
+  <thead><tr><th style="width:140px">类别</th><th>代表模型</th><th>数量</th></tr></thead>
+  <tbody>
+    <tr><td>纯文本 LLM</td>          <td>Qwen3 / Qwen3.5 / GLM4.5 / DeepSeek-R1 / Llama4 / InternLM3 / Mistral / Yi / Baichuan ...</td><td>600+</td></tr>
+    <tr><td>视觉 / 多模态</td>        <td>Qwen3-VL / Qwen3-Omni / InternVL3.5 / GLM4.5-V / MiniCPM-V-4 / Ovis2.5 / DeepSeek-VL2 / Llava-Next / Llama4-VL ...</td><td>400+</td></tr>
+    <tr><td>Embedding / Reranker</td><td>modern-bert-gte / bge-reranker / Qwen3-VL-Reranker</td>                                  <td>10+</td></tr>
+    <tr><td>Reward Model</td>        <td>internlm2-reward / qwen2-reward / llama3.2-reward</td>                                    <td>5+</td></tr>
+  </tbody>
+</table>
+
+<p>"我的模型 swift 支不支持？" → 先 grep <code>swift/model/constant.py</code>，再查 <code>swift/model/model/&lt;family&gt;.py</code>（每个模型族独立文件注册）。详细机制在 ch04。</p>
+
+<h2>1.9 与 verl / TRL / LLaMA-Factory 的关系</h2>
+
+<p>ms-swift 在 2025-2026 已经横跨了几乎所有同类工具的能力范围。具体取舍：</p>
+
+<table>
+  <thead><tr><th style="width:200px">维度</th><th>ms-swift</th><th>LLaMA-Factory</th><th>TRL</th><th>verl / OpenRLHF</th></tr></thead>
+  <tbody>
+    <tr><td>模型注册数</td>           <td>700+ LLM / 400+ VLM</td>          <td>100+</td>                    <td>跟 transformers</td>            <td>跟 HF</td></tr>
+    <tr><td>Megatron 后端</td>         <td>★★★★（自家 mcore-bridge）</td>     <td>★★（2025 末刚集成）</td>      <td>—</td>                          <td>★★★★（verl 内嵌）</td></tr>
+    <tr><td>GRPO 算法变种</td>          <td>★★★★★（DAPO/GSPO/SAPO/CISPO/CHORD/RLOO/R++）</td><td>★★（EasyR1）</td>             <td>★★★★（基本款）</td>              <td>★★★★（PPO/GRPO/REINFORCE++）</td></tr>
+    <tr><td>多模态 RLHF</td>            <td>★★★★★（Qwen-VL / Omni 一等）</td>   <td>★★★★（多 VLM）</td>            <td>★★★（基础）</td>                  <td>★★★（verl-omni 独立仓）</td></tr>
+    <tr><td>WebUI</td>                  <td>有（7 tab）</td>                    <td>有（LLaMA Board）</td>          <td>无</td>                          <td>无</td></tr>
+    <tr><td>云生态绑定</td>             <td>阿里云 DSW / PAI 一等公民</td>      <td>无</td>                        <td>无</td>                          <td>火山引擎 / 字节</td></tr>
+  </tbody>
+</table>
+
+<div class="chapter-foot">
+  <a class="prev" href="index.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">本书目录</div>
+  </a>
+  <span></span>
+</div>
+</main>
+</div>
+</body>
+</html>

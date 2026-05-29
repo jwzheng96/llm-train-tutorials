@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 6 章 · 数据流水线 · Megatron-LM</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({
+  startOnLoad: true,
+  theme: 'neutral',
+  themeVariables: {
+    fontFamily: '-apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", sans-serif',
+    fontSize: '14px',
+    primaryColor: '#fbfaf6',
+    primaryTextColor: '#2a2723',
+    primaryBorderColor: '#8b1538',
+    lineColor: '#4d4a44',
+    secondaryColor: '#f3f1e8',
+    tertiaryColor: '#e9e6d9',
+    background: '#fbfaf6',
+    mainBkg: '#fbfaf6',
+    secondBkg: '#f3f1e8',
+    tertiaryTextColor: '#2a2723',
+    nodeBorder: '#c2bea9',
+    clusterBkg: '#f6f4eb',
+    clusterBorder: '#d6d3c4',
+    titleColor: '#8b1538',
+    edgeLabelBackground: '#fbfaf6',
+    textColor: '#2a2723'
+  },
+  flowchart: { htmlLabels: true, curve: 'basis' }
+});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Megatron-LM</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">环境准备与安装</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：跑通最小可见的训练循环</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：rank / parallel state …</a></li>
+      <li><a data-num="05" href="ch05.html">配置系统：arguments.py 全字段拆解</a></li>
+      <li class="current"><a data-num="06" href="ch06.html">数据流水线：indexed dataset 与 mmap</a></li>
+      <li><a data-num="07" href="ch07.html">张量并行 TP 与列并行 / 行并行的实现</a></li>
+      <li><a data-num="08" href="ch08.html">流水线并行 PP 与 interleaved sche…</a></li>
+      <li><a data-num="09" href="ch09.html">序列并行 SP / 上下文并行 CP</a></li>
+      <li><a data-num="10" href="ch10.html">性能优化：fused kernel / flash-a…</a></li>
+      <li><a data-num="11" href="ch11.html">OOM、NCCL hang、loss spike 排查…</a></li>
+      <li><a data-num="12" href="ch12.html">Checkpoint：Megatron ↔ Huggi…</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：从 pretrain_gpt.py 顺藤摸瓜</a></li>
+      <li><a data-num="A" href="appendix-a.html">论文与延伸阅读</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">Megatron-LM</a>
+  <span class="sep">›</span>
+  第 6 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 06</div>
+  <h1>数据流水线：indexed dataset 与 mmap</h1>
+  <div class="meta"><span>📌 源码引用基于 megatron/core/datasets/ 、 tools/preprocess_data.py · commit 432d76b2b8bf 。</span></div>
+</div>
+
+<h2>6.1 为什么 Megatron 不直接用 HuggingFace datasets</h2>
+
+<p>百亿 token 级别的预训练，数据 IO 不能马虎：</p>
+
+<ul>
+  <li>HF datasets 默认从 Arrow / parquet 一条条读，<strong>随机访问慢</strong>；</li>
+  <li>万亿 token 不可能全部装内存，必须 <strong>mmap</strong>；</li>
+  <li>跨 GPU / 跨节点要保证<strong>每个 rank 读到不重叠的 sample</strong>；</li>
+  <li>多个数据源（书 / 网页 / 代码）需要<strong>按比例混合</strong>。</li>
+</ul>
+
+<p>Megatron 自家造了一套<strong>"二进制 + 索引"</strong>的数据格式，叫 <code>indexed_dataset</code>。理解它是上手 Megatron 数据 pipeline 的第一步。</p>
+
+<h2>6.2 数据流水线全景</h2>
+
+<div class="mermaid">
+flowchart LR
+  Raw["原始语料<br/>JSON / TXT / Parquet"] --> Pre["tools/preprocess_data.py<br/>(tokenize + 写二进制)"]
+  Pre --> Files["MMapIndexedDataset:<br/>.bin / .idx 一对文件"]
+  Files --> Indexer["megatron_dataset.py<br/>+ blended_megatron_dataset_builder.py"]
+  Indexer --> Mix["BlendedMegatronDataset<br/>(按权重混合多源)"]
+  Mix --> Sampler["MegatronSampler<br/>(随机抽 sample, 跨 rank 不重叠)"]
+  Sampler --> Loader["torch DataLoader"]
+  Loader --> Train[训练循环]
+</div>
+
+<h2>6.3 .bin / .idx 文件格式</h2>
+
+<p>每个 dataset 对应两个二进制文件：</p>
+
+<table>
+  <thead><tr><th style="width:140px">文件</th><th>内容</th></tr></thead>
+  <tbody>
+    <tr><td><code>xxx.bin</code></td>     <td>纯 token id 序列（uint16 / uint32），文档之间用 EOD token 分隔</td></tr>
+    <tr><td><code>xxx.idx</code></td>     <td>索引：每个文档在 .bin 中的<strong>起点字节</strong>、<strong>token 数</strong></td></tr>
+  </tbody>
+</table>
+
+<p>.idx 文件本身很小（每文档 24 字节），加载时一次性读进内存；.bin 文件用 <strong>mmap</strong> 映射，<strong>不真正读盘</strong>，访问哪页才 page fault。这套做法对万亿 token 数据集是<strong>唯一可行的</strong>。</p>
+
+<h3>.idx 文件头格式</h3>
+
+<pre><code>magic   8 bytes   b"MMIDIDX\x00\x00"
+version 8 bytes   uint64 = 1
+dtype   1 byte    uint8 (1=uint8, 2=int8, 3=int16, 4=int32, 5=int64, 6=float, 7=double, 8=uint16)
+num_doc 8 bytes   uint64
+num_seq 8 bytes   uint64
+... 后跟 sizes / pointers / doc_idx 数组</code></pre>
+
+<p>用 Python 直接读：</p>
+
+<pre><code>from megatron.core.datasets.indexed_dataset import IndexedDataset
+ds = IndexedDataset("path/to/my_dataset_text_document", multimodal=False)
+print(len(ds))                  # 文档数
+print(ds[0][:50])               # 第一个文档前 50 token</code></pre>
+
+<h2>6.4 把原始数据转成 .bin / .idx</h2>
+
+<p><code>tools/preprocess_data.py</code> 是官方工具。最小用法：</p>
+
+<pre><code># 1. 把语料写成 jsonl，每行一条文档
+echo '{"text": "你好，这是第一条文档。"}' &gt; corpus.jsonl
+echo '{"text": "第二条文档，含中文和英文 mixed."}' &gt;&gt; corpus.jsonl
+
+# 2. 预处理（GPT-2 BPE 例子）
+python tools/preprocess_data.py \
+    --input corpus.jsonl \
+    --output-prefix my_corpus \
+    --tokenizer-type GPT2BPETokenizer \
+    --vocab-file gpt2-vocab.json \
+    --merge-file gpt2-merges.txt \
+    --append-eod \
+    --workers 32 \
+    --chunk-size 25</code></pre>
+
+<p>产物：<code>my_corpus_text_document.bin</code> + <code>my_corpus_text_document.idx</code>。</p>
+
+<h3>关键 flag</h3>
+
+<table>
+  <thead><tr><th style="width:240px">flag</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>--input</code></td>                <td>jsonl / json 输入</td></tr>
+    <tr><td><code>--output-prefix</code></td>         <td>输出前缀（自动补 <code>_text_document</code>）</td></tr>
+    <tr><td><code>--json-keys</code></td>            <td>从 json 哪个字段读文本，默认 <code>text</code></td></tr>
+    <tr><td><code>--tokenizer-type</code></td>        <td>tokenizer 类（见 5.10）</td></tr>
+    <tr><td><code>--append-eod</code></td>           <td>每文档末加 EOD token</td></tr>
+    <tr><td><code>--workers</code></td>              <td>并行 tokenize 进程数</td></tr>
+    <tr><td><code>--chunk-size</code></td>           <td>每个 worker 一次处理多少文档</td></tr>
+    <tr><td><code>--lang</code></td>                  <td>多语言时分别 tokenize</td></tr>
+  </tbody>
+</table>
+
+<h2>6.5 在训练脚本里使用</h2>
+
+<pre><code>--data-path /path/to/my_corpus_text_document     # ★ 注意：不带 .bin / .idx 后缀
+--vocab-file gpt2-vocab.json
+--merge-file gpt2-merges.txt
+--tokenizer-type GPT2BPETokenizer
+--split "949,50,1"</code></pre>
+
+<p>Megatron 会自动找 <code>.bin</code> 和 <code>.idx</code> 一对文件。<code>--split</code> 把整个 dataset 按比例切成训/验/测三段（按 sequence 切，不会拆文档）。</p>
+
+<h2>6.6 BlendedDataset：多源加权混合</h2>
+
+<p>真实预训练数据通常是 <strong>"30% 书 + 50% 网页 + 15% 代码 + 5% 中文"</strong>。Megatron 通过 <code>BlendedMegatronDatasetBuilder</code> 实现：</p>
+
+<pre><code>--data-path 0.3 /data/books_text_document \
+            0.5 /data/web_text_document \
+            0.15 /data/code_text_document \
+            0.05 /data/zh_text_document</code></pre>
+
+<p>权重和会被 Megatron 归一化。底层是 <code>BlendedDataset</code>：</p>
+
+<pre><code># megatron/core/datasets/blended_dataset.py
+class BlendedDataset:
+    def __init__(self, datasets, weights, size, ...):
+        # 用 numpy.random 按 weights 抽 dataset，再从该 dataset 抽 sample
+        self.dataset_idx, self.sample_idx = build_blending_indices(...)</code></pre>
+
+<h2>6.7 GPTDatasetConfig：拆样本的"边界规则"</h2>
+
+<p><code>megatron/core/datasets/gpt_dataset.py</code> 里的 <code>GPTDataset</code> 把"长 token 流"切成等长 sequence。关键配置：</p>
+
+<table>
+  <thead><tr><th style="width:280px">字段</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>sequence_length</code></td>          <td>每条样本 token 数（= <code>--seq-length</code>）</td></tr>
+    <tr><td><code>reset_position_ids</code></td>       <td>遇到 EOD 时重置 position id</td></tr>
+    <tr><td><code>reset_attention_mask</code></td>     <td>遇到 EOD 时遮断 attention</td></tr>
+    <tr><td><code>eod_mask_loss</code></td>            <td>EOD token 不计 loss</td></tr>
+    <tr><td><code>random_seed</code></td>              <td>采样种子</td></tr>
+    <tr><td><code>create_attention_mask</code></td>    <td>是否生成 causal mask</td></tr>
+    <tr><td><code>drop_last_partial_validation_sequence</code></td><td>验证集尾部丢弃不完整 sample</td></tr>
+  </tbody>
+</table>
+
+<p><strong>"重置 position id + 遮断 attention"</strong> 是关键 trick：当一个 2048-seq 跨了多个短文档时，避免文档 A 的 token 看到文档 B 的 token，<strong>这能让长 seq 训练表现接近"每条样本独立"</strong>。</p>
+
+<h2>6.8 MMapIndexedDataset 内部</h2>
+
+<p><code>megatron/core/datasets/indexed_dataset.py</code> 的 <code>__getitem__</code> 大致是：</p>
+
+<pre><code>def __getitem__(self, idx):
+    ptr     = self.pointers[idx]      # 该文档在 .bin 中的起点
+    size    = self.sizes[idx]         # 该文档 token 数
+    np_array = np.frombuffer(
+        self._bin_buffer,             # mmap 出来的 buffer
+        dtype=self._dtype,
+        count=size,
+        offset=ptr,
+    )
+    return np_array                    # 不发生真实 IO，直到访问元素</code></pre>
+
+<p>这套 mmap 路径的性能在<strong>第一次 epoch</strong> 会有一次"page fault 风暴"，之后 OS 把热数据放到 page cache，第二次 epoch 几乎全是内存访问。</p>
+
+<h2>6.9 Sampler：跨 rank 不重叠</h2>
+
+<p>Megatron 的 <code>MegatronSampler</code> 生成<strong>全局确定性</strong>的 sample 索引序列，然后按 <code>(consumed_samples, micro_batch_size)</code> 切分给每个 rank。重要后果：</p>
+
+<ul>
+  <li>同一 checkpoint 恢复时 sample 顺序完全一致（含 RNG）；</li>
+  <li>跨 rank 不重叠；</li>
+  <li>跨 dp_rank 同 step 看到不同 sample。</li>
+</ul>
+
+<h2>6.10 长文档训练：packing 思路</h2>
+
+<p>Megatron 的 indexed dataset 天然支持<strong>跨文档拼接</strong>——把若干短文档头尾连起来填满 <code>--seq-length</code>。但跨文档不希望 attention 串味，所以靠 <code>reset_attention_mask=True</code> 做内部 mask。</p>
+
+<p>当你想严格"每条 sample 一个文档"，可以预处理时按 max-length 切：</p>
+
+<pre><code>python tools/preprocess_data.py \
+    --input long_docs.jsonl \
+    --output-prefix long \
+    --split-sentences \
+    --max-doc-length 8192 \
+    ...</code></pre>
+
+<h2>6.11 数据 cache</h2>
+
+<p>Sampler 第一次启动会算出 sample index 数组并存到 <code>--data-cache-path</code>。后续训练或恢复直接读 cache，省 10+ 分钟。如果换了 <code>--seed</code>、<code>--global-batch-size</code>、<code>--train-iters</code>，cache 失效，必须删掉重算。</p>
+
+<pre><code>rm -rf $DATA_CACHE_PATH       # 改完关键参数务必清</code></pre>
+
+<h2>6.12 多模态数据</h2>
+
+<p>Megatron 0.10+ 支持多模态 indexed dataset（<code>multimodal_dataset.py</code>），把 image / video 特征也按二进制存。<code>tools/preprocess_mmdata.py</code> 是入口。多模态 dataset 训练时通过 <code>--image-data-path</code> 等 flag 引用。</p>
+
+<h2>6.13 常见错误</h2>
+
+<table>
+  <thead><tr><th style="width:280px">现象</th><th>原因</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td><code>AssertionError: .bin / .idx not found</code></td>   <td><code>--data-path</code> 写错</td><td>检查后缀，<strong>不要带 .bin/.idx</strong>，要带 <code>_text_document</code></td></tr>
+    <tr><td>第一个 epoch 巨慢</td>                                       <td>mmap page fault</td>            <td>正常；下一 epoch 会快</td></tr>
+    <tr><td>多机训练某个 rank 数据不一致</td>                              <td>cache 路径不在共享盘</td>        <td>用 NFS / Lustre；或每节点先单独 build cache</td></tr>
+    <tr><td>修改了 seed / batch 后训练发散</td>                            <td>cache 没清</td>                  <td><code>rm -rf $DATA_CACHE_PATH</code></td></tr>
+    <tr><td>OOM 在 sampler 初始化</td>                                    <td>blended 数据集过大</td>           <td>用更少 split，或开 <code>--mid-level-dataset-surplus</code></td></tr>
+    <tr><td>tokenizer 输出与预期不符</td>                                  <td>vocab/merge 文件不对</td>        <td>用配套的 <code>gpt2-vocab.json</code> / <code>gpt2-merges.txt</code></td></tr>
+  </tbody>
+</table>
+
+<h2>6.14 一份"从 jsonl 到训练"的完整流程</h2>
+
+<pre><code># 1. 假设你已有 corpus.jsonl
+# 2. 下载 GPT-2 vocab
+wget https://s3.amazonaws.com/models.huggingface.co/bert/gpt2-vocab.json
+wget https://s3.amazonaws.com/models.huggingface.co/bert/gpt2-merges.txt
+
+# 3. 预处理
+python tools/preprocess_data.py \
+    --input corpus.jsonl \
+    --output-prefix my_corpus \
+    --vocab-file gpt2-vocab.json \
+    --merge-file gpt2-merges.txt \
+    --tokenizer-type GPT2BPETokenizer \
+    --append-eod \
+    --workers 32
+
+# 4. 训练
+torchrun --nproc_per_node=8 pretrain_gpt.py \
+    --num-layers 12 --hidden-size 768 --num-attention-heads 12 \
+    --seq-length 2048 --max-position-embeddings 2048 \
+    --micro-batch-size 4 --global-batch-size 32 \
+    --train-iters 1000 \
+    --data-path my_corpus_text_document \
+    --vocab-file gpt2-vocab.json \
+    --merge-file gpt2-merges.txt \
+    --tokenizer-type GPT2BPETokenizer \
+    --split 949,50,1 \
+    --lr 1e-4 --min-lr 1e-5 --lr-warmup-fraction 0.01 \
+    --bf16 \
+    --save ./ckpt --save-interval 500</code></pre>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch05.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">配置系统：arguments.py 全字段拆解</div>
+  </a>
+  <a class="next" href="ch07.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">张量并行 TP 与列并行 / 行并行的实现</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

@@ -1,0 +1,504 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 13 章 · 源码导读 · verl</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({
+  startOnLoad: true,
+  theme: 'neutral',
+  themeVariables: {
+    fontFamily: '-apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", sans-serif',
+    fontSize: '14px',
+    primaryColor: '#fbfaf6',
+    primaryTextColor: '#2a2723',
+    primaryBorderColor: '#8b1538',
+    lineColor: '#4d4a44',
+    secondaryColor: '#f3f1e8',
+    tertiaryColor: '#e9e6d9',
+    background: '#fbfaf6',
+    mainBkg: '#fbfaf6',
+    secondBkg: '#f3f1e8',
+    tertiaryTextColor: '#2a2723',
+    nodeBorder: '#c2bea9',
+    clusterBkg: '#f6f4eb',
+    clusterBorder: '#d6d3c4',
+    titleColor: '#8b1538',
+    edgeLabelBackground: '#fbfaf6',
+    textColor: '#2a2723'
+  },
+  flowchart: { htmlLabels: true, curve: 'basis' }
+});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">verl</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：单机 GRPO 例子</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：Controller / WorkerGro…</a></li>
+      <li><a data-num="05" href="ch05.html">HybridFlow 架构详解</a></li>
+      <li><a data-num="06" href="ch06.html">训练后端：FSDP / Megatron 两条路</a></li>
+      <li><a data-num="07" href="ch07.html">采样后端：vLLM / SGLang / Tensor…</a></li>
+      <li><a data-num="08" href="ch08.html">配置系统：Hydra YAML</a></li>
+      <li><a data-num="09" href="ch09.html">算法：PPO / GRPO / DAPO 及变体</a></li>
+      <li><a data-num="10" href="ch10.html">自定义算法与 reward</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与性能调优</a></li>
+      <li><a data-num="12" href="ch12.html">案例：长思考链 GRPO（R1 风格）</a></li>
+      <li class="current"><a data-num="13" href="ch13.html">源码导读：调用栈与文件地图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">verl</a>
+  <span class="sep">›</span>
+  第 13 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 13</div>
+  <h1>源码导读：调用栈与文件地图</h1>
+  <div class="meta"><span>📌 所有路径基于 verl-project/verl · commit 9c38b8bb1876 。 目标：读完之后你 给 verl 提 PR 时知道改哪个文件 。</span></div>
+</div>
+
+<h2>13.1 顶层目录地图</h2>
+
+<pre><code>verl/
+├── trainer/                              训练入口 + Controller 算法主控
+│   ├── main_ppo.py                       ★ 默认启动入口（async 风格）
+│   ├── main_ppo_sync.py                  ★ 同步 PPO 入口（TransferQueue / agent loop）
+│   ├── main_eval.py                      离线评测入口
+│   ├── main_generation_server.py         独立 generation server
+│   ├── sft_trainer.py / sft_trainer_ray.py  SFT 单进程 / Ray 入口
+│   ├── ppo/
+│   │   ├── ray_trainer.py                ★ RayPPOTrainer.fit() 主循环（1769 行）
+│   │   ├── core_algos.py                 ★ 算法核心（13 个 advantage / 11 个 policy loss）
+│   │   ├── metric_utils.py               metrics 计算与聚合
+│   │   ├── utils.py                      Role enum / need_reference_policy
+│   │   └── ...
+│   ├── distillation/                     在线蒸馏 loss
+│   ├── config/                           ★ Hydra YAML 层叠（algorithm/actor/critic/ref/rollout/...）
+│   ├── constants_ppo.py                  PPO_RAY_RUNTIME_ENV
+│   └── runtime_env.yaml                  Ray runtime 默认环境变量
+├── single_controller/                    Controller + WorkerGroup 抽象
+│   ├── base/                             平台无关基类
+│   │   ├── worker.py                     Worker 基类、@register 装饰器
+│   │   ├── worker_group.py               WorkerGroup / NaiveWorkerGroup / ResourcePool / ClassWithInitArgs
+│   │   └── decorator.py                  Dispatch 枚举（8 种）+ dispatch/collect 函数
+│   └── ray/                              Ray 实现（RayResourcePool / RayWorkerGroup / func_generator）
+├── workers/                              Worker 实现
+│   ├── engine/                           训练引擎抽象（EngineRegistry）
+│   │   ├── base.py                       BaseEngine / EngineRegistry
+│   │   ├── fsdp/                         FSDPEngine / FSDPEngineWithLMHead
+│   │   ├── megatron/                     MegatronEngine{,WithLMHead,WithValueHead}
+│   │   ├── torchtitan/                   TorchTitanEngine
+│   │   ├── veomni/                       VeOmniEngine
+│   │   ├── automodel/                    AutomodelEngine（HF 直跑 / vexact）
+│   │   └── mindspeed/                    华为昇腾
+│   ├── rollout/                          采样后端
+│   │   ├── base.py                       BaseRollout + _ROLLOUT_REGISTRY
+│   │   ├── vllm_rollout/                 vLLM ServerAdapter + BucketedWeightSender
+│   │   ├── sglang_rollout/               SGLang ServerAdapter + PD 分离
+│   │   └── trtllm_rollout/               TensorRT-LLM ServerAdapter
+│   ├── reward_manager/                   reward 计算
+│   │   ├── abstract.py                   AbstractRewardManager
+│   │   ├── registry.py                   REWARD_MANAGER_REGISTRY
+│   │   ├── naive.py / batch.py / dapo.py / prime.py
+│   ├── engine_workers.py                 ★ TrainingWorker / ActorRolloutRefWorker
+│   ├── utils/losses.py                   ppo_loss / value_loss
+│   └── config/                           ★ ActorConfig / CriticConfig / RolloutConfig / EngineConfig
+├── protocol.py                           ★ DataProto / DataProtoFuture / BatchData
+├── base_config.py                        BaseConfig (frozen dataclass)
+├── models/                               transformer 模型实现（多模态 / Megatron 包装）
+├── checkpoint_engine/                    多后端 checkpoint（nccl / hccl / kimi / mooncake / nixl）
+├── model_merger/                         训完导出 HF 格式
+├── third_party/                          第三方集成（vLLM patch 等）
+├── tools/                                工具框架（BaseTool / tool_registry）
+├── utils/                                通用工具 + reward_score + zero_to_fp32 等
+├── experimental/                         2024-2026 新特性温床
+│   ├── agent_loop/                       多轮工具调用 agent
+│   ├── fully_async_policy/               2025-08 全异步训练
+│   ├── one_step_off_policy/              一步 off-policy
+│   ├── transfer_queue/                   零拷贝零 padding 数据通道
+│   ├── reward_loop/                      在线 reward model
+│   ├── teacher_loop/                     在线蒸馏 teacher
+│   └── separation/                       架构变体
+└── recipe/                               子模块：业界 recipe 集合（独立仓 verl-recipe）</code></pre>
+
+<h2>13.2 五条主线代码</h2>
+
+<table>
+  <thead><tr><th style="width:200px">主线</th><th>核心文件</th></tr></thead>
+  <tbody>
+    <tr><td><strong>启动入口</strong></td>          <td><code>trainer/main_ppo.py</code></td></tr>
+    <tr><td><strong>控制主循环</strong></td>         <td><code>trainer/ppo/ray_trainer.py</code></td></tr>
+    <tr><td><strong>算法核心</strong></td>           <td><code>trainer/ppo/core_algos.py</code></td></tr>
+    <tr><td><strong>Worker 实现</strong></td>        <td><code>workers/actor/dp_actor.py</code>、<code>workers/rollout/vllm_rollout.py</code></td></tr>
+    <tr><td><strong>RPC 框架</strong></td>           <td><code>single_controller/ray/base.py</code></td></tr>
+  </tbody>
+</table>
+
+<h2>13.3 从命令行到训练循环的调用栈</h2>
+
+<div class="mermaid">
+flowchart TB
+  CLI["python -m verl.trainer.main_ppo &lt;hydra overrides&gt;"]
+  CLI --> Mn["main_ppo.py · main()"]
+  Mn --> Hyd["Hydra 解析 → 渲染 config"]
+  Hyd --> Ray["ray.init() / ray.attach()"]
+  Ray --> RT["trainer/ppo/ray_trainer.py<br/>RayPPOTrainer(config)"]
+  RT --> WG1["init_workers():<br/>建 ActorRolloutRefWorkerGroup"]
+  RT --> WG2["建 CriticWorkerGroup（PPO 时）"]
+  RT --> WG3["建 RewardModelWorkerGroup（model reward 时）"]
+  WG1 --> Init["WorkerGroup.init_model()<br/>每个 worker 加载模型"]
+  RT --> Fit["trainer.fit()"]
+  Fit --> Loop["for epoch / for batch:<br/>generate → reward → advantage → update"]
+</div>
+
+<h2>13.4 ray_trainer.py：算法主循环</h2>
+
+<p>这是 verl 最重要的一个文件。它的 <code>fit()</code> 函数大约 200-300 行，是<strong>算法工程师工作的主战场</strong>：</p>
+
+<pre><code># 伪代码（接近真实结构）
+def fit(self):
+    for epoch in range(total_epochs):
+        for batch in self.train_dataloader:
+            # 1. rollout：actor 生成 response
+            gen_output = self.actor_rollout_wg.generate_sequences(batch)
+
+            # 2. reference logp
+            ref_log_prob = self.actor_rollout_wg.compute_ref_log_prob(gen_output)
+
+            # 3. critic value（PPO only）
+            if self.use_critic:
+                values = self.critic_wg.compute_values(gen_output)
+
+            # 4. reward
+            reward_tensor = self.reward_fn(gen_output)
+
+            # 5. advantage（grpo / gae / rloo / ...）
+            gen_output = compute_advantage(
+                gen_output,
+                adv_estimator=self.config.algorithm.adv_estimator,
+                ...
+            )
+
+            # 6. 训练 actor
+            for ppo_epoch in range(ppo_epochs):
+                self.actor_rollout_wg.update_actor(gen_output)
+
+            # 7. 训练 critic
+            if self.use_critic:
+                self.critic_wg.update_critic(gen_output)
+
+            # 8. 保存 / 评测
+            if step % save_freq == 0:
+                self._save_checkpoint(...)
+            if step % test_freq == 0:
+                self._evaluate(...)</code></pre>
+
+<p><strong>整个 RLHF 训练循环就这 8 步</strong>。改算法 = 改这 8 步中的某一两步。</p>
+
+<h2>13.5 single_controller/：RPC 透明化的实现</h2>
+
+<table>
+  <thead><tr><th style="width:280px">文件</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>base/worker.py</code></td>             <td>所有 Worker 的基类，含 <code>@register</code> 装饰器</td></tr>
+    <tr><td><code>base/decorator.py</code></td>          <td><code>@register(dispatch_mode=...)</code> 的实现</td></tr>
+    <tr><td><code>base/dispatch.py</code></td>           <td>5 种 dispatch_mode（DP/All-to-all/...）</td></tr>
+    <tr><td><code>ray/base.py</code></td>                <td><code>RayWorkerGroup</code> + <code>RayResourcePool</code></td></tr>
+    <tr><td><code>ray/megatron.py</code></td>            <td>Megatron 的特殊 ResourcePool 打包</td></tr>
+  </tbody>
+</table>
+
+<h2>13.6 workers/actor/dp_actor.py：训练 actor 主循环</h2>
+
+<p>FSDP actor 的 <code>update_actor()</code> 大致结构：</p>
+
+<pre><code>def update_actor(self, data: DataProto) -&gt; DataProto:
+    self._enter_train_mode()        # weight resharding 回训练布局
+
+    for micro_batch in chunked(data):
+        # 前向：算 new logp
+        logits = self.model(micro_batch.input_ids)
+        log_prob = compute_log_prob(logits, micro_batch.labels)
+
+        # ratio
+        ratio = (log_prob - micro_batch.old_log_prob).exp()
+
+        # policy loss（PPO clip）
+        policy_loss = -torch.min(
+            ratio * micro_batch.advantages,
+            ratio.clamp(1-eps, 1+eps) * micro_batch.advantages,
+        ).mean()
+
+        # KL loss（可选）
+        kl_loss = compute_kl_loss(log_prob, micro_batch.ref_log_prob)
+
+        loss = policy_loss + self.kl_loss_coef * kl_loss
+
+        loss.backward()
+
+    self.optimizer.step()</code></pre>
+
+<p>读懂这个函数 = 读懂 verl 训练核心。</p>
+
+<h2>13.7 workers/rollout/vllm_rollout.py：采样后端封装</h2>
+
+<table>
+  <thead><tr><th style="width:280px">方法</th><th>做什么</th></tr></thead>
+  <tbody>
+    <tr><td><code>__init__</code></td>             <td>启动 vLLM <code>LLM</code> engine</td></tr>
+    <tr><td><code>generate_sequences()</code></td>  <td>从 DataProto 取 prompt → vLLM 生成 → 包成 DataProto</td></tr>
+    <tr><td><code>sync_model_weights()</code></td>  <td>actor 权重 → vLLM 权重布局</td></tr>
+    <tr><td><code>offload_model_weights()</code></td><td>rollout 完，把 vLLM 内存释放</td></tr>
+  </tbody>
+</table>
+
+<p>新接入一个采样后端 = 模仿这个文件写一个新的 <code>SGLangRollout</code> 或 <code>MyRollout</code>。</p>
+
+<h2>13.8 workers/sharding_manager/：训推权重对接</h2>
+
+<table>
+  <thead><tr><th style="width:280px">文件</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>fsdp_vllm.py</code></td>           <td>FSDP ↔ vLLM TP 布局变换</td></tr>
+    <tr><td><code>megatron_vllm.py</code></td>       <td>Megatron ↔ vLLM 变换（含 EP）</td></tr>
+    <tr><td><code>fsdp_sglang.py</code></td>         <td>FSDP ↔ SGLang</td></tr>
+  </tbody>
+</table>
+
+<p>遇到新模型架构 rollout 报形状错，多半要在这里加 special case。</p>
+
+<h2>13.9 trainer/ppo/core_algos.py：算法核心</h2>
+
+<table>
+  <thead><tr><th style="width:280px">函数</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>compute_gae_advantage_return</code></td>           <td>GAE 经典实现</td></tr>
+    <tr><td><code>compute_grpo_outcome_advantage</code></td>          <td>GRPO 组内归一</td></tr>
+    <tr><td><code>compute_rloo_outcome_advantage</code></td>          <td>RLOO leave-one-out</td></tr>
+    <tr><td><code>compute_reinforce_plus_plus_outcome_advantage</code></td><td>REINFORCE++</td></tr>
+    <tr><td><code>compute_policy_loss</code></td>                     <td>PPO clip policy loss</td></tr>
+    <tr><td><code>kl_penalty</code></td>                              <td>kl / abs / mse / low_var_kl / full</td></tr>
+  </tbody>
+</table>
+
+<p>新算法 = 在这里加一个 <code>compute_my_advantage</code> + dispatch 一行 case。</p>
+
+<h2>13.10 阅读路线总结</h2>
+
+<ol>
+  <li><strong>跑通 ch03 单机 GRPO 例子</strong>：先有手感；</li>
+  <li>读 <code>trainer/ppo/ray_trainer.py · fit()</code>：理解主循环 8 步；</li>
+  <li>读 <code>trainer/ppo/core_algos.py</code>：理解算法侧；</li>
+  <li>读 <code>single_controller/ray/base.py</code>：理解 RPC 透明化；</li>
+  <li>读 <code>workers/actor/dp_actor.py</code>：理解训练实现；</li>
+  <li>读 <code>workers/rollout/vllm_rollout.py</code>：理解推理对接；</li>
+  <li>看一遍 <code>workers/sharding_manager/fsdp_vllm.py</code>：理解 hybrid engine 的"魔法"。</li>
+</ol>
+
+<h2>13.11 想给 verl 提 PR？从这些地方入手</h2>
+
+<table>
+  <thead><tr><th style="width:240px">改动类型</th><th>对应文件</th></tr></thead>
+  <tbody>
+    <tr><td>新 advantage 算法</td>                   <td><code>trainer/ppo/core_algos.py</code> 加函数 + dispatch</td></tr>
+    <tr><td>新 reward 函数</td>                       <td><code>utils/reward_score/&lt;new&gt;.py</code> + 注册到 <code>__init__.py</code></td></tr>
+    <tr><td>新采样后端</td>                            <td><code>workers/rollout/&lt;new&gt;_rollout.py</code></td></tr>
+    <tr><td>新训练后端</td>                            <td><code>workers/engine/&lt;new&gt;_engine.py</code> + 对应 actor/critic 实现</td></tr>
+    <tr><td>支持新模型架构</td>                         <td><code>workers/sharding_manager/</code> 加变换规则</td></tr>
+    <tr><td>新 worker 角色（如 evaluator）</td>          <td>新建 <code>workers/&lt;new&gt;_worker.py</code></td></tr>
+    <tr><td>新数据集预处理</td>                         <td><code>examples/data_preprocess/&lt;dataset&gt;.py</code></td></tr>
+    <tr><td>新配置字段</td>                             <td><code>trainer/config/</code> YAML + dataclass</td></tr>
+  </tbody>
+</table>
+
+<h2>13.12 延伸阅读</h2>
+
+<table>
+  <thead><tr><th style="width:280px">资源</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td>GitHub <code>verl-project/verl</code></td>           <td>主仓库</td></tr>
+    <tr><td>GitHub <code>verl-project/verl-recipe</code></td>    <td>R1 / DAPO 等业界 recipe</td></tr>
+    <tr><td>GitHub <code>verl-project/verl-omni</code></td>      <td>扩散与多模态后训练</td></tr>
+    <tr><td>GitHub <code>verl-project/vexact</code></td>         <td>"零失配" rollout</td></tr>
+    <tr><td><a href="https://verl.readthedocs.io">verl.readthedocs.io</a></td><td>官方文档</td></tr>
+    <tr><td><a href="https://deepwiki.com/verl-project/verl">deepwiki.com/verl-project/verl</a></td><td>AI 生成的代码 wiki</td></tr>
+    <tr><td><a href="https://arxiv.org/abs/2409.19256">HybridFlow 论文</a></td><td>理论基础</td></tr>
+    <tr><td><a href="../13-openrlhf/index.html">本目录 OpenRLHF 那本书</a></td><td>对比另一种 RLHF 框架设计</td></tr>
+    <tr><td><a href="../12-trl/index.html">本目录 TRL 那本书</a></td><td>对比单机风格 RLHF</td></tr>
+  </tbody>
+</table>
+
+<h2>13.13 <code>RayPPOTrainer.fit()</code> 真实代码地图</h2>
+
+<p>fit() 的伪代码 13.4 已经给过，下表是<strong>真实 line 锚点</strong>。基于 <code>verl/trainer/ppo/ray_trainer.py</code>（commit <code>9c38b8bb1876</code>）：</p>
+
+<table>
+  <thead><tr><th style="width:50px">序</th><th>行号</th><th>marker</th><th>做什么</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td>1361</td><td><code>fit()</code> 入口</td>                  <td>整个 PPO 训练循环</td></tr>
+    <tr><td>2</td><td>1466</td><td><code>"gen"</code></td>                       <td>调 <code>async_rollout_manager.generate_sequences()</code>，rollout</td></tr>
+    <tr><td>3</td><td>1517</td><td><code>"reward"</code></td>                    <td><code>_compute_reward_colocate()</code> 或 <code>extract_reward(batch)</code></td></tr>
+    <tr><td>4</td><td>1532–1541</td><td><code>"old_log_prob"</code></td>          <td>bypass mode 复用 rollout logp；decoupled 调 <code>_compute_old_log_prob()</code></td></tr>
+    <tr><td>5</td><td>1577</td><td><code>"RefPolicy"</code></td>                 <td><code>_compute_ref_log_prob()</code>（如果 use_reference_policy）</td></tr>
+    <tr><td>6</td><td>1583</td><td><code>"values"</code></td>                    <td><code>_compute_values()</code>（如果 use_critic，即 GAE）</td></tr>
+    <tr><td>7</td><td>1587</td><td><code>"adv"</code></td>                       <td><code>compute_advantage()</code>，按 13 种 estimator 之一</td></tr>
+    <tr><td>8</td><td>1599</td><td><code>"apply_kl_penalty"</code></td>          <td>如果 <code>algorithm.use_kl_in_reward=True</code></td></tr>
+    <tr><td>9</td><td>1615</td><td>rollout IS 矫正</td>                          <td>decoupled mode 应用 importance ratio</td></tr>
+    <tr><td>10</td><td>1624</td><td>compute_advantage 实际调度</td>              <td>dispatch 到具体 estimator 函数</td></tr>
+    <tr><td>11</td><td>1636</td><td><code>"update_critic"</code></td>            <td>critic mini-batch 更新（如果 use_critic）</td></tr>
+    <tr><td>12</td><td>1642</td><td>critic warmup</td>                            <td>warmup 阶段只更新 critic 不动 actor</td></tr>
+    <tr><td>13</td><td>~1660</td><td><code>"update_actor"</code></td>             <td>actor mini-batch 更新</td></tr>
+    <tr><td>14</td><td>1669–1670</td><td>checkpoint 触发</td>                    <td>步数到 / ESI 即将到期</td></tr>
+    <tr><td>15</td><td>1674</td><td><code>checkpoint_manager.update_weights()</code></td><td>actor 权重同步到 rollout</td></tr>
+    <tr><td>16</td><td>1711–1746</td><td>metrics 聚合</td>                       <td><code>compute_data_metrics / timing_metrics / throughout_metrics / variance_proxy_metrics / spec_decode_metrics</code></td></tr>
+  </tbody>
+</table>
+
+<h2>13.14 <code>ActorRolloutRefWorker.update_weights()</code> 完整路径</h2>
+
+<p>ch05.10 介绍过 update_weights 的两种 mode。源码在 <code>verl/workers/engine_workers.py:659–738</code>，按行号展开 naive 模式 5 步：</p>
+
+<table>
+  <thead><tr><th style="width:80px">行</th><th>动作</th></tr></thead>
+  <tbody>
+    <tr><td>689</td><td>判定 mode：<code>naive</code> vs 其他（checkpoint-engine 路径）</td></tr>
+    <tr><td>699</td><td><code>rollout.resume(tags=["weights"])</code> —— 唤醒 vLLM/SGLang server，腾出权重空间</td></tr>
+    <tr><td>703–704</td><td><code>actor.engine.get_per_tensor_param(layered_summon, base_sync_done)</code> 生成 (name, tensor) 流</td></tr>
+    <tr><td>709</td><td>LoRA 时 <code>sleep_level=1</code>（base 留 GPU），否则 <code>=2</code></td></tr>
+    <tr><td>721</td><td><code>rollout.update_weights(per_tensor_param, peft_config=..., global_steps=...)</code></td></tr>
+    <tr><td>734</td><td><code>rollout.release()</code> —— 释放 rollout 端的临时内存</td></tr>
+  </tbody>
+</table>
+
+<p>对应到 vLLM ServerAdapter（<code>vllm_rollout.py</code>）：</p>
+
+<table>
+  <thead><tr><th style="width:80px">行</th><th>动作</th></tr></thead>
+  <tbody>
+    <tr><td>61</td><td>ServerAdapter 类定义</td></tr>
+    <tr><td>85–88</td><td>计算 replica_rank / rollout_rank</td></tr>
+    <tr><td>91–95</td><td>sleep_level 决策</td></tr>
+    <tr><td>108</td><td>ZMQ IPC handle 协商</td></tr>
+    <tr><td>119</td><td><code>_execute_method()</code> —— Ray RPC dispatcher</td></tr>
+    <tr><td>150–162</td><td><code>resume() / release()</code> 走 collective_rpc 到 vllm server</td></tr>
+    <tr><td>165–192</td><td><code>update_weights()</code> 用 BucketedWeightSender 流式发权重</td></tr>
+  </tbody>
+</table>
+
+<h2>13.15 <code>EngineRegistry</code> 与所有训练后端的"找类"</h2>
+
+<p>"我用 strategy: fsdp，最后实例化的到底是哪个类？"答：</p>
+
+<pre><code>EngineRegistry._registry[model_type][backend][device]</code></pre>
+
+<p>常见组合的实际类（来自 <code>verl/workers/engine/__init__.py:14–65</code>）：</p>
+
+<table>
+  <thead><tr><th>用户角色</th><th>strategy</th><th>实际实例</th></tr></thead>
+  <tbody>
+    <tr><td>actor</td>             <td>fsdp</td>            <td><code>FSDPEngineWithLMHead</code></td></tr>
+    <tr><td>actor</td>             <td>megatron</td>        <td><code>MegatronEngineWithLMHead</code></td></tr>
+    <tr><td>critic</td>            <td>fsdp</td>            <td><code>FSDPEngineWithValueHead</code>（若存在；否则 base FSDPEngine 加 value head wrapper）</td></tr>
+    <tr><td>critic</td>            <td>megatron</td>        <td><code>MegatronEngineWithValueHead</code></td></tr>
+    <tr><td>ref</td>               <td>fsdp / megatron</td> <td>同 actor 但 <code>forward_only=True</code></td></tr>
+    <tr><td>actor</td>             <td>torchtitan</td>      <td><code>TorchTitanEngine</code></td></tr>
+    <tr><td>actor</td>             <td>veomni</td>           <td><code>VeOmniEngine</code>（多模态）</td></tr>
+    <tr><td>actor</td>             <td>automodel</td>        <td><code>AutomodelEngine</code>（vexact / 调试）</td></tr>
+  </tbody>
+</table>
+
+<h2>13.16 跟着测试读 API</h2>
+
+<p>verl 自带丰富 unit tests，是"我想看这个 feature 怎么用最小化"的最快入口。下表是几份高密度的：</p>
+
+<table>
+  <thead><tr><th style="width:340px">测试文件</th><th>示范了什么</th></tr></thead>
+  <tbody>
+    <tr><td><code>tests/test_protocol.py</code></td>                                           <td>DataProto chunk / concat / select_idxs 全套用法</td></tr>
+    <tr><td><code>tests/single_controller/test_worker_group.py</code></td>                     <td>WorkerGroup / Dispatch 各模式</td></tr>
+    <tr><td><code>tests/single_controller/test_register_decorator.py</code></td>              <td>@register 装饰器各 dispatch_mode 的真实行为</td></tr>
+    <tr><td><code>tests/workers/engine/test_fsdp_engine.py</code></td>                         <td>FSDPEngine 构造 + train/eval batch 最小例</td></tr>
+    <tr><td><code>tests/workers/rollout/test_vllm_rollout.py</code></td>                       <td>vLLM rollout 单独跑（绕过整个 trainer）</td></tr>
+    <tr><td><code>tests/workers/reward_manager/test_naive_reward.py</code></td>               <td>规则 reward 的样本流</td></tr>
+    <tr><td><code>tests/trainer/ppo/test_core_algos.py</code></td>                             <td>13 种 advantage estimator 的数值正确性</td></tr>
+    <tr><td><code>tests/tools/test_base_tool.py</code></td>                                    <td>BaseTool 接口</td></tr>
+  </tbody>
+</table>
+
+<p>跑测试的标准命令：<code>cd repos/verl && pytest tests/test_protocol.py -xv</code>。<code>-x</code> 在第一个失败处停，<code>-v</code> 看每条 test 名字。</p>
+
+<h2>13.17 阅读路线（升级版）</h2>
+
+<p>整合本书所有锚点，给一个目标导向的 7 天阅读路线：</p>
+
+<table>
+  <thead><tr><th style="width:80px">天</th><th>目标</th><th>主要文件</th></tr></thead>
+  <tbody>
+    <tr><td>D1</td><td>跑通最小 GRPO</td>             <td>ch03 步骤 + <code>examples/grpo_trainer/run_qwen3_4b_fsdp.sh</code></td></tr>
+    <tr><td>D2</td><td>理解 controller 装配</td>      <td><code>main_ppo.py:39 / 52 / 111 (TaskRunner)</code></td></tr>
+    <tr><td>D3</td><td>啃完主循环</td>                 <td><code>ray_trainer.py:1361 fit()</code> + 13.13 line 表</td></tr>
+    <tr><td>D4</td><td>RPC 透明化机制</td>             <td><code>single_controller/base/decorator.py:26</code> + <code>ray/base.py:48 func_generator</code></td></tr>
+    <tr><td>D5</td><td>worker 内的实际计算</td>         <td><code>workers/engine_workers.py:76 TrainingWorker / 434 ActorRolloutRefWorker</code></td></tr>
+    <tr><td>D6</td><td>训推权重桥接</td>                <td><code>workers/engine/base.py:150 get_per_tensor_param</code> + <code>workers/rollout/vllm_rollout/vllm_rollout.py:165 update_weights</code></td></tr>
+    <tr><td>D7</td><td>算法细节 + 新特性</td>            <td><code>trainer/ppo/core_algos.py</code> 13 个 estimator + 11 个 loss；扫一眼 <code>experimental/</code></td></tr>
+  </tbody>
+</table>
+
+<p>跑完这 7 天，verl 90% 的代码不再陌生。剩下 10%（多模态 / VLA / verl-omni）是 niche，到需要时再读对应子目录。</p>
+
+<h2>13.18 想给 verl 提 PR？升级版索引</h2>
+
+<table>
+  <thead><tr><th style="width:260px">改动类型</th><th>对应文件 / 注册点</th></tr></thead>
+  <tbody>
+    <tr><td>新 advantage estimator</td>            <td><code>trainer/ppo/core_algos.py</code> + <code>@register_adv_est("name")</code></td></tr>
+    <tr><td>新 policy loss</td>                    <td><code>core_algos.py</code> + <code>@register_policy_loss("name")</code></td></tr>
+    <tr><td>新 reward manager</td>                  <td><code>workers/reward_manager/&lt;name&gt;.py</code> + <code>@register("name")</code></td></tr>
+    <tr><td>新 reward 规则</td>                     <td><code>utils/reward_score/&lt;name&gt;.py</code> + 在 <code>__init__.py</code> 加 <code>data_source</code> 映射</td></tr>
+    <tr><td>新 rollout 后端</td>                    <td><code>workers/rollout/&lt;name&gt;_rollout/</code> + 在 <code>rollout/base.py:83 _ROLLOUT_REGISTRY</code> 注册</td></tr>
+    <tr><td>新 training 后端</td>                    <td><code>workers/engine/&lt;name&gt;/</code> + 在 <code>engine/__init__.py</code> 导出 + <code>EngineRegistry.register</code></td></tr>
+    <tr><td>新 worker 角色</td>                     <td><code>workers/&lt;new&gt;_worker.py</code> + <code>trainer/ppo/utils.py Role enum</code></td></tr>
+    <tr><td>新工具</td>                              <td><code>tools/&lt;name&gt;_tool.py</code> 继承 <code>BaseTool</code></td></tr>
+    <tr><td>新模型支持（kernel inject）</td>          <td><code>third_party/vllm/</code> 或 <code>third_party/sglang/</code> 加 patch</td></tr>
+    <tr><td>新算法 recipe</td>                      <td><code>verl-recipe</code> 独立仓而非主仓</td></tr>
+  </tbody>
+</table>
+
+<div class="callout tip">
+  <span class="label">恭喜</span>
+  到这里你已经读完了 verl 中文 tutorial 的全部 13 章。
+  这本书在 commit <code>9c38b8bb1876</code> 上是精确的；verl 高速演进，
+  关注 <code>verl-project</code> 组织下的新仓库（recipe / vexact / verl-omni）来跟进前沿。
+</div>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch12.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">案例：长思考链 GRPO（R1 风格）</div>
+  </a>
+  <span></span>
+</div>
+</main>
+</div>
+</body>
+</html>

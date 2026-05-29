@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 11 章 · 常见错误 · Axolotl</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Axolotl</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装：Docker / Modal / 本地</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 QLoRA</a></li>
+    <li><a data-num="04" href="ch04.html">配置文件结构</a></li>
+    <li><a data-num="05" href="ch05.html">数据集格式与 type</a></li>
+    <li><a data-num="06" href="ch06.html">训练算法</a></li>
+    <li><a data-num="07" href="ch07.html">PEFT 与量化</a></li>
+    <li><a data-num="08" href="ch08.html">DeepSpeed / FSDP</a></li>
+    <li><a data-num="09" href="ch09.html">自定义 prompt 模板</a></li>
+    <li><a data-num="10" href="ch10.html">实战 Hermes 风格对话</a></li>
+    <li class="current"><a data-num="11" href="ch11.html">常见错误与社区资源</a></li>
+    <li><a data-num="12" href="ch12.html">导出与 Inference</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">Axolotl</a><span class="sep">›</span>第 11 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 11</div>
+  <h1>常见错误与社区资源</h1>
+  <div class="meta"><span>📌 commit <code>ab1a0d8</code></span><span>从 YAML 报错到 OOM</span></div>
+</div>
+
+<p class="lead">Axolotl 错误大多在 YAML 验证、数据 tokenize、多卡通信三类。本章按高频列。</p>
+
+<h2 class="section"><span class="secnum">11.1</span>YAML 类</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>"AxolotlInputConfig" validation error</td><td>看错误 path，通常是字段拼错或类型错</td></tr>
+    <tr><td>"datasets must be a list"</td><td>datasets 必须是 list[dict]，每个 dict 有 path + type</td></tr>
+    <tr><td>"adapter qlora requires load_in_4bit"</td><td>两个字段成对出现</td></tr>
+    <tr><td>"sequence_len &gt; model max_position_embeddings"</td><td>用 rope_scaling 扩；或减 sequence_len</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.2</span>数据 / Tokenize 类</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>"unknown type 'xxx'"</td><td>type 拼错；或自定义文件没放对位置</td></tr>
+    <tr><td>tokenize 后 labels 全 -100</td><td>roles 字段没列全 assistant 别名</td></tr>
+    <tr><td>tokenize 巨慢</td><td>开 dataset_processes: 16；删 dataset_prepared_path 重新跑</td></tr>
+    <tr><td>"index out of range"</td><td>chat_template 与数据列对不上；调试 tokenize</td></tr>
+    <tr><td>train_size = 0</td><td>val_set_size 太大；或数据 split 写错</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.3</span>训练 / OOM 类</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>OOM 第 0 step</td><td>开 gradient_checkpointing；降 micro_batch_size；考虑 QLoRA</td></tr>
+    <tr><td>OOM 中途</td><td>显存碎片化；<code>PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True</code></td></tr>
+    <tr><td>NaN loss</td><td>lr 太大；或 fp16 而非 bf16；或 grad clip 失效</td></tr>
+    <tr><td>loss 不降</td><td>tokenizer 跟 base 不匹配；或 chat_template 反了</td></tr>
+    <tr><td>save 极慢</td><td>多卡 ZeRO-3 save；开 <code>save_only_model: true</code></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.4</span>多卡 / 分布式</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>"NCCL timeout"</td><td>多机网络问题；查 NCCL_SOCKET_IFNAME</td></tr>
+    <tr><td>FSDP + LoRA 报错</td><td><code>fsdp_use_orig_params: true</code></td></tr>
+    <tr><td>DeepSpeed ZeRO-3 + LoRA 训不动</td><td>升级 peft &gt;= 0.13</td></tr>
+    <tr><td>多机 dataset 加载冲突</td><td>用 NFS 共享路径，或先在节点 0 preprocess</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.5</span>调试技巧</h2>
+
+<pre><code># 1) 用小模型先跑通
+base_model: meta-llama/Llama-3.2-1B
+num_epochs: 1
+val_set_size: 0.0
+
+# 2) preprocess only
+axolotl preprocess my.yml --debug
+# 输出 tokenize 结果，看第一条样本
+
+# 3) 看 verbose
+export AXOLOTL_LOG_LEVEL=DEBUG
+export NCCL_DEBUG=INFO
+
+# 4) sanity-check：单卡 1 step
+micro_batch_size: 1
+max_steps: 1</code></pre>
+
+<h2 class="section"><span class="secnum">11.6</span>社区资源</h2>
+
+<ul>
+  <li><strong>GitHub</strong>：<code>https://github.com/axolotl-ai-cloud/axolotl</code>（11k+ ⭐）</li>
+  <li><strong>Discord</strong>：链接在 README，社区最活跃；YAML 调试基本都在这问；</li>
+  <li><strong>官方文档</strong>：<code>https://axolotl.continuumlabs.ai/</code>；</li>
+  <li><strong>Modal Cloud 模板</strong>：仓库 <code>examples/modal/</code>；</li>
+  <li><strong>每月 release notes</strong>：跟 PR；</li>
+  <li><strong>Hermes / NousResearch / Teknium 案例</strong>：Hugging Face 上模型卡片基本都贴 Axolotl YAML。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">11.7</span>17 个 Integrations 速查</h2>
+
+<p>v2026 之后 <code>src/axolotl/integrations/</code> 已经有 17 个插件，比单纯的 LoRA / DPO 更丰富。每个都通过 <code>plugins:</code> 字段启用：</p>
+
+<table>
+  <thead><tr><th style="width:200px">integration</th><th>用途</th><th>典型场景</th></tr></thead>
+  <tbody>
+    <tr><td><code>kernels</code></td>           <td>Triton kernel 集合（ScatterMoE LoRA 等）</td>   <td>MoE LoRA 加速</td></tr>
+    <tr><td><code>liger</code></td>             <td>Liger Kernel fused 算子</td>                     <td>SFT 加速 +20% / 省 60% 显存</td></tr>
+    <tr><td><code>cut_cross_entropy</code></td>  <td>分块 CE 算 logits</td>                          <td>大词表模型（200K+）省显存</td></tr>
+    <tr><td><code>kd</code>（Knowledge Distillation）</td><td>师生训练，offline/online KD</td>      <td>压缩大模型</td></tr>
+    <tr><td><code>diffusion</code></td>          <td>文本扩散模型训练</td>                          <td>Diffusion LM</td></tr>
+    <tr><td><code>expert_parallel</code></td>     <td>MoE expert 跨 GPU 并行</td>                    <td>大 MoE 训练</td></tr>
+    <tr><td><code>eaft</code></td>               <td>Entropy-Aware Focal Training</td>               <td>长上下文 loss 权重</td></tr>
+    <tr><td><code>spectrum</code></td>           <td>谱分析（SNR） 数据质量</td>                    <td>训练前数据筛</td></tr>
+    <tr><td><code>grokfast</code></td>           <td>梯度预测优化器</td>                            <td>稳定 grokking</td></tr>
+    <tr><td><code>mora</code></td>               <td>Mixture of Rank Adaptation</td>                 <td>LoRA 替代</td></tr>
+    <tr><td><code>nemo_gym</code></td>           <td>NVIDIA NeMo Gym RL 环境</td>                    <td>agent / 指令任务 reward</td></tr>
+    <tr><td><code>hatchery</code></td>           <td>自定义 RL trainer 脚手架</td>                  <td>研究用</td></tr>
+    <tr><td><code>lm_eval</code></td>             <td>lm-evaluation-harness</td>                     <td>MMLU/ARC/HellaSwag 评测</td></tr>
+    <tr><td><code>lm_compressor</code></td>       <td>Neural Magic 压缩工具</td>                     <td>训后量化 / 剪枝</td></tr>
+    <tr><td><code>densemixer</code></td>          <td>Dense + Sparse 层混合</td>                     <td>架构实验</td></tr>
+    <tr><td><code>swanlab</code></td>             <td>SwanLab 实验跟踪（W&amp;B 国产替代）</td>     <td>国内训练监控</td></tr>
+    <tr><td><code>grpo</code></td>                <td>GRPO + 内置 reward 函数</td>                   <td>R1 风格推理</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">11.8</span><code>--sweep</code>：超参 sweep</h2>
+
+<p>跑 6 组学习率试试好坏，不用写 6 份 yaml。来源 <code>cli/main.py:98–137</code>：</p>
+
+<pre><code># sweep.yaml
+learning_rate: [1e-5, 5e-5, 1e-4, 2e-4, 5e-4]
+lora_r: [8, 16, 32]
+
+# 触发笛卡尔积 5 × 3 = 15 个实验
+axolotl train base.yml --sweep sweep.yaml</code></pre>
+
+<p>每个组合输出独立目录（<code>output_dir-lr=1e-5-r=8/</code> 等）。Axolotl 自动跑 + 收集 metric。</p>
+
+<h2 class="section"><span class="secnum">11.9</span><code>agent-docs</code>：让 LLM 自己读文档</h2>
+
+<p>2026 后新增的有意思命令：<code>axolotl agent-docs</code> 把 Axolotl 文档转成<strong>结构化、单文档、不超 token-budget 的形式</strong>，给 AI agent（Cursor / Cline / Aider 等）灌进上下文：</p>
+
+<pre><code>axolotl agent-docs                    # 默认 quickstart
+axolotl agent-docs --list             # 列所有 topic
+axolotl agent-docs grpo               # GRPO topic
+axolotl agent-docs config-schema      # 配置 schema</code></pre>
+
+<p>给 Claude / GPT-4 写 axolotl YAML 时<strong>把这段 paste 进 system prompt</strong>，让 agent 不会瞎编字段。</p>
+
+<h2 class="section"><span class="secnum">11.10</span>这章你需要带走的</h2>
+<ul>
+  <li>三大错误类：YAML 校验 / tokenize / 分布式；</li>
+  <li>调试黄金法则：先小模型 + preprocess only 跑通；</li>
+  <li>FSDP + LoRA 必须 fsdp_use_orig_params: true；</li>
+  <li>Discord 是最快的求助渠道。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch10.html"><div class="direction">← 上一章</div><div class="title">实战 Hermes 风格对话</div></a>
+  <a class="next" href="ch12.html"><div class="direction">下一章 →</div><div class="title">导出与 Inference</div></a>
+</div>
+</main></div></body></html>

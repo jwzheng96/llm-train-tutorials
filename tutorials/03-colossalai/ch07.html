@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 7 章 · ShardFormer 自动切模型 · ColossalAI</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'neutral',themeVariables:{fontFamily:'-apple-system,sans-serif',primaryColor:'#fbfaf6',primaryTextColor:'#2a2723',primaryBorderColor:'#8b1538',lineColor:'#4d4a44',background:'#fbfaf6'}});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">ColossalAI</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：单卡到 8 卡</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：Booster / Plugin / ShardFormer</a></li>
+      <li><a data-num="05" href="ch05.html">Gemini 异构显存</a></li>
+      <li><a data-num="06" href="ch06.html">HybridParallelPlugin</a></li>
+      <li class="current"><a data-num="07" href="ch07.html">ShardFormer 自动切模型</a></li>
+      <li><a data-num="08" href="ch08.html">实战：Colossal-LLaMA 中文增强</a></li>
+      <li><a data-num="09" href="ch09.html">实战：ColossalChat RLHF</a></li>
+      <li><a data-num="10" href="ch10.html">性能优化</a></li>
+      <li><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+      <li><a data-num="12" href="ch12.html">Checkpoint 与 HF 互转</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读与生态</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">ColossalAI</a>
+  <span class="sep">›</span>
+  第 7 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 07</div>
+  <h1>ShardFormer：自动按 layer 切模型</h1>
+  <div class="meta">
+    <span>📌 commit <code>4f9953be335e</code></span>
+    <span>把"重写模型支持 TP"的成本从几百行降到 0 行</span>
+  </div>
+</div>
+
+<p class="lead">
+  Megatron 的 TP 要重写模型；ColossalAI 想让你直接用 HuggingFace 的 <code>LlamaForCausalLM</code> 也能 TP。
+  ShardFormer 就是这件事的实现。本章把它的内部机制拆给你看。
+</p>
+
+<h2 class="section"><span class="secnum">7.1</span>问题：HF 模型的"原版 Linear" + Megatron 的"并行 Linear"</h2>
+
+<p>看一段 HuggingFace 原版 LLaMA：</p>
+
+<pre><code># transformers/models/llama/modeling_llama.py
+class LlamaAttention(nn.Module):
+    def __init__(self, config):
+        ...
+        self.q_proj = nn.Linear(d, d, bias=False)
+        self.k_proj = nn.Linear(d, d_kv, bias=False)
+        self.v_proj = nn.Linear(d, d_kv, bias=False)
+        self.o_proj = nn.Linear(d, d, bias=False)
+        ...</code></pre>
+
+<p>它用的是 <strong>普通 nn.Linear</strong>，单卡跑没问题，但要在多卡 TP 上跑就缺三件事：</p>
+
+<ol>
+  <li>把 weight 沿合适维度切到多张卡；</li>
+  <li>forward 时插入 all-reduce / all-gather / scatter；</li>
+  <li>backward 时插入对应的反向通信。</li>
+</ol>
+
+<p>这就是 Megatron 当年要把模型整个重写一遍的原因——他们的 <code>ColumnParallelLinear</code>、<code>RowParallelLinear</code> 把这三件事都内置了。</p>
+
+<h2 class="section"><span class="secnum">7.2</span>ShardFormer 的思路：替换不重写</h2>
+
+<p>ShardFormer 不要求你重写模型，而是<strong>在运行时把 nn.Linear 替换成 Colossal 自家的 ParallelLinear</strong>。整个流程：</p>
+
+<div class="mermaid">
+flowchart TB
+  Step1["1. 调 HF: AutoModel.from_pretrained()"]
+  Step2["2. booster.boost(model)"]
+  Step3["3. plugin.configure() 调用 ShardFormer.optimize()"]
+  Step4["4. ShardFormer 读 policy"]
+  Step5["5. policy 列出: 哪些子 module → 换成什么"]
+  Step6["6. 遍历模型, 找到目标 module"]
+  Step7["7. 用 ColumnParallelLinear / RowParallelLinear 替换"]
+  Step8["8. 同时把 weight 沿对应维度切并分发"]
+  Step9["9. 返回改造后的模型 (API 完全兼容 HF)"]
+  Step1 --> Step2 --> Step3 --> Step4 --> Step5 --> Step6 --> Step7 --> Step8 --> Step9
+</div>
+
+<h2 class="section"><span class="secnum">7.3</span>核心入口：ShardFormer.optimize()</h2>
+
+<p>看 <code>colossalai/shardformer/shard/sharder.py</code>：</p>
+
+<pre><code>class ModelSharder:
+    def __init__(self, model, policy, shard_config):
+        self.model = model
+        self.policy = policy            # 该模型的 Policy 实例
+        self.shard_config = shard_config
+
+    def shard(self):
+        # 1) 把 policy.preprocess_module() 跑一遍（注入 config）
+        self.policy.preprocess()
+        # 2) 拿 module_policy()，决定怎么替换
+        policy_map = self.policy.module_policy()
+        # 3) 递归遍历 model.named_modules()
+        for name, module in self.model.named_modules():
+            if type(module) in policy_map:
+                self._replace_sub_module(module, policy_map[type(module)])
+        # 4) 调 policy.postprocess()（如绑定 weight）
+        self.policy.postprocess()</code></pre>
+
+<p>这就是 <strong>"按 module type 匹配 + 子模块替换"</strong> 的全部核心，剩下都是细节。</p>
+
+<h2 class="section"><span class="secnum">7.4</span>Policy 的标准模板</h2>
+
+<p>每个支持的模型在 <code>colossalai/shardformer/policies/</code> 下都有一个 policy。看 LLaMA 的简化版：</p>
+
+<pre><code># colossalai/shardformer/policies/llama.py
+class LlamaPolicy(Policy):
+
+    def config_sanity_check(self):
+        pass
+
+    def preprocess(self):
+        # 把 num_attention_heads / num_key_value_heads 按 tp_size 切
+        if self.shard_config.tensor_parallel_size &gt; 1:
+            assert self.model.config.num_attention_heads % tp == 0
+            self.model.config.num_attention_heads //= tp
+            self.model.config.num_key_value_heads //= tp
+
+    def module_policy(self) -&gt; Dict[nn.Module, ModulePolicyDescription]:
+        return {
+            LlamaAttention: ModulePolicyDescription(
+                attribute_replacement={...},
+                sub_module_replacement=[
+                    SubModuleReplacementDescription(
+                        suffix="q_proj",
+                        target_module=Linear1D_Col,
+                    ),
+                    SubModuleReplacementDescription(
+                        suffix="k_proj",
+                        target_module=Linear1D_Col,
+                    ),
+                    SubModuleReplacementDescription(
+                        suffix="v_proj",
+                        target_module=Linear1D_Col,
+                    ),
+                    SubModuleReplacementDescription(
+                        suffix="o_proj",
+                        target_module=Linear1D_Row,
+                    ),
+                ],
+                method_replacement={
+                    "forward": llama_attention_forward,  # 自定义 forward
+                },
+            ),
+            LlamaMLP: ModulePolicyDescription(
+                sub_module_replacement=[
+                    SubModuleReplacementDescription(suffix="gate_proj", target_module=Linear1D_Col),
+                    SubModuleReplacementDescription(suffix="up_proj",   target_module=Linear1D_Col),
+                    SubModuleReplacementDescription(suffix="down_proj", target_module=Linear1D_Row),
+                ],
+            ),
+            LlamaDecoderLayer: ModulePolicyDescription(
+                sub_module_replacement=[
+                    SubModuleReplacementDescription(
+                        suffix="input_layernorm",
+                        target_module=FusedRMSNorm,
+                    ),
+                    SubModuleReplacementDescription(
+                        suffix="post_attention_layernorm",
+                        target_module=FusedRMSNorm,
+                    ),
+                ],
+            ),
+        }
+
+    def postprocess(self):
+        return self.model</code></pre>
+
+<h3>三个核心字段</h3>
+
+<table>
+  <thead><tr><th>字段</th><th>作用</th></tr></thead>
+  <tbody>
+    <tr>
+      <td><code>attribute_replacement</code></td>
+      <td>替换该 module 的某些属性（如 hidden_size //= tp_size）</td>
+    </tr>
+    <tr>
+      <td><code>sub_module_replacement</code></td>
+      <td>把指定 suffix 的子 module 换成 target_module（核心）</td>
+    </tr>
+    <tr>
+      <td><code>method_replacement</code></td>
+      <td>把 module 的某个方法（通常是 forward）替换成自定义函数</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">7.5</span>替换用的 layer 库</h2>
+
+<p>看 <code>colossalai/shardformer/layer/</code>，主要类：</p>
+
+<table>
+  <thead><tr><th>类</th><th>对应原版</th><th>切法</th><th>典型用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>Linear1D_Col</code></td>            <td><code>nn.Linear</code></td>  <td>沿 output 维列切</td><td>QKV / gate / up</td></tr>
+    <tr><td><code>Linear1D_Row</code></td>            <td><code>nn.Linear</code></td>  <td>沿 input 维行切</td><td>O / down</td></tr>
+    <tr><td><code>GPT2FusedLinearConv1D_Col</code></td><td><code>Conv1D</code></td>    <td>GPT-2 的 Conv1D 列切</td><td>GPT-2</td></tr>
+    <tr><td><code>VocabParallelEmbedding1D</code></td><td><code>nn.Embedding</code></td><td>沿 vocab 切</td><td>词表过大时</td></tr>
+    <tr><td><code>FusedLinear1D_Col</code></td>      <td>QKV 合并</td>                <td>列切 + 内核 fused</td><td>性能优化</td></tr>
+    <tr><td><code>FusedLayerNorm</code></td>         <td><code>LayerNorm</code></td>  <td>apex fused</td><td>性能</td></tr>
+    <tr><td><code>FusedRMSNorm</code></td>           <td><code>RMSNorm</code></td>    <td>apex fused</td><td>LLaMA 系</td></tr>
+    <tr><td><code>RingAttention</code></td>           <td>SDPA</td>                   <td>沿 seq 切 + ring</td><td>长上下文</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">7.6</span>列并行 vs 行并行：为什么这样配对</h2>
+
+<p>看 LLaMA MLP（gate / up / down）的 forward：</p>
+
+<p>$$y = \text{down}\bigl(\text{silu}(\text{gate}(x)) \odot \text{up}(x)\bigr)$$</p>
+
+<p>当 TP=2 时分两份切：</p>
+
+<table>
+  <thead><tr><th>层</th><th>切法</th><th>weight shape (每卡)</th><th>通信</th></tr></thead>
+  <tbody>
+    <tr><td>gate</td>  <td>Col 切</td>  <td>[d, h/2]</td>          <td>无（输出已沿 h/2 切）</td></tr>
+    <tr><td>up</td>    <td>Col 切</td>  <td>[d, h/2]</td>          <td>无</td></tr>
+    <tr><td>down</td>  <td>Row 切</td>  <td>[h/2, d]</td>          <td>output 需要 all-reduce</td></tr>
+  </tbody>
+</table>
+
+<p>核心原理：<strong>"Col → element-wise → Row"</strong> 这条路径中间不需要通信，只在最后 Row 出来 all-reduce 一次。
+attention（q/k/v Col + o Row）同理。</p>
+
+<h2 class="section"><span class="secnum">7.7</span>method_replacement：什么时候必须改 forward</h2>
+
+<p>有些情况下"换 Linear"不够，整个 forward 都得改写。比如 attention 加上 RingAttention（沿 seq 切 + 环通信）时，原版 SDPA 不支持，必须替换：</p>
+
+<pre><code># colossalai/shardformer/modeling/llama.py
+def llama_attention_forward(self, hidden_states, ...):
+    q = self.q_proj(hidden_states)           # 已是 ColumnParallel 输出
+    k = self.k_proj(hidden_states)
+    v = self.v_proj(hidden_states)
+    ...
+    if shard_config.enable_sequence_parallelism:
+        attn_output = RingAttention.attention(q, k, v, ...)
+    else:
+        attn_output = flash_attn_func(q, k, v, ...)
+    return self.o_proj(attn_output)</code></pre>
+
+<p>这是 <code>method_replacement</code> 真正发力的地方：让框架可以在不动 HF 源码的情况下插入自定义算子。</p>
+
+<h2 class="section"><span class="secnum">7.8</span>支持模型清单</h2>
+
+<p><code>colossalai/shardformer/policies/</code> 当前 (v0.5.0) 提供：</p>
+
+<table>
+  <thead><tr><th>类别</th><th>模型</th></tr></thead>
+  <tbody>
+    <tr><td>LLaMA 家族</td>  <td>LLaMA, LLaMA-2, LLaMA-3</td></tr>
+    <tr><td>Qwen 家族</td>   <td>Qwen, Qwen2, Qwen3</td></tr>
+    <tr><td>其他 decoder</td><td>Mistral, Mixtral, Gemma, Gemma2, Falcon, Bloom, OPT, GPT-2, ChatGLM2/3</td></tr>
+    <tr><td>encoder/seq2seq</td><td>Bert, T5, BART, ViT, SAM</td></tr>
+    <tr><td>MoE</td>          <td>Mixtral, DeepSeek</td></tr>
+  </tbody>
+</table>
+
+<p>未列出的模型不能用 TP，但可以走 Gemini / ZeRO / FSDP plugin。</p>
+
+<h2 class="section"><span class="secnum">7.9</span>给一个新模型写 Policy（高阶）</h2>
+
+<p>假设你要支持 Yi 这种新模型，步骤：</p>
+
+<ol>
+  <li>在 <code>colossalai/shardformer/policies/yi.py</code> 建文件，继承 <code>Policy</code>；</li>
+  <li>实现 <code>preprocess()</code>（切 num_heads）和 <code>module_policy()</code>（替换 q/k/v/o/gate/up/down）；</li>
+  <li>在 <code>colossalai/shardformer/shard/shard_config.py</code> 的 policy 列表里注册类型；</li>
+  <li>跑 <code>tests/test_shardformer/test_model/test_shard_yi.py</code> 验证；</li>
+  <li>提 PR。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">7.10</span>这章你需要带走的</h2>
+
+<ul>
+  <li>ShardFormer = <strong>"按 module type 替换 nn.Linear"</strong> 让 HF 模型自动支持 TP；</li>
+  <li>核心数据结构：<code>Policy</code>、<code>ModulePolicyDescription</code>、<code>SubModuleReplacementDescription</code>；</li>
+  <li>替换 layer：<code>Linear1D_Col</code>（输出维切） + <code>Linear1D_Row</code>（输入维切），attention/MLP 都靠这对组合；</li>
+  <li>不只换 Linear，还能用 <code>method_replacement</code> 替换 forward（RingAttention 必备）；</li>
+  <li>policy 文件只在 <code>HybridParallelPlugin</code> 和 <code>MoeHybridParallelPlugin</code> 里启用；</li>
+  <li>给新模型加 TP = 写一个 policy 文件即可。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch06.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">HybridParallelPlugin</div>
+  </a>
+  <a class="next" href="ch08.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">Colossal-LLaMA 中文增强</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

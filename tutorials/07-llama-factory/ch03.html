@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 3 章 · 快速上手 · LLaMA-Factory</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({
+  startOnLoad: true,
+  theme: 'neutral',
+  themeVariables: {
+    fontFamily: '-apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", sans-serif',
+    fontSize: '14px',
+    primaryColor: '#fbfaf6',
+    primaryTextColor: '#2a2723',
+    primaryBorderColor: '#8b1538',
+    lineColor: '#4d4a44',
+    secondaryColor: '#f3f1e8',
+    tertiaryColor: '#e9e6d9',
+    background: '#fbfaf6',
+    mainBkg: '#fbfaf6',
+    secondBkg: '#f3f1e8',
+    tertiaryTextColor: '#2a2723',
+    nodeBorder: '#c2bea9',
+    clusterBkg: '#f6f4eb',
+    clusterBorder: '#d6d3c4',
+    titleColor: '#8b1538',
+    edgeLabelBackground: '#fbfaf6',
+    textColor: '#2a2723'
+  },
+  flowchart: { htmlLabels: true, curve: 'basis' }
+});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">LLaMA-Factory</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">环境准备与安装</a></li>
+      <li class="current"><a data-num="03" href="ch03.html">快速上手：跑通你的第一次 LoRA SFT</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：6 类 args / template / …</a></li>
+      <li><a data-num="05" href="ch05.html">配置系统：YAML 全字段拆解</a></li>
+      <li><a data-num="06" href="ch06.html">SFT：全参 / LoRA / QLoRA / 长上下文</a></li>
+      <li><a data-num="07" href="ch07.html">DPO / ORPO / SimPO：偏好对齐</a></li>
+      <li><a data-num="08" href="ch08.html">PPO 与 GRPO：RLHF 全流程</a></li>
+      <li><a data-num="09" href="ch09.html">多模态：LLaVA / Qwen2-VL / Qwen…</a></li>
+      <li><a data-num="10" href="ch10.html">加速集成：DeepSpeed / FSDP / Uns…</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与调试</a></li>
+      <li><a data-num="12" href="ch12.html">模型导出：merge、量化、推理服务</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：Trainer 继承链与文件地图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">LLaMA-Factory</a>
+  <span class="sep">›</span>
+  第 3 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 03</div>
+  <h1>快速上手：跑通你的第一次 LoRA SFT</h1>
+  <div class="meta"><span>📌 本章命令基于 hiyouga/LlamaFactory · commit 01398eb18dd4 。本地源码已克隆在 repos/llama-factory/ 。</span></div>
+</div>
+
+<h2>3.1 两种入口：YAML 还是 Web UI？</h2>
+<p>LLaMA-Factory 提供两种使用方式，<strong>互为镜像</strong>：</p>
+
+<table>
+  <thead><tr><th style="width:130px">入口</th><th style="width:280px">命令</th><th>适合什么场景</th></tr></thead>
+  <tbody>
+    <tr><td><strong>YAML + CLI</strong></td><td><code>llamafactory-cli train xxx.yaml</code></td><td>可复现、可写脚本、可上 git、生产环境</td></tr>
+    <tr><td><strong>Web UI</strong></td>    <td><code>llamafactory-cli webui</code></td>          <td>第一次跑、不会写 YAML、要演示给同事看</td></tr>
+  </tbody>
+</table>
+
+<p>它们在底层调的是<strong>完全同一份训练代码</strong>——Web UI 只是把 YAML 的每个字段做成了网页表单。本章带你两种都跑一次。</p>
+
+<h2>3.2 路线 A：用 Web UI 跑通</h2>
+<pre><code># 进 LlamaFactory 目录（无论怎么装的，CLI 入口都一样）
+cd /Users/zjw/Documents/LLM/train/repos/llama-factory
+
+# 启动 Web UI（默认 7860 端口，可加 --server_port 7861 改）
+llamafactory-cli webui</code></pre>
+
+<p>浏览器开 <code>http://localhost:7860/</code>，进入 <strong>LLaMA Board</strong> 界面，关键操作步骤：</p>
+<ol>
+  <li><strong>顶部 Lang</strong> 选 <code>zh</code>，整个界面变中文；</li>
+  <li><strong>Model name</strong> 选 <code>Qwen3-4B-Instruct-2507</code>（或任何你想训的）；模型源国内用户可在右上角 <strong>Model path source</strong> 里切到 ModelScope；</li>
+  <li><strong>Stage</strong> 选 <code>Supervised Fine-Tuning</code>；</li>
+  <li><strong>Dataset</strong> 勾选 <code>identity,alpaca_en_demo</code>（这两个是仓库自带的 demo 数据，无需下载）；</li>
+  <li><strong>LoRA configurations</strong> → 把 <code>lora_rank</code> 拉到 8、<code>lora_target</code> 设为 <code>all</code>；</li>
+  <li><strong>训练参数</strong>：默认值就行；</li>
+  <li>点 <strong>Preview command</strong>，会输出对应的 CLI 命令（这一步非常宝贵——你能马上学到对应的 YAML 长什么样）；</li>
+  <li>点 <strong>Start</strong> 开始训练，下方就会实时显示 loss 曲线。</li>
+</ol>
+
+<p>预期：在一张 24 GB 显卡上，3 epoch × 1000 条样本，大约 5–10 分钟跑完，loss 从 ~2 降到 ~0.6。</p>
+
+<h2>3.3 路线 B：用 YAML + CLI 跑通</h2>
+<p>打开仓库自带的范例：</p>
+<pre><code>cat examples/train_lora/qwen3_lora_sft.yaml</code></pre>
+
+<p>这份文件就是本章最重要的"教学样本"，它的结构非常清晰，分成 5 个区段：</p>
+
+<pre><code>### model           ← 选基座模型
+model_name_or_path: Qwen/Qwen3-4B-Instruct-2507
+trust_remote_code: true
+
+### method          ← 选训练算法
+stage: sft
+do_train: true
+finetuning_type: lora
+lora_rank: 8
+lora_target: all
+
+### dataset         ← 喂什么数据
+dataset: identity,alpaca_en_demo
+template: qwen3_nothink
+cutoff_len: 2048
+max_samples: 1000
+preprocessing_num_workers: 16
+dataloader_num_workers: 4
+
+### output          ← 保存到哪、日志去哪
+output_dir: saves/qwen3-4b/lora/sft
+logging_steps: 10
+save_steps: 500
+plot_loss: true
+overwrite_output_dir: true
+save_only_model: false
+report_to: none
+
+### train           ← 标准训练超参
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 8
+learning_rate: 1.0e-4
+num_train_epochs: 3.0
+lr_scheduler_type: cosine
+warmup_ratio: 0.1
+bf16: true
+ddp_timeout: 180000000
+resume_from_checkpoint: null</code></pre>
+
+<p>启动：</p>
+<pre><code>llamafactory-cli train examples/train_lora/qwen3_lora_sft.yaml</code></pre>
+
+<p><strong>就一行</strong>，所有事情都封装在 YAML 里。</p>
+
+<div class="callout">
+  <span class="label">小贴士</span>
+  任何 YAML 字段都能在命令行 override：
+  <pre><code>llamafactory-cli train examples/train_lora/qwen3_lora_sft.yaml \
+  learning_rate=2e-4 num_train_epochs=1</code></pre>
+  适合做超参 sweep。
+</div>
+
+<h2>3.4 训完之后</h2>
+<p><code>output_dir</code>（这里是 <code>saves/qwen3-4b/lora/sft/</code>）会出现这些文件：</p>
+<pre><code>adapter_config.json            ← LoRA 配置
+adapter_model.safetensors      ← LoRA 权重（增量，几十 MB）
+tokenizer*                     ← tokenizer 副本（推理需要）
+training_args.bin
+trainer_state.json
+training_loss.png              ← plot_loss=true 自动生成的曲线</code></pre>
+
+<p><strong>注意只有 LoRA 增量</strong>，没有完整模型。如果要拿出去部署完整模型，要 merge 回基座：</p>
+<pre><code>llamafactory-cli export \
+  model_name_or_path=Qwen/Qwen3-4B-Instruct-2507 \
+  adapter_name_or_path=saves/qwen3-4b/lora/sft \
+  template=qwen3_nothink \
+  export_dir=merged_model</code></pre>
+
+<p><code>merged_model</code> 目录下就是普通 HuggingFace 格式模型，可以 <code>transformers.AutoModelForCausalLM.from_pretrained()</code> 直接加载。</p>
+
+<h2>3.5 立刻试用训完的模型</h2>
+<p>在没 merge 的情况下也能 chat：</p>
+<pre><code>llamafactory-cli chat \
+  model_name_or_path=Qwen/Qwen3-4B-Instruct-2507 \
+  adapter_name_or_path=saves/qwen3-4b/lora/sft \
+  template=qwen3_nothink \
+  finetuning_type=lora</code></pre>
+
+<p>或者开 OpenAI 兼容 API：</p>
+<pre><code>llamafactory-cli api \
+  model_name_or_path=Qwen/Qwen3-4B-Instruct-2507 \
+  adapter_name_or_path=saves/qwen3-4b/lora/sft \
+  template=qwen3_nothink \
+  finetuning_type=lora</code></pre>
+
+<p>默认 <code>8000</code> 端口，curl 测试：</p>
+<pre><code>curl http://localhost:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "default",
+    "messages": [{"role":"user","content":"你是谁？"}]
+  }'</code></pre>
+
+<p><code>identity</code> 数据集会让模型回答自己叫 LLaMA Board ——你能直接看到 LoRA 起效了。</p>
+
+<h2>3.6 把整套子命令记一下</h2>
+<p>LLaMA-Factory 用 <code>llamafactory-cli &lt;command&gt;</code> 的子命令风格，本章已经用到 4 个，全套见 <code>src/llamafactory/launcher.py</code> 顶部的 USAGE：</p>
+
+<table>
+  <thead><tr><th style="width:180px">子命令</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>llamafactory-cli api</code></td>     <td>启动 OpenAI 兼容 API</td></tr>
+    <tr><td><code>llamafactory-cli chat</code></td>    <td>CLI 聊天</td></tr>
+    <tr><td><code>llamafactory-cli export</code></td>  <td>merge LoRA、导出模型</td></tr>
+    <tr><td><code>llamafactory-cli train</code></td>   <td>训练（本章重点）</td></tr>
+    <tr><td><code>llamafactory-cli webchat</code></td> <td>Web 聊天</td></tr>
+    <tr><td><code>llamafactory-cli webui</code></td>   <td>LLaMA Board 训练 UI</td></tr>
+    <tr><td><code>llamafactory-cli env</code></td>     <td>打印环境</td></tr>
+    <tr><td><code>llamafactory-cli version</code></td> <td>打印版本</td></tr>
+  </tbody>
+</table>
+
+<p>可以用 <code>lmf</code> 作为 <code>llamafactory-cli</code> 的别名缩写。</p>
+
+<h2>3.7 入口背后：从 <code>llamafactory-cli train</code> 到 HF Trainer</h2>
+
+<p>"一行 <code>llamafactory-cli train xxx.yaml</code>"背后到底发生了什么？查 <code>src/llamafactory/launcher.py</code>（38–186 行）就能完整还原：</p>
+
+<table>
+  <thead><tr><th style="width:50px">步</th><th>位置</th><th>做什么</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td><code>cli.py:main()</code></td>                                            <td>根据 <code>USE_V1</code> 选择 v0（默认）或 v1 入口</td></tr>
+    <tr><td>2</td><td><code>launcher.py:38</code> <code>launch()</code></td>                     <td>解析 <code>sys.argv[1]</code> 子命令名</td></tr>
+    <tr><td>3</td><td><code>launcher.py:60–102</code></td>                                       <td>检测 <code>get_device_count() &gt; 1</code> 或 <code>FORCE_TORCHRUN=1</code> 时，自动拼出 <code>torchrun</code> 命令并 <code>subprocess.run</code> 重新拉起子进程</td></tr>
+    <tr><td>4</td><td>子进程内：<code>src/train.py:15</code></td>                                <td>从 <code>llamafactory.train.tuner</code> 导入 <code>run_exp</code>，调用</td></tr>
+    <tr><td>5</td><td><code>train/tuner.py:139 run_exp()</code></td>                              <td>调 <code>read_args()</code>（OmegaConf 解析 YAML + CLI override）</td></tr>
+    <tr><td>6</td><td>判 <code>ray_args.use_ray</code></td>                                       <td>True → <code>_ray_training_function</code>；False → <code>_training_function</code></td></tr>
+    <tr><td>7</td><td><code>train/tuner.py:68 _training_function()</code></td>                    <td>调 <code>get_train_args()</code>（parser.py:304–534）拿到 5 个 dataclass</td></tr>
+    <tr><td>8</td><td>按 <code>finetuning_args.stage</code> 分发</td>                              <td><code>pt → run_pt() / sft → run_sft() / rm → run_rm() / ppo → run_ppo() / dpo → run_dpo() / kto → run_kto()</code></td></tr>
+    <tr><td>9</td><td>对应 stage 的 <code>workflow.py</code></td>                                  <td>加载数据 + 加载模型 + 构造 Trainer + <code>trainer.train()</code></td></tr>
+  </tbody>
+</table>
+
+<p>三个值得知道的关键设计：</p>
+
+<ul>
+  <li><strong>torchrun 是 launcher 自动拉起的</strong>，用户不用自己写。单卡时不拉 torchrun，直接 in-process；多卡时一律走 torchrun 重新拉子进程；</li>
+  <li><strong>v0 / v1 双入口</strong>：默认 v0（本书讲的）；设 <code>USE_V1=1</code> 切到 <code>src/llamafactory/v1/</code> 的实验性新架构（trainer 模块化重构，未稳定，ch13 会展开对比）；</li>
+  <li><strong>OmegaConf merge 顺序</strong>：先读 yaml，再用 CLI override 覆盖（<code>parser.py:85–99</code> 的 <code>read_args()</code>）。所以 <code>llamafactory-cli train xxx.yaml learning_rate=2e-4</code> 一定能覆盖 yaml 里的值。</li>
+</ul>
+
+<h2>3.8 整体流程速写</h2>
+
+<div class="mermaid">
+flowchart LR
+  Y[YAML 配置] --> CLI["llamafactory-cli train"]
+  WUI[Web UI 表单] --> Preview["Preview Command<br/>生成等效 YAML"]
+  Preview --> CLI
+  CLI --> Loader[transformers 加载 base 模型]
+  Loader --> PEFT[PEFT 注入 LoRA]
+  PEFT --> Trainer[HF Trainer 主循环]
+  Trainer --> Save[保存 adapter]
+  Save --> Export["llamafactory-cli export<br/>merge → 完整模型"]
+  Save --> Chat["llamafactory-cli chat / api<br/>带 adapter 推理"]
+</div>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch02.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">环境准备与安装</div>
+  </a>
+  <a class="next" href="ch04.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">核心概念：6 类 args / template / stage / data registry</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

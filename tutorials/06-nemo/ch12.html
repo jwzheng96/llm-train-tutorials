@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 12 章 · Checkpoint 转换 · NeMo</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">NeMo</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装：Docker 是首选</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手</a></li>
+    <li><a data-num="04" href="ch04.html">NeMo Megatron 与 Megatron-Core</a></li>
+    <li><a data-num="05" href="ch05.html">Hydra 配置系统</a></li>
+    <li><a data-num="06" href="ch06.html">数据准备</a></li>
+    <li><a data-num="07" href="ch07.html">PEFT in NeMo</a></li>
+    <li><a data-num="08" href="ch08.html">NeMo Aligner</a></li>
+    <li><a data-num="09" href="ch09.html">多模态</a></li>
+    <li><a data-num="10" href="ch10.html">TensorRT-LLM 集成</a></li>
+    <li><a data-num="11" href="ch11.html">调试与调优</a></li>
+    <li class="current"><a data-num="12" href="ch12.html">Checkpoint 转换</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">NeMo</a><span class="sep">›</span>第 12 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 12</div>
+  <h1>Checkpoint 转换：NeMo ↔ HF</h1>
+  <div class="meta"><span>📌 commit <code>2ea3e0f</code></span><span>训完模型怎么进 HF / vLLM / TRT-LLM 生态</span></div>
+</div>
+
+<p class="lead">NeMo 训完的模型是 <code>.nemo</code> 格式（zip 包含 weight + config + tokenizer），跟 HF 生态不直接互通。本章给两个方向的转换脚本。</p>
+
+<h2 class="section"><span class="secnum">12.1</span>.nemo 是什么</h2>
+
+<p><code>.nemo</code> 是 NeMo 自定义的打包格式，本质是 tar/zip，内部结构：</p>
+
+<pre><code>my_model.nemo
+├── model_config.yaml         # Hydra 风格的完整配置
+├── model_weights.ckpt        # PyTorch state_dict（torch.save）
+├── tokenizer.model           # SentencePiece / HF tokenizer
+└── (可选) extra files</code></pre>
+
+<p>大文件可以分 shard，每个 shard 一个文件夹。</p>
+
+<h2 class="section"><span class="secnum">12.2</span>NeMo → HF：常见模型转换脚本</h2>
+
+<table>
+  <thead><tr><th>模型</th><th>脚本</th></tr></thead>
+  <tbody>
+    <tr><td>Llama 系</td><td><code>scripts/checkpoint_converters/convert_llama_nemo_to_hf.py</code></td></tr>
+    <tr><td>Mistral / Mixtral</td><td><code>convert_mistral_*_to_hf.py</code></td></tr>
+    <tr><td>Gemma</td><td><code>convert_gemma_*_to_hf.py</code></td></tr>
+    <tr><td>Falcon</td><td><code>convert_falcon_*_to_hf.py</code></td></tr>
+    <tr><td>Qwen / Qwen2</td><td><code>convert_qwen_*_to_hf.py</code></td></tr>
+    <tr><td>Starcoder2</td><td><code>convert_starcoder2_*_to_hf.py</code></td></tr>
+    <tr><td>Baichuan2</td><td><code>convert_baichuan2_*_to_hf.py</code></td></tr>
+  </tbody>
+</table>
+
+<h3>典型命令</h3>
+
+<pre><code>python scripts/checkpoint_converters/convert_llama_nemo_to_hf.py \
+    --input_name_or_path ./out/llama3_8b_sft.nemo \
+    --output_path ./hf_out/llama3_8b_sft \
+    --hf_input_path meta-llama/Meta-Llama-3-8B \
+    --precision bf16</code></pre>
+
+<p><code>--hf_input_path</code> 是关键：从原 HF 模型抄走 tokenizer / config，再覆盖 weight。</p>
+
+<h2 class="section"><span class="secnum">12.3</span>HF → NeMo</h2>
+
+<table>
+  <thead><tr><th>模型</th><th>脚本</th></tr></thead>
+  <tbody>
+    <tr><td>Llama</td><td><code>convert_llama_hf_to_nemo.py</code></td></tr>
+    <tr><td>Mistral</td><td><code>convert_mistral_hf_to_nemo.py</code></td></tr>
+    <tr><td>Gemma</td><td><code>convert_gemma_hf_to_nemo.py</code></td></tr>
+  </tbody>
+</table>
+
+<pre><code>python scripts/checkpoint_converters/convert_llama_hf_to_nemo.py \
+    --input_name_or_path meta-llama/Meta-Llama-3-8B \
+    --output_path ./nemo_out/llama3_8b.nemo \
+    --precision bf16</code></pre>
+
+<h2 class="section"><span class="secnum">12.4</span>转换原理</h2>
+
+<p>核心是<strong>权重名映射</strong>。NeMo / Megatron 风格 vs HF 风格：</p>
+
+<table>
+  <thead><tr><th>NeMo 权重名</th><th>HF 权重名</th><th>变换</th></tr></thead>
+  <tbody>
+    <tr><td>model.embedding.word_embeddings.weight</td><td>model.embed_tokens.weight</td><td>直接对应</td></tr>
+    <tr><td>model.decoder.layers.N.self_attention.linear_qkv.weight</td><td>分成 q_proj / k_proj / v_proj</td><td>★ 需要 split + 重排</td></tr>
+    <tr><td>model.decoder.layers.N.self_attention.linear_proj.weight</td><td>o_proj.weight</td><td>直接</td></tr>
+    <tr><td>model.decoder.layers.N.mlp.linear_fc1.weight</td><td>分成 gate_proj / up_proj</td><td>split</td></tr>
+    <tr><td>model.decoder.layers.N.mlp.linear_fc2.weight</td><td>down_proj.weight</td><td>直接</td></tr>
+    <tr><td>model.decoder.final_layernorm.weight</td><td>model.norm.weight</td><td>直接</td></tr>
+    <tr><td>model.output_layer.weight</td><td>lm_head.weight</td><td>直接</td></tr>
+  </tbody>
+</table>
+
+<p>关键难点：<strong>QKV 的合并和拆分</strong>。NeMo 把 q/k/v 合并成一个 fused tensor (3d, d) 排列，而且 GQA 时按 group 排，转的时候要按 head_dim、num_query_heads、num_key_value_heads 切对。</p>
+
+<h2 class="section"><span class="secnum">12.5</span>转 GGUF（llama.cpp 用）</h2>
+
+<p>NeMo → HF 之后用 llama.cpp 工具继续转：</p>
+
+<pre><code># 先 NeMo → HF
+python convert_llama_nemo_to_hf.py ...
+
+# 然后 HF → GGUF
+python llama.cpp/convert_hf_to_gguf.py ./hf_out --outtype bf16 -o ./model.gguf
+
+# 量化
+./llama.cpp/llama-quantize ./model.gguf ./model-q4_k_m.gguf q4_k_m</code></pre>
+
+<h2 class="section"><span class="secnum">12.6</span>NeMo 内部 ckpt 形式</h2>
+
+<p>除了 .nemo 打包格式，NeMo 训练中产生：</p>
+
+<ul>
+  <li><strong>distributed checkpoint</strong>（默认）：每张卡保自己那份，子目录结构；</li>
+  <li><strong>Lightning .ckpt</strong>：传统单文件（小模型用）；</li>
+  <li><strong>resume checkpoint</strong>：含 optimizer / scheduler / step。</li>
+</ul>
+
+<p>distributed ckpt 加载快、save 快，但<strong>不能直接转 HF</strong>，要先合并：</p>
+
+<pre><code>python scripts/checkpoint_converters/convert_zarr_to_torch_dist.py \
+    --input ./out/checkpoints/last.zarr \
+    --output ./out/last.nemo</code></pre>
+
+<h2 class="section"><span class="secnum">12.7</span>LoRA adapter 单独转</h2>
+
+<pre><code># NeMo 的 LoRA adapter 在 .nemo 包里
+python scripts/checkpoint_converters/convert_lora_nemo_to_hf.py \
+    --input ./sft_lora_out/.nemo \
+    --output ./hf_lora</code></pre>
+
+<p>转完用 HF PEFT 直接加载：</p>
+
+<pre><code>from peft import PeftModel
+model = PeftModel.from_pretrained(base_hf_model, "./hf_lora")</code></pre>
+
+<h2 class="section"><span class="secnum">12.8</span>常见错误</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>转完 HF 推理乱码</td><td>QKV 拆分错；num_key_value_heads 没对</td></tr>
+    <tr><td>shape mismatch</td><td>TP &gt; 1 时要先合并到 TP=1；用 <code>--tensor_model_parallel_size 1</code></td></tr>
+    <tr><td>tokenizer 不一致</td><td>转时记得 <code>--hf_input_path</code> 指对原 HF 模型</td></tr>
+    <tr><td>转完后精度大降</td><td>用 bf16 转；或保 fp32</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">12.9</span>这章你需要带走的</h2>
+<ul>
+  <li><code>.nemo</code> = zip 包，内含 config + weight + tokenizer；</li>
+  <li>NeMo ↔ HF 转换在 <code>scripts/checkpoint_converters/</code>，每个模型一份；</li>
+  <li>核心难点是 QKV 的 fused ↔ 分开（GQA 要注意 group 排布）；</li>
+  <li>LoRA adapter 单独有转换脚本，转完能用 HF PEFT 加载；</li>
+  <li>distributed checkpoint 要先合并再转 HF。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch11.html"><div class="direction">← 上一章</div><div class="title">调试与调优</div></a>
+  <a class="next" href="ch13.html"><div class="direction">下一章 →</div><div class="title">源码导读</div></a>
+</div>
+</main></div></body></html>

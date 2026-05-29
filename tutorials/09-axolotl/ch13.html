@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 13 章 · 源码导读 · Axolotl</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Axolotl</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装：Docker / Modal / 本地</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 QLoRA</a></li>
+    <li><a data-num="04" href="ch04.html">配置文件结构</a></li>
+    <li><a data-num="05" href="ch05.html">数据集格式与 type</a></li>
+    <li><a data-num="06" href="ch06.html">训练算法</a></li>
+    <li><a data-num="07" href="ch07.html">PEFT 与量化</a></li>
+    <li><a data-num="08" href="ch08.html">DeepSpeed / FSDP</a></li>
+    <li><a data-num="09" href="ch09.html">自定义 prompt 模板</a></li>
+    <li><a data-num="10" href="ch10.html">实战 Hermes 风格对话</a></li>
+    <li><a data-num="11" href="ch11.html">常见错误与社区资源</a></li>
+    <li><a data-num="12" href="ch12.html">导出与 Inference</a></li>
+    <li class="current"><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">Axolotl</a><span class="sep">›</span>第 13 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 13</div>
+  <h1>源码导读</h1>
+  <div class="meta"><span>📌 commit <code>ab1a0d8</code></span><span>YAML → AxolotlInputConfig → Trainer</span></div>
+</div>
+
+<p class="lead">Axolotl 核心代码 ~3 万行，主轴是"YAML 验证 → 数据 strategy → Trainer 包装"。本章给阅读路线。</p>
+
+<h2 class="section"><span class="secnum">13.1</span>仓库结构</h2>
+
+<pre><code>axolotl/                            https://github.com/axolotl-ai-cloud/axolotl
+├── src/axolotl/
+│   ├── cli/                       ★ CLI 入口
+│   │   ├── main.py                 axolotl 命令分发
+│   │   ├── train.py
+│   │   ├── inference.py
+│   │   ├── merge_lora.py
+│   │   ├── preprocess.py
+│   │   └── ...
+│   ├── core/
+│   │   ├── trainer_builder.py     ★ 构造 Trainer
+│   │   └── ...
+│   ├── train.py                   ★ 主训练函数
+│   ├── utils/
+│   │   ├── config/                 AxolotlInputConfig（pydantic）
+│   │   ├── data/                   数据加载
+│   │   ├── models.py               模型加载（含 4bit/8bit）
+│   │   ├── lora.py                 PEFT 集成
+│   │   ├── fsdp.py / deepspeed.py  分布式
+│   │   └── chat_templates.py       内置 chat 模板
+│   ├── prompt_strategies/          ★ 20+ 数据格式实现
+│   │   ├── alpaca.py
+│   │   ├── chat_template.py
+│   │   ├── sharegpt.py
+│   │   ├── dpo/
+│   │   └── ...
+│   ├── monkeypatch/                 内核 hack（flash-attn / patching）
+│   ├── integrations/                grpo / nemo / spectrum 等
+│   └── prompters.py                 高层 prompt 封装
+├── examples/                       几百个示例 YAML
+├── deepspeed_configs/              4 个 DS preset
+├── tests/
+└── docs/</code></pre>
+
+<h2 class="section"><span class="secnum">13.2</span>调度链</h2>
+
+<pre><code>axolotl train my.yml
+   │
+   └── src/axolotl/cli/train.py
+           │
+           ├── load + validate YAML → AxolotlInputConfig (pydantic)
+           ├── src/axolotl/train.py:train()
+           │       ├── 加载 model + tokenizer（utils/models.py）
+           │       ├── 加载 dataset，按 type 选 strategy
+           │       │       └── prompt_strategies/&lt;type&gt;.py:load(...)
+           │       ├── 套 PEFT（utils/lora.py）
+           │       ├── 配 deepspeed/fsdp
+           │       ├── trainer_builder.py 构造 Trainer
+           │       │       └── 选 Trainer 类型（SFTTrainer/DPOTrainer/...）
+           │       └── trainer.train()</code></pre>
+
+<h2 class="section"><span class="secnum">13.3</span>阅读顺序建议</h2>
+
+<table>
+  <thead><tr><th>#</th><th>文件</th><th>读什么</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td><code>src/axolotl/cli/main.py</code></td><td>CLI 分发</td></tr>
+    <tr><td>2</td><td><code>src/axolotl/utils/config/__init__.py</code></td><td>AxolotlInputConfig 全字段</td></tr>
+    <tr><td>3</td><td><code>src/axolotl/train.py</code></td><td>主流程</td></tr>
+    <tr><td>4</td><td><code>src/axolotl/utils/models.py</code></td><td>模型加载（4bit/8bit/dtype）</td></tr>
+    <tr><td>5</td><td><code>src/axolotl/prompt_strategies/chat_template.py</code></td><td>最通用数据 strategy</td></tr>
+    <tr><td>6</td><td><code>src/axolotl/utils/lora.py</code></td><td>PEFT 怎么集成</td></tr>
+    <tr><td>7</td><td><code>src/axolotl/core/trainer_builder.py</code></td><td>Trainer 工厂</td></tr>
+    <tr><td>8</td><td><code>src/axolotl/monkeypatch/</code></td><td>flash-attn / liger 等 patch</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.4</span>关键 commit 时间线</h2>
+
+<table>
+  <thead><tr><th>时间</th><th>变更</th></tr></thead>
+  <tbody>
+    <tr><td>2023-05</td><td>v0.1：首版（OpenAccess-AI-Collective）</td></tr>
+    <tr><td>2023-10</td><td>多 dataset + sample_packing</td></tr>
+    <tr><td>2024-01</td><td>FSDP 支持</td></tr>
+    <tr><td>2024-04</td><td>chat_template type 重构</td></tr>
+    <tr><td>2024-06</td><td>更名为 axolotl-ai-cloud + Modal 集成</td></tr>
+    <tr><td>2024-09</td><td>DPO / ORPO / KTO 全支持</td></tr>
+    <tr><td>2024-12</td><td>GRPO 加入（R1 风格）</td></tr>
+    <tr><td>2025-Q1</td><td>Spectrum / Liger 集成 / pydantic config</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.5</span>对照其他</h2>
+
+<table>
+  <thead><tr><th></th><th>Axolotl</th><th>LLaMA-Factory</th><th>ms-swift</th></tr></thead>
+  <tbody>
+    <tr><td>主入口</td><td>YAML</td><td>WebUI / CLI</td><td>CLI</td></tr>
+    <tr><td>社区主战场</td><td>英文 / Discord</td><td>中文</td><td>中文 + 魔搭</td></tr>
+    <tr><td>云原生</td><td>★★★★（Modal/RunPod）</td><td>★★★</td><td>★★★★（PAI）</td></tr>
+    <tr><td>多模态</td><td>★★（少量）</td><td>★★★</td><td>★★★★★</td></tr>
+    <tr><td>新算法跟进</td><td>★★★★★</td><td>★★★★</td><td>★★★★</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.6</span>社区入口</h2>
+<ul>
+  <li>GitHub: <code>https://github.com/axolotl-ai-cloud/axolotl</code>（11k+ ⭐）</li>
+  <li>Discord: README 顶部链接，最活跃</li>
+  <li>官方文档: <code>https://axolotl.continuumlabs.ai/</code></li>
+  <li>Modal 模板: <code>examples/modal/</code></li>
+  <li>HuggingFace 上"Axolotl 配方"标签</li>
+</ul>
+
+<h2 class="section"><span class="secnum">13.7</span>真实源码树（v2026 commit ab1a0d8）</h2>
+
+<p>13.1 是简化版，下面是实际 <code>tree -L 2 src/axolotl/</code> 输出，便于"读到一半看不到底在哪"时回查：</p>
+
+<pre><code>src/axolotl/
+├── cli/                                ★ 12 个子命令入口
+│   ├── main.py                         13 个 Click 子命令注册（41–455）
+│   ├── train.py / preprocess.py / inference.py
+│   ├── merge_lora.py / merge_sharded_fsdp_weights.py
+│   ├── vllm_serve.py / quantize.py / evaluate.py
+│   ├── fetch.py / delinearize_llama4.py
+│   ├── lm_eval.py / agent_docs.py / config_schema.py
+│   └── args.py / utils.py / sweeps.py
+│
+├── core/                               ★ Trainer 工厂
+│   ├── builders/
+│   │   ├── base.py:56                  TrainerBuilderBase（注入 + RNG）
+│   │   ├── causal.py:53                HFCausalTrainerBuilder（SFT/pretrain）
+│   │   └── rl.py:24                    HFRLTrainerBuilder + dispatch
+│   ├── trainers/                       ★ 8 个 mixin + AxolotlTrainer
+│   │   ├── base.py                     AxolotlTrainer 主类
+│   │   ├── mixins/                     8 个：multipack / sequence_parallel /
+│   │   │                                schedule / optimizer / packing /
+│   │   │                                checkpoint / rng / ...
+│   │   └── dpo.py / kto.py / orpo.py / grpo.py / cpo.py / simpo.py / ipo.py / ebft.py
+│   └── tokenizers.py
+│
+├── train.py                            ★ 子进程入口（被 cli/train.py 拉起）
+│
+├── loaders/                            ★ 模型加载
+│   ├── model.py:72                     ModelLoader（pre/post patch）
+│   ├── adapter.py:52                   find_all_linear_names + 加 PEFT
+│   ├── processor.py / tokenizer.py
+│   └── patch_manager.py                统一管理 monkeypatch
+│
+├── utils/
+│   ├── config/                         AxolotlInputConfig 子模块
+│   │   ├── models/                     datasets/enums/model/training/peft/...
+│   │   ├── input/                      AxolotlInputConfig（聚合）
+│   │   └── validation/                 跨字段校验
+│   ├── data/                           wrappers.py:119（dataset.type 路由）
+│   ├── chat_templates.py / processing_strategies.py:30
+│   └── distributed.py / models.py
+│
+├── prompt_strategies/                  ★ 33+ strategy 注册
+│   ├── __init__.py:12–53               type 字符串 → callable
+│   ├── alpaca*.py / sharegpt.py / chat_template.py / completion.py
+│   ├── dpo/ * 6  /  kto/ * 3  /  orpo/ * 1
+│   ├── bradley_terry/ * 2              reward modeling
+│   ├── ebft/ * 5                       EBFT 5 变体
+│   └── messages/ * 1                   原生 messages dict
+│
+├── monkeypatch/                        ★ 30+ 文件
+│   ├── attention/                      flash-attn / sdpa / ring-attn / xformers
+│   ├── trainer/                        Trainer.train / .compute_loss patch
+│   ├── multipack/                      packing patch
+│   ├── llama_attn_hijack_*.py          Llama 各层 hijack
+│   ├── mistral_attn.py / mixtral_attn.py / qwen2_attn.py
+│   ├── transformers_fa_utils.py / fastchat_conversation_turns.py
+│   └── relora.py / loraplus.py / unsloth.py / liger.py / chunked_loss.py
+│
+├── integrations/                       ★ 17 个 plugin（详见 11.7）
+│   ├── liger/ / cut_cross_entropy/ / kernels/ / kd/ / mora/
+│   ├── grpo/ / nemo_gym/ / hatchery/ / lm_eval/ / lm_compressor/
+│   ├── eaft/ / spectrum/ / grokfast/ / diffusion/ / expert_parallel/
+│   ├── densemixer/ / swanlab/
+│   └── base.py                         BasePlugin 接口
+│
+└── prompters.py                        高层接口（少用，多走 strategies）
+</code></pre>
+
+<h2 class="section"><span class="secnum">13.8</span>AxolotlTrainer 的 8 个 mixin</h2>
+
+<p>从 <code>core/trainers/base.py</code> 看，<code>AxolotlTrainer</code> 是 HF <code>Trainer</code> 的<strong>多重继承组合体</strong>，mixin 各管一件事：</p>
+
+<table>
+  <thead><tr><th style="width:240px">mixin</th><th>负责</th></tr></thead>
+  <tbody>
+    <tr><td><code>MultipackMixin</code></td>             <td>multipack DataLoader / collator 替换</td></tr>
+    <tr><td><code>SequenceParallelMixin</code></td>      <td>SP 切分输入 + gather loss</td></tr>
+    <tr><td><code>SchedulerMixin</code></td>             <td>rex / cosine_w_min_lr / warmup_stable_decay 等扩展 scheduler</td></tr>
+    <tr><td><code>OptimizerMixin</code></td>             <td>muon / distributed_muon / adam_mini / badam / galore 工厂</td></tr>
+    <tr><td><code>PackingMixin</code></td>               <td>sample_packing 流式喂数据</td></tr>
+    <tr><td><code>CheckpointMixin</code></td>             <td>FSDP sharded checkpoint / save_only_model / pickle_path</td></tr>
+    <tr><td><code>RNGMixin</code></td>                    <td>data seed + sampler seed 分离</td></tr>
+    <tr><td><code>RLMixin</code>（RL trainer 才用）</td>  <td>DPO/KTO/ORPO/GRPO/CPO/SimPO/IPO/EBFT 公共逻辑</td></tr>
+  </tbody>
+</table>
+
+<p>RL 路径：<code>AxolotlDPOTrainer</code> = <code>AxolotlTrainer</code> + <code>DPOTrainer</code> + RL mixin。MRO 顺序在 <code>core/trainers/dpo.py</code> 顶部定义。</p>
+
+<h2 class="section"><span class="secnum">13.9</span>monkeypatch 究竟在补什么</h2>
+
+<p>Axolotl 的 monkeypatch 不是"hack"，是<strong>跟着上游版本走</strong>的修补层。<code>monkeypatch/</code> 30+ 文件大致归类：</p>
+
+<table>
+  <thead><tr><th style="width:180px">类别</th><th>代表文件</th><th>修什么</th></tr></thead>
+  <tbody>
+    <tr><td>Attention 替换</td>          <td><code>attention/sdpa.py</code>、<code>flash_attention.py</code>、<code>ring_attention.py</code></td>     <td>给老 transformer 版本注入新 attn 实现</td></tr>
+    <tr><td>Model-specific hijack</td>   <td><code>llama_attn_hijack_*.py</code>、<code>mistral_attn.py</code>、<code>qwen2_attn.py</code></td> <td>注入 flash-attn / SP / packing 兼容</td></tr>
+    <tr><td>Trainer hijack</td>          <td><code>trainer/train.py</code>、<code>trainer/compute_loss.py</code></td>                            <td>给 HF Trainer 加 multipack collator / SP gather</td></tr>
+    <tr><td>损失函数</td>                <td><code>chunked_loss.py</code>、<code>cross_entropy_loss.py</code></td>                                <td>cut_cross_entropy / Liger fused loss</td></tr>
+    <tr><td>PEFT 增强</td>               <td><code>relora.py</code>、<code>loraplus.py</code>、<code>unsloth.py</code></td>                       <td>ReLoRA reset / LoRA+ 差分 lr / Unsloth kernel</td></tr>
+    <tr><td>Multipack</td>               <td><code>multipack/data_collator.py</code> 等 6 文件</td>                                              <td>FFD 装箱 + position_ids 重建</td></tr>
+    <tr><td>Liger</td>                   <td><code>liger.py</code></td>                                                                          <td>把 Liger Kernel 注入到 model.forward</td></tr>
+  </tbody>
+</table>
+
+<p>启用方式：每个 patch 都被 <code>loaders/patch_manager.py</code> 收集，按 <code>cfg.flash_attention / cfg.sample_packing / cfg.unsloth_*</code> 等字段动态打。</p>
+
+<h2 class="section"><span class="secnum">13.10</span>从 YAML 字段反查源码的路径表</h2>
+
+<p>"我写了 <code>sample_packing: true</code>，到底在哪生效？" 用下表反查：</p>
+
+<table>
+  <thead><tr><th style="width:240px">YAML 字段</th><th>读取位置</th><th>真正发挥作用的代码</th></tr></thead>
+  <tbody>
+    <tr><td><code>rl: dpo/grpo/...</code></td>           <td><code>config/models/training.py</code></td>      <td><code>core/builders/rl.py:39–99</code> dispatch</td></tr>
+    <tr><td><code>adapter: lora / qlora</code></td>      <td><code>config/models/peft.py</code></td>          <td><code>loaders/adapter.py</code></td></tr>
+    <tr><td><code>sample_packing: true</code></td>       <td><code>config/models/training.py</code></td>     <td><code>core/trainers/mixins/packing.py</code> + <code>monkeypatch/multipack/</code></td></tr>
+    <tr><td><code>flash_attention: true</code></td>      <td><code>config/models/training.py</code></td>     <td><code>monkeypatch/attention/flash_attention.py</code></td></tr>
+    <tr><td><code>plugins: [liger]</code></td>           <td><code>config/models/training.py</code></td>     <td><code>integrations/liger/</code> + <code>monkeypatch/liger.py</code></td></tr>
+    <tr><td><code>fsdp_config: ...</code></td>           <td><code>config/models/training.py</code></td>     <td><code>utils/fsdp.py</code> + accelerate plugin</td></tr>
+    <tr><td><code>chat_template: tokenizer_default</code></td><td><code>config/models/training.py</code></td><td><code>utils/chat_templates.py</code> + <code>prompt_strategies/chat_template.py</code></td></tr>
+    <tr><td><code>optimizer: muon</code></td>            <td><code>config/models/training.py</code></td>     <td><code>core/trainers/mixins/optimizer.py</code> → <code>optimizers/muon.py</code></td></tr>
+    <tr><td><code>quantize.method: gguf</code></td>      <td><code>config/models/quantization.py</code></td> <td><code>cli/quantize.py</code></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.11</span>跟着测试读 API</h2>
+
+<p><code>tests/</code> 是<strong>读懂 Axolotl 用法的最快路径</strong>，比 docs 还实用。重点：</p>
+
+<table>
+  <thead><tr><th style="width:280px">测试目录 / 文件</th><th>示范什么</th></tr></thead>
+  <tbody>
+    <tr><td><code>tests/e2e/</code></td>                          <td>Llama/Mistral/Qwen 各种端到端 train+eval</td></tr>
+    <tr><td><code>tests/prompt_strategies/</code></td>            <td>每个 type 的输入 → 输出 ids 对照</td></tr>
+    <tr><td><code>tests/integrations/liger/</code></td>           <td>开 Liger 与不开 Liger 的 loss 对比</td></tr>
+    <tr><td><code>tests/integrations/grpo/</code></td>            <td>GRPO + vllm_serve 联动</td></tr>
+    <tr><td><code>tests/core/trainers/test_*.py</code></td>       <td>各 mixin 单测</td></tr>
+    <tr><td><code>tests/utils/config/</code></td>                  <td>Pydantic 校验 corner case</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.12</span>3 个推荐阅读路径</h2>
+
+<p>读不同目的对应不同路线：</p>
+
+<ul>
+  <li><strong>路线 A · 加新 dataset type</strong>：<code>prompt_strategies/__init__.py:12–53</code> → 仿照 <code>alpaca.py</code> 写 callable → 注册到 <code>load()</code> → 在 <code>tests/prompt_strategies/</code> 写测；</li>
+  <li><strong>路线 B · 加新 RL trainer</strong>：<code>core/builders/rl.py:39–99</code> dispatch → <code>core/trainers/&lt;new&gt;.py</code> 继承 <code>AxolotlTrainer</code> + TRL trainer → 把 RLType 加到 <code>config/models/enums.py</code>；</li>
+  <li><strong>路线 C · 调性能</strong>：<code>monkeypatch/attention/</code> 试 ring/sdpa/flash3 → <code>integrations/liger/</code> 开 fused → <code>integrations/cut_cross_entropy/</code> 省 logits 显存 → 看 <code>tests/integrations/</code> 里的 benchmark。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">13.13</span><code>axolotl config-schema</code>：自动文档</h2>
+
+<p>不想读 pydantic 源码？两条命令：</p>
+
+<pre><code># 1. 导出 JSON schema（给 IDE / agent 用）
+axolotl config-schema &gt; axolotl-schema.json
+
+# 2. 导出文档（给人看）
+axolotl agent-docs config-schema</code></pre>
+
+<p>前者可以喂给 VSCode YAML 插件做"鼠标 hover 显示字段说明 + 自动补全"。</p>
+
+<h2 class="section"><span class="secnum">13.14</span>这章你需要带走的</h2>
+<ul>
+  <li>Axolotl 核心调度：<strong>YAML → pydantic Config → strategy → Trainer</strong>；</li>
+  <li>20+ 数据 strategy 集中在 <code>src/axolotl/prompt_strategies/</code>；</li>
+  <li>Trainer 选择在 <code>core/trainer_builder.py</code>；</li>
+  <li>monkeypatch 文件夹放各种性能 hack（flash-attn / liger）。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch12.html"><div class="direction">← 上一章</div><div class="title">导出与 Inference</div></a>
+  <a class="next" href="../../index.html"><div class="direction">回 →</div><div class="title">总目录</div></a>
+</div>
+</main></div></body></html>

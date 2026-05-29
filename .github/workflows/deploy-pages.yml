@@ -1,0 +1,65 @@
+name: Deploy GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (no submodules — site is pure static HTML)
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Stage static site
+        run: |
+          set -euo pipefail
+          mkdir -p _site
+          # Top-level static assets
+          cp -r assets index.html VERSIONS.html VERSIONS.md README.md .nojekyll _site/ 2>/dev/null || true
+          # Tutorials: include only the HTML / md / asset files, NOT the submodule source trees
+          mkdir -p _site/tutorials
+          for d in tutorials/*/; do
+            name="$(basename "$d")"
+            mkdir -p "_site/tutorials/$name"
+            # copy chapter HTML, index, and any local assets/md, but skip the submodule dir which shares the trailing folder name
+            find "$d" -maxdepth 1 -mindepth 1 \
+              \( -name '*.html' -o -name '*.md' -o -name '*.css' -o -name '*.png' -o -name '*.svg' -o -name '*.jpg' \) \
+              -exec cp -r {} "_site/tutorials/$name/" \;
+          done
+          echo "--- _site tree (top) ---"
+          ls _site
+          echo "--- _site/tutorials ---"
+          ls _site/tutorials
+          du -sh _site
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

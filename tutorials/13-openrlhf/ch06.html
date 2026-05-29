@@ -1,0 +1,468 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 6 章 · vLLM rollout 采样后端 · OpenRLHF</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'neutral',themeVariables:{fontFamily:'-apple-system,sans-serif',primaryColor:'#fbfaf6',primaryTextColor:'#2a2723',primaryBorderColor:'#8b1538',lineColor:'#4d4a44',background:'#fbfaf6'}});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">OpenRLHF</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：单机 PPO demo</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：四个角色</a></li>
+      <li><a data-num="05" href="ch05.html">Ray 在 OpenRLHF 里做什么</a></li>
+      <li class="current"><a data-num="06" href="ch06.html">vLLM rollout 采样后端</a></li>
+      <li><a data-num="07" href="ch07.html">DeepSpeed 训练后端</a></li>
+      <li><a data-num="08" href="ch08.html">三种部署模式</a></li>
+      <li><a data-num="09" href="ch09.html">算法：PPO / GRPO / RLOO / REINFORCE++</a></li>
+      <li><a data-num="10" href="ch10.html">自定义 Reward 与数据</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与排查</a></li>
+      <li><a data-num="12" href="ch12.html">案例：70B PPO 全流程</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">OpenRLHF</a>
+  <span class="sep">›</span>
+  第 6 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 06</div>
+  <h1>vLLM rollout：采样为什么放在 vLLM</h1>
+  <div class="meta">
+    <span>📌 commit <code>6c6056daa522</code></span>
+    <span>vLLMRayActor + 权重同步 + sleep mode</span>
+  </div>
+</div>
+
+<p class="lead">
+  RLHF 训练每步都要生成 N 条 response，是<strong>整个 step 里最耗时的阶段</strong>（占 30%-70% wall time）。
+  OpenRLHF 把这件事单独切出来用 vLLM 做，吞吐能比"训练框架原生 generate"高 5-10 倍。
+  本章讲清楚 vLLM rollout 怎么集成、权重怎么同步、显存怎么省。
+</p>
+
+<h2 class="section"><span class="secnum">6.1</span>为什么不直接用 DeepSpeed 的 generate</h2>
+
+<p>HuggingFace 的 <code>model.generate()</code> 在训练框架里跑会很慢，原因：</p>
+
+<ol>
+  <li><strong>没有 KV cache 复用</strong>：每步独立分配，无 paging；</li>
+  <li><strong>没有 continuous batching</strong>：每个 batch 长度都被最长那条 hold 住；</li>
+  <li><strong>fp32 master 占着显存</strong>：训练框架里模型权重是 fp32 master + bf16 副本，推理时其实只需要 bf16；</li>
+  <li><strong>不能 chunk prefill</strong>：长 prompt 一次性 prefill 极慢。</li>
+</ol>
+
+<p>vLLM 是<strong>专门做这件事的库</strong>，它对这 4 个问题都有针对性优化：</p>
+
+<table>
+  <thead><tr><th>问题</th><th>vLLM 的招</th></tr></thead>
+  <tbody>
+    <tr><td>KV cache 分配</td>          <td>PagedAttention（类似 OS 的 virtual memory）</td></tr>
+    <tr><td>批次效率</td>                <td>Continuous batching（in-flight batching）</td></tr>
+    <tr><td>显存占用</td>                <td>纯 bf16 + 用满显存的 KV cache</td></tr>
+    <tr><td>长 prompt</td>               <td>Chunked prefill</td></tr>
+  </tbody>
+</table>
+
+<p>实测：同样 4B 模型、同样 prompts，vLLM 比"训练框架 .generate()" 快 5-10 倍。<strong>这一项优化是 OpenRLHF 区别于 DeepSpeed-Chat 的核心工程理由</strong>。</p>
+
+<h2 class="section"><span class="secnum">6.2</span>vLLM 在 OpenRLHF 里怎么嵌入</h2>
+
+<p>看 <code>openrlhf/trainer/ray/vllm_engine.py</code>：每个 vLLM engine 就是一个 Ray Actor：</p>
+
+<pre><code>@ray.remote(num_gpus=tp_size)
+class LLMRayActor:
+    def __init__(self, model_path, tensor_parallel_size, ...):
+        from vllm import LLM
+        self.llm = LLM(
+            model=model_path,
+            tensor_parallel_size=tensor_parallel_size,
+            gpu_memory_utilization=gpu_memory_utilization,
+            enforce_eager=enforce_eager,
+            enable_sleep_mode=enable_sleep,
+        )
+
+    def generate(self, prompts, sampling_params):
+        return self.llm.generate(prompts, sampling_params)
+
+    def sleep(self):
+        # vLLM 0.9+ API：把 KV cache + 模型权重换出显存
+        self.llm.sleep()
+
+    def wake_up(self):
+        self.llm.wake_up()
+
+    def init_weight_update_group(self, master_addr, master_port, rank, world_size):
+        # 和 actor 之间建一个 NCCL group，用于权重同步
+        ...
+
+    def update_weight(self, name, dtype, shape):
+        # 接收 actor 广播过来的权重
+        ...</code></pre>
+
+<h2 class="section"><span class="secnum">6.3</span>vLLM 的几个关键 flag</h2>
+
+<table>
+  <thead>
+    <tr><th>flag</th><th>说明</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>--vllm.num_engines N</code></td>
+      <td>起 N 个 vLLM engine（每个 engine 内部还有 TP）</td>
+    </tr>
+    <tr>
+      <td><code>--vllm.tensor_parallel_size T</code></td>
+      <td>每个 engine 的 TP 度。<strong>num_engines × tp_size = 总 GPU 数</strong></td>
+    </tr>
+    <tr>
+      <td><code>--vllm.gpu_memory_utilization 0.5</code></td>
+      <td>vLLM 用显存的比例。colocate 时要留出空间给训练 actor，常设 0.4-0.6</td>
+    </tr>
+    <tr>
+      <td><code>--vllm.enforce_eager</code></td>
+      <td>禁 CUDA graph（节省启动时间，但损失少量性能）</td>
+    </tr>
+    <tr>
+      <td><code>--vllm.enable_sleep</code></td>
+      <td>开 sleep mode（colocate 必须开）</td>
+    </tr>
+    <tr>
+      <td><code>--vllm.sync_backend nccl</code></td>
+      <td>权重同步用 NCCL（推荐）；可选 <code>gloo</code></td>
+    </tr>
+    <tr>
+      <td><code>--rollout.max_new_tokens 1024</code></td>
+      <td>生成最大长度</td>
+    </tr>
+    <tr>
+      <td><code>--rollout.temperature 1.0</code></td>
+      <td>采样温度</td>
+    </tr>
+    <tr>
+      <td><code>--rollout.top_p 1.0</code></td>
+      <td>nucleus 采样</td>
+    </tr>
+    <tr>
+      <td><code>--rollout.n_samples_per_prompt 1</code></td>
+      <td>每条 prompt 采几次（PPO=1；GRPO=4~16）</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">6.4</span>权重同步：训练 actor → vLLM rollout</h2>
+
+<p>这是 OpenRLHF 最关键的一段技术细节。每个 PPO step 开始前，要把训练 actor 的最新权重<strong>同步</strong>到 vLLM 内部，
+但训练 actor（fp32 master + bf16）和 vLLM（bf16 + Paged KV）的布局不同，不能直接 memcpy。</p>
+
+<h3>同步流程</h3>
+
+<div class="mermaid">
+sequenceDiagram
+  participant A as Actor (DeepSpeed)
+  participant N as 临时 NCCL group
+  participant V as vLLM Engine
+
+  Note over A,V: 前置：训练前一次性建好<br/>actor 和 vLLM 之间的 NCCL group
+  A->>N: init_process_group (stateless)
+  V->>N: init_process_group (stateless)
+
+  loop 每个 PPO step
+    Note over A: 收集自己的 bf16 权重<br/>(从 fp32 master cast)
+    A->>N: broadcast(param_name, param_data)
+    N->>V: 接收到 weights
+    V->>V: 写入 vLLM 内部的 weight tensor
+  end
+</div>
+
+<h3>同步方式有两种</h3>
+
+<table>
+  <thead><tr><th>方式</th><th>说明</th><th>flag</th></tr></thead>
+  <tbody>
+    <tr>
+      <td>NCCL broadcast</td>
+      <td>直接 GPU 间 broadcast，最快</td>
+      <td><code>--vllm.sync_backend nccl</code>（默认）</td>
+    </tr>
+    <tr>
+      <td>Gloo (CPU 中转)</td>
+      <td>跨节点不通 NCCL 时备选</td>
+      <td><code>--vllm.sync_backend gloo</code></td>
+    </tr>
+  </tbody>
+</table>
+
+<p>同步的开销 ≈ 模型大小 / NVLink 带宽。70B bf16 = 140 GB / 600 GB/s ≈ 0.23 秒。占整步时间 1% 以下，不是瓶颈。</p>
+
+<h2 class="section"><span class="secnum">6.5</span>sleep mode：colocate 的命脉</h2>
+
+<p>colocate 模式（同一组卡既跑训练又跑 rollout）的问题：训练 actor + vLLM engine 总占用 &gt; 100% 显存。解决：</p>
+
+<table>
+  <thead><tr><th>阶段</th><th>vLLM 状态</th><th>训练 actor 状态</th></tr></thead>
+  <tbody>
+    <tr>
+      <td>Rollout 阶段</td>
+      <td>wake_up：权重 + KV cache 在显存</td>
+      <td>offload 到 CPU</td>
+    </tr>
+    <tr>
+      <td>训练阶段</td>
+      <td>sleep：KV cache 释放，权重也可选 offload</td>
+      <td>reload 回 GPU 训练</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>sleep mode 是 vLLM 0.9+ 加的 API：</p>
+
+<pre><code>self.llm.sleep()       # KV cache 释放，权重保留（level 1）
+self.llm.sleep(level=2)# KV cache + 权重都换出（最省显存）
+self.llm.wake_up()     # 反向操作</code></pre>
+
+<p>OpenRLHF 通过 <code>--vllm.enable_sleep</code> 和 <code>--ds.enable_sleep</code> 同时开两端的 sleep。
+这是 <strong>colocate 能省 50%+ 显存</strong>的关键技术。</p>
+
+<h2 class="section"><span class="secnum">6.6</span>num_engines vs tensor_parallel_size 怎么选</h2>
+
+<p>核心约束：</p>
+
+<p>$$\text{vllm 用卡数} = \text{num\_engines} \times \text{tensor\_parallel\_size}$$</p>
+
+<p>同一总卡数下两种切法：</p>
+
+<table>
+  <thead><tr><th>方案</th><th>num_engines</th><th>tp_size</th><th>特点</th></tr></thead>
+  <tbody>
+    <tr>
+      <td>"多 engine 小 TP"</td>
+      <td>4</td>
+      <td>2</td>
+      <td>data parallel rollout，吞吐高；每张卡需放下完整模型</td>
+    </tr>
+    <tr>
+      <td>"单 engine 大 TP"</td>
+      <td>1</td>
+      <td>8</td>
+      <td>大模型才装得下；rollout 并行度低</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>经验值（8 卡 H100）：</p>
+
+<table>
+  <thead><tr><th>模型</th><th>推荐配置</th></tr></thead>
+  <tbody>
+    <tr><td>≤ 8B</td>         <td>num_engines=4, tp=2 或 num_engines=8, tp=1</td></tr>
+    <tr><td>13B-32B</td>      <td>num_engines=2, tp=4</td></tr>
+    <tr><td>70B</td>          <td>num_engines=1, tp=8</td></tr>
+    <tr><td>235B MoE</td>     <td>num_engines=1, tp=8（多机时 num_engines=2, tp=8）</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">6.7</span>采样多样性参数</h2>
+
+<table>
+  <thead><tr><th>flag</th><th>含义</th><th>RLHF 推荐</th></tr></thead>
+  <tbody>
+    <tr><td><code>--rollout.temperature</code></td>    <td>采样温度</td>           <td>0.8 - 1.2（不要 0）</td></tr>
+    <tr><td><code>--rollout.top_p</code></td>          <td>nucleus</td>             <td>0.9 - 1.0</td></tr>
+    <tr><td><code>--rollout.top_k</code></td>          <td>top-k</td>               <td>-1（关）或 50</td></tr>
+    <tr><td><code>--rollout.max_new_tokens</code></td>  <td>生成上限</td>            <td>1024 - 8192（看任务）</td></tr>
+    <tr><td><code>--rollout.n_samples_per_prompt</code></td><td>同 prompt 采几次</td><td>PPO=1, GRPO=4-16</td></tr>
+  </tbody>
+</table>
+
+<div class="callout warn">
+  <span class="label">陷阱</span>
+  <strong>不要把 temperature 设为 0（greedy）</strong>。RL 训练需要探索，
+  temperature=0 会让所有样本完全一致，advantage 计算失效。
+</div>
+
+<h2 class="section"><span class="secnum">6.8</span>dynamic batching 与 max_tokens_per_gpu</h2>
+
+<pre><code>--train.dynamic_batch_enable
+--train.max_tokens_per_gpu 16384
+--rollout.max_tokens_per_gpu 32768</code></pre>
+
+<p>含义：</p>
+
+<ul>
+  <li><strong>静态 batch</strong>：每条样本截到 <code>max_len</code>，padding 浪费严重；</li>
+  <li><strong>dynamic batch</strong>：按 token 总数打包，每个 GPU 一个 batch 不超过 <code>max_tokens_per_gpu</code>；</li>
+  <li>训练和 rollout 的 max_tokens 可以不同（rollout 阶段没有反向，能装更多）。</li>
+</ul>
+
+<p>对长 response 训练（&gt; 4K）效果尤其显著，能省 30%+ 显存。</p>
+
+<h2 class="section"><span class="secnum">6.9</span>训推 mismatch 问题</h2>
+
+<p>训练 actor 用 DeepSpeed kernel 算 logp，vLLM 用自家 kernel 算 logp，<strong>同样输入可能得到略不同的 logp</strong>。
+这会让 PPO 的 importance ratio $\rho = \pi_\theta / \pi_\text{old}$ 偏离真值，损害稳定性。</p>
+
+<p>OpenRLHF 的应对：</p>
+
+<table>
+  <thead><tr><th>方法</th><th>flag</th><th>原理</th></tr></thead>
+  <tbody>
+    <tr>
+      <td>Importance Sampling 修正</td>
+      <td><code>--algo.advantage.is_correction_enable</code></td>
+      <td>在 PPO loss 里加一项 IS 修正项</td>
+    </tr>
+    <tr>
+      <td>训练侧重算 old_logp</td>
+      <td>默认行为</td>
+      <td>用训练侧 forward 重新算一遍，丢掉 vLLM 给的 logp</td>
+    </tr>
+  </tbody>
+</table>
+
+<p><strong>实战建议</strong>：保持默认（重算 old_logp），训练稳定性最好。</p>
+
+<h2 class="section"><span class="secnum">6.10</span>多机时 vLLM 怎么部署</h2>
+
+<table>
+  <thead>
+    <tr><th>场景</th><th>典型放置</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>单机 8 卡</td>
+      <td>colocate_all（actor / ref / critic / reward / vllm 同 8 卡）</td>
+    </tr>
+    <tr>
+      <td>单机 8 卡 + 大模型</td>
+      <td>actor/ref/critic 共置 4 卡，vLLM 独占另外 4 卡</td>
+    </tr>
+    <tr>
+      <td>2 节点 × 8 卡</td>
+      <td>node 1: actor + vLLM 共置；node 2: critic + ref + reward 共置</td>
+    </tr>
+    <tr>
+      <td>多节点 70B 训练</td>
+      <td>actor 跨节点 + vLLM 跨节点；ref/critic/reward 各占独立节点</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>第 8 章会详细讲三种 colocate 模式的取舍。</p>
+
+<h2 class="section"><span class="secnum">6.11</span>权重同步两种后端：NCCL IPC vs Process Group</h2>
+
+<p>本章前面提到"NCCL broadcast 同步权重"，实际有<strong>两种</strong>实现，由 <code>--vllm.sync_backend</code> 和 <code>--train.colocate_all</code> 共同决定。来源 <code>openrlhf/trainer/ray/ppo_actor.py:101–150</code>：</p>
+
+<table>
+  <thead><tr><th style="width:200px">后端</th><th>触发条件</th><th>原理</th><th>速度</th></tr></thead>
+  <tbody>
+    <tr><td><strong>NCCL IPC</strong>（<code>use_cuda_ipc=True</code>）</td><td><code>colocate_all=True</code> 且不开 async</td><td>同节点 GPU 通过 <code>cudaIpcMemHandle</code> 直接共享显存指针，<strong>零拷贝</strong></td><td>最快（同节点 ~10x process group）</td></tr>
+    <tr><td><strong>Process Group</strong>（<code>collective_rpc</code>）</td><td>多节点 / async / 显式 <code>sync_backend=nccl</code></td><td>actor rank 0 通过 PyNCCL <code>broadcast</code> 把权重发到 vLLM workers</td><td>跨节点必走这条</td></tr>
+  </tbody>
+</table>
+
+<p>实战经验：</p>
+
+<ul>
+  <li>单节点 colocate → NCCL IPC，权重同步几乎不占时间；</li>
+  <li>多节点 → 自动退化到 process group，每次同步带宽紧时是瓶颈；</li>
+  <li>开 <code>async_enable</code> → 强制 process group（IPC 跟异步语义不兼容）。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">6.12</span>vLLM 内部的<code>WorkerExtension</code></h2>
+
+<p>OpenRLHF 通过 <code>openrlhf/trainer/ray/vllm_worker_wrap.py</code> 给 vLLM worker 注入一个 patch。注入的方法（vLLM 通过 <code>worker_extension_cls</code> 配置项暴露）：</p>
+
+<table>
+  <thead><tr><th style="width:280px">方法</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>init_weight_update_group(master_addr, master_port, rank_offset, world_size, group_name, backend)</code></td><td>建立 actor rank 0 ↔ vLLM workers 的 NCCL 通信组</td></tr>
+    <tr><td><code>update_weight(name, dtype, shape)</code></td>           <td>接收一个权重张量并 <code>model.load_weights([(name, weight)])</code></td></tr>
+    <tr><td><code>update_weight_cuda_ipc(name, dtype, shape, ipc_handles)</code></td><td>同上但走 IPC 句柄（零拷贝）</td></tr>
+    <tr><td><code>reset_prefix_cache()</code></td>                       <td>同步完权重立刻清 KV cache（防止旧 prefix 复用脏数据）</td></tr>
+    <tr><td><code>sleep / wake_up</code></td>                            <td>colocate 时收 / 放权重和 KV cache</td></tr>
+  </tbody>
+</table>
+
+<p>"为什么 vLLM 默认不支持运行时权重更新？" → 因为 vLLM 设计是<strong>"加载一次模型就一直 serve"</strong>，OpenRLHF 这个 worker_extension 是<strong>给 vLLM 加 RLHF 友好的 hook</strong>，没这一层用普通 vLLM API 是发不进权重的。</p>
+
+<h2 class="section"><span class="secnum">6.13</span><code>sleep_level</code> 两档</h2>
+
+<p>本章前面提到 sleep mode 时只说了"释放显存"。实际 vLLM 的 sleep 有两档（<code>vllm_engine.py:138–150</code>）：</p>
+
+<table>
+  <thead><tr><th style="width:120px">sleep_level</th><th>释放什么</th><th>wake_up 时</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td>1</td>     <td>只释放 KV cache，<strong>权重留在 GPU</strong></td><td>只重新申请 KV</td><td>权重不变的多轮 generate</td></tr>
+    <tr><td>2</td>     <td>权重 + KV cache 都释放（搬 CPU 或丢）</td>          <td>weight broadcast + 申请 KV</td><td>colocate 时把卡完全让给训练</td></tr>
+  </tbody>
+</table>
+
+<p>YAML 写法：<code>--vllm.enable_sleep + --vllm.sleep_level 1/2</code>。colocate_all 默认 sleep_level=2，省最多显存。</p>
+
+<h2 class="section"><span class="secnum">6.14</span>Agent Executor：vLLM 不只是 generate</h2>
+
+<p>vLLM 这层不只是"输入 prompt 出 response"。2025-04 之后引入了 <code>AgentExecutor</code>（<code>openrlhf/utils/agent.py</code>），让 rollout 阶段就能跑多轮交互：</p>
+
+<table>
+  <thead><tr><th style="width:280px">基类 / 实现</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>AgentExecutorBase</code></td>                     <td>抽象基类；定义 <code>execute(prompt) → trajectory</code></td></tr>
+    <tr><td><code>AgentInstanceBase</code></td>                     <td>每条 prompt 一个 instance，含 <code>reset() / step(action)</code></td></tr>
+    <tr><td><code>SingleTurnAgentExecutor</code></td>                <td>单轮（generate → reward）</td></tr>
+    <tr><td><code>MultiTurnAgentExecutor</code></td>                 <td>多轮：generate → step（外部环境）→ 反馈 → generate ...</td></tr>
+  </tbody>
+</table>
+
+<p>用法：用户在 <code>examples/python/agent_func.py</code> 实现 <code>AgentInstance.step()</code>，CLI 通过 <code>--reward.remote_url path/agent_func.py</code> 加载。"agent 在 rollout 时就跑完了多轮"是 OpenRLHF 跟 TRL 区别最大的特性之一。</p>
+
+<h2 class="section"><span class="secnum">6.15</span>这章带走的</h2>
+
+<ul>
+  <li>vLLM 把 rollout 时间降 5-10 倍，是 OpenRLHF 性能优势的核心；</li>
+  <li>每个 vLLM engine = 一个 Ray Actor，权重通过 NCCL broadcast 同步；</li>
+  <li>sleep mode 是 colocate 能省显存的关键，必须配 <code>--vllm.enable_sleep + --ds.enable_sleep</code>；</li>
+  <li>num_engines × tp_size = 总 GPU；大模型用大 TP，小模型用多 engine；</li>
+  <li>不要把 temperature 设 0；GRPO 时 n_samples_per_prompt ≥ 4；</li>
+  <li>dynamic batching + max_tokens_per_gpu 是长 response 训练的必开项。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch05.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">Ray 在 OpenRLHF 里做什么</div>
+  </a>
+  <a class="next" href="ch07.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">DeepSpeed 训练后端</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

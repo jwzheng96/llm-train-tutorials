@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 11 章 · 故障排查 · Megatron-LM</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Megatron-LM</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">环境准备与安装</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：跑通最小可见的训练循环</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：rank / parallel state …</a></li>
+      <li><a data-num="05" href="ch05.html">配置系统：arguments.py 全字段拆解</a></li>
+      <li><a data-num="06" href="ch06.html">数据流水线：indexed dataset 与 mmap</a></li>
+      <li><a data-num="07" href="ch07.html">张量并行 TP 与列并行 / 行并行的实现</a></li>
+      <li><a data-num="08" href="ch08.html">流水线并行 PP 与 interleaved sche…</a></li>
+      <li><a data-num="09" href="ch09.html">列并行 SP / 上下文并行 CP</a></li>
+      <li><a data-num="10" href="ch10.html">性能优化：fused kernel / flash-a…</a></li>
+      <li class="current"><a data-num="11" href="ch11.html">OOM、NCCL hang、loss spike 排查…</a></li>
+      <li><a data-num="12" href="ch12.html">Checkpoint：Megatron ↔ Huggi…</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：从 pretrain_gpt.py 顺藤摸瓜</a></li>
+      <li><a data-num="A" href="appendix-a.html">论文与延伸阅读</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">Megatron-LM</a>
+  <span class="sep">›</span>
+  第 11 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 11</div>
+  <h1>OOM、NCCL hang、loss spike 排查指南</h1>
+  <div class="meta"><span>📌 本章基于 NVIDIA / GitHub Issues 高频问题 · commit 432d76b2b8bf 。</span></div>
+</div>
+
+<p>Megatron 训练大模型时，<strong>大部分时间是在"训练前 + 训练中卡住 + 训练崩溃后"中度过的</strong>。本章按这三个时段组织。</p>
+
+<h2>11.1 训练前：理论显存自查</h2>
+
+<p>Megatron 自带 <code>tools/report_theoretical_memory.py</code>，能根据你的配置算理论显存：</p>
+
+<pre><code>python tools/report_theoretical_memory.py \
+    --num-layers 80 --hidden-size 8192 --num-attention-heads 64 \
+    --num-query-groups 8 --kv-channels 128 --ffn-hidden-size 28672 \
+    --seq-length 8192 --max-position-embeddings 8192 \
+    --micro-batch-size 1 --global-batch-size 1024 \
+    --tensor-model-parallel-size 8 \
+    --pipeline-model-parallel-size 4 \
+    --bf16 \
+    --use-distributed-optimizer</code></pre>
+
+<p>输出包含每张卡的参数 / 梯度 / 优化器 / 激活预估。<strong>跑训练前先跑这个</strong>，比"启动后等 OOM"快得多。</p>
+
+<h2>11.2 OOM：按概率从高到低排查</h2>
+
+<table>
+  <thead><tr><th style="width:280px">现象</th><th>常见原因</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td>第 1 步就 OOM</td>                          <td>基础配置就装不下</td>                              <td>开 selective recompute；升 TP / PP；开 distributed optimizer；降 micro batch</td></tr>
+    <tr><td>第 50-200 步 OOM</td>                        <td>遇到长样本</td>                                    <td>开 packing；降 <code>--seq-length</code>；过滤异常长样本</td></tr>
+    <tr><td>save_checkpoint 时 OOM</td>                  <td>ZeRO-3 / dist optim 时 gather 显存</td>           <td>用 <code>--ckpt-format torch_dist</code>；或 <code>--async-save</code></td></tr>
+    <tr><td>反向 OOM 但前向 OK</td>                      <td>梯度没 distribute</td>                              <td><code>--use-distributed-optimizer</code> + <code>--overlap-grad-reduce</code></td></tr>
+    <tr><td>有的 stage OOM 别的 stage 没事（PP）</td>     <td>layer layout 不均</td>                            <td><code>--standalone-embedding-stage</code> / 自定义 layout</td></tr>
+    <tr><td>fp8 + flash-attn 突然 OOM</td>                <td>TE 内部缓存</td>                                   <td>查 TE 版本；试 <code>NVTE_FUSED_ATTN=0</code></td></tr>
+    <tr><td>长上下文 OOM</td>                              <td>没开 CP</td>                                       <td><code>--context-parallel-size 4</code></td></tr>
+    <tr><td>VPP 模式 OOM</td>                              <td>interleaved 每卡持多份激活</td>                   <td>降 virtual_pipeline_size 或减 num_microbatches</td></tr>
+  </tbody>
+</table>
+
+<h3>OOM 工具箱</h3>
+
+<pre><code># 1. 看每卡显存使用峰值
+nvidia-smi -l 1
+
+# 2. 用 PyTorch 显存 profiler
+torch.cuda.memory._record_memory_history(max_entries=10000)
+# ...训练几步...
+torch.cuda.memory._dump_snapshot("memdump.pkl")
+# 在 https://pytorch.org/memory_viz 打开
+
+# 3. Megatron 自带 wall clock + memory profile
+--profile \
+--profile-step-start 5 \
+--profile-step-end 6</code></pre>
+
+<h2>11.3 NCCL hang：调度类问题</h2>
+
+<p>"NCCL hang" 是 Megatron 分布式训练的标志性故障 —— 多张卡卡住，没有报错，看起来在干活但其实在干等。原因几乎都是<strong>跨 rank 调度不对称</strong>。</p>
+
+<h3>常见原因（按发生率）</h3>
+
+<table>
+  <thead><tr><th style="width:300px">原因</th><th>调试</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td>某 rank Python 异常但没 propagate</td>                  <td><code>NCCL_DEBUG=INFO</code></td>             <td><code>TORCH_DISTRIBUTED_DEBUG=DETAIL</code></td></tr>
+    <tr><td>跨 rank 模型 forward 路径不一致</td>                     <td>print 每 rank shape</td>                       <td>检查 <code>if rank==0</code> 这种条件分支</td></tr>
+    <tr><td>数据 sampler 在某 rank 提前耗尽</td>                     <td>查 dataloader length</td>                      <td>确认 sampler 走 <code>DistributedSampler</code></td></tr>
+    <tr><td>NCCL 拓扑发现失败</td>                                    <td><code>nvidia-smi topo -m</code></td>            <td>检查 NVLink 是否完整</td></tr>
+    <tr><td>跨节点 ib 抖动</td>                                       <td>跑 <code>nccl-tests</code> 测带宽</td>           <td>查交换机；隔离故障节点</td></tr>
+    <tr><td>NCCL 超时太短</td>                                        <td>默认 30 分钟</td>                              <td><code>NCCL_TIMEOUT=3600</code> 让它 hang 出错而不是直接退出</td></tr>
+    <tr><td>没设 <code>CUDA_DEVICE_MAX_CONNECTIONS=1</code></td>     <td>—</td>                                         <td>必须设</td></tr>
+  </tbody>
+</table>
+
+<h3>调 hang 的杀手锏</h3>
+
+<pre><code>export NCCL_DEBUG=INFO
+export NCCL_DEBUG_SUBSYS=ALL
+export TORCH_DISTRIBUTED_DEBUG=DETAIL
+export TORCH_NCCL_BLOCKING_WAIT=1
+export TORCH_NCCL_TRACE_BUFFER_SIZE=10000
+
+# 启动训练；hang 后 ctrl-C 会打印每个 rank 卡在哪个 NCCL call</code></pre>
+
+<h2>11.4 loss spike：训练飞了</h2>
+
+<p>大模型预训练经常碰到：训了几千步、loss 缓慢下降，<strong>某一步突然飙到 10+ 然后开始震荡发散</strong>。原因谱系：</p>
+
+<table>
+  <thead><tr><th style="width:280px">现象</th><th>多半原因</th><th>修复路线</th></tr></thead>
+  <tbody>
+    <tr><td>fp16 时频繁飞</td>                                  <td>数值范围窄</td>                       <td>换 bf16</td></tr>
+    <tr><td>bf16 也偶尔飞</td>                                  <td>梯度爆炸 / 坏样本</td>                <td>开 <code>--clip-grad 1.0</code>；<code>--check-for-nan-in-loss-and-grad</code>；查坏样本</td></tr>
+    <tr><td>每次 ramp up batch 时飞</td>                         <td>batch 突变 → 优化器没准备好</td>      <td>用 <code>--rampup-batch-size</code> 平滑过渡</td></tr>
+    <tr><td>训了 1000 步飞、回滚也飞</td>                        <td>数据集脏 / 异常长序列</td>             <td>过滤异常样本；查 token 分布</td></tr>
+    <tr><td>fp8 训练飞</td>                                      <td>fp8 scaling 还没收敛</td>             <td>前 100 步用 bf16，之后切 fp8</td></tr>
+    <tr><td>启用 SP 后飞</td>                                     <td>RNG context 错</td>                   <td>查 dropout RNG 实现</td></tr>
+    <tr><td>大 LR + 大 batch 飞</td>                              <td>—</td>                                <td>把 LR 减半；warmup_steps 升 1.5×</td></tr>
+  </tbody>
+</table>
+
+<h3>恢复策略</h3>
+
+<ol>
+  <li>从最近一个 healthy checkpoint 恢复；</li>
+  <li>跳过引发 spike 的 batch（用 <code>--skip-train-iteration-range</code>）；</li>
+  <li>临时降 LR 训几百步，再恢复正常 LR；</li>
+  <li>开 <code>--check-for-nan-in-loss-and-grad</code> 提前发现。</li>
+</ol>
+
+<h2>11.5 收敛奇怪</h2>
+
+<table>
+  <thead><tr><th style="width:280px">现象</th><th>原因</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td>loss 完全不降</td>                            <td>LR 太小 / tokenizer 不匹配 / template 错</td><td>查 LR；验证数据；最小 example dry-run</td></tr>
+    <tr><td>loss 慢慢降，验证集不降</td>                  <td>过拟合 / 数据重复</td>                       <td>查数据去重；缩小 epoch</td></tr>
+    <tr><td>training loss 比 val loss 高</td>             <td>train 没开 eval mode（少见）</td>           <td>检查 dropout</td></tr>
+    <tr><td>perplexity 异常高</td>                         <td>position embedding 类型错</td>              <td>核对 <code>--position-embedding-type</code></td></tr>
+    <tr><td>resume 后 loss 跳变</td>                        <td>scheduler / optimizer 状态没恢复</td>      <td>不要加 <code>--no-load-optim</code></td></tr>
+  </tbody>
+</table>
+
+<h2>11.6 通信 / 性能"哪一步慢"</h2>
+
+<p>用 Megatron 自带 wall clock：</p>
+
+<pre><code>--log-throughput \
+--log-progress \
+--log-timers-to-tensorboard</code></pre>
+
+<p>训几十步后 tensorboard 上能看到分段时间：</p>
+
+<table>
+  <thead><tr><th>计时器</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>forward-compute</code></td>          <td>前向计算</td></tr>
+    <tr><td><code>backward-compute</code></td>          <td>反向计算</td></tr>
+    <tr><td><code>forward-send-backward-recv</code></td><td>PP 通信</td></tr>
+    <tr><td><code>backward-params-all-reduce</code></td><td>DP 梯度同步</td></tr>
+    <tr><td><code>optimizer</code></td>                  <td>optimizer.step</td></tr>
+  </tbody>
+</table>
+
+<p>哪一项占比异常就专项排查。</p>
+
+<h2>11.7 启动期常见报错</h2>
+
+<table>
+  <thead><tr><th style="width:300px">报错</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td><code>RuntimeError: NCCL error 5: invalid usage</code></td>                  <td>没设 <code>CUDA_DEVICE_MAX_CONNECTIONS=1</code></td></tr>
+    <tr><td><code>AssertionError: num_attention_heads must be divisible by TP</code></td><td>调 TP 或 num_heads</td></tr>
+    <tr><td><code>cannot find megatron.core._C</code></td>                                <td>fused kernel 没编；<code>cd megatron/core/datasets &amp;&amp; make</code></td></tr>
+    <tr><td><code>flash_attn import error</code></td>                                     <td><code>pip install flash-attn --no-build-isolation</code></td></tr>
+    <tr><td><code>TransformerEngine not found</code></td>                                 <td>用 NGC 容器；或 <code>pip install transformer-engine[pytorch]</code></td></tr>
+    <tr><td><code>data path .bin not found</code></td>                                   <td>第 6 章 6.13</td></tr>
+  </tbody>
+</table>
+
+<h2>11.8 多机训练专属问题</h2>
+
+<table>
+  <thead><tr><th style="width:300px">现象</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td>跨节点 PP 慢</td>                              <td>查 IB；NCCL_IB_HCA / NCCL_SOCKET_IFNAME 正确</td></tr>
+    <tr><td>某节点 GPU 不参与</td>                          <td><code>torchrun</code> 的 <code>--node-rank</code> 写错</td></tr>
+    <tr><td>不同节点起步时间差几分钟</td>                    <td>共享文件系统慢 / 模型从 HF 拉太慢</td></tr>
+    <tr><td>resume 跨节点失败</td>                            <td>checkpoint 没在共享文件系统</td></tr>
+    <tr><td>NCCL 跨节点带宽极低</td>                          <td>iptables / VxLAN 阻挡了 GDR；走 <code>NCCL_NET_GDR_LEVEL</code></td></tr>
+  </tbody>
+</table>
+
+<h2>11.9 提 issue 的最小信息清单</h2>
+
+<ol>
+  <li>Megatron commit hash；</li>
+  <li>PyTorch / CUDA / NCCL / TransformerEngine 版本；</li>
+  <li>启动命令完整复制；</li>
+  <li>NCCL_DEBUG=INFO + TORCH_DISTRIBUTED_DEBUG=DETAIL 下的完整 log；</li>
+  <li>能否在更小配置（如 TP=1 PP=1）复现？</li>
+  <li>能否用 docker.io NGC 镜像复现？</li>
+</ol>
+
+<h2>11.10 心法</h2>
+
+<div class="callout tip">
+  <span class="label">三步走</span>
+  <ol style="margin:0;padding-left:20px;">
+    <li><strong>能用 NGC 容器就用</strong>——绝大多数"奇怪错"在标准镜像里不出现；</li>
+    <li><strong>先跑 <code>tools/report_theoretical_memory.py</code></strong>——OOM 不是猜的；</li>
+    <li><strong>打开三层 verbose log</strong>（NCCL、Distributed、Megatron timers）——比看 stderr 蒙猜效率高 100 倍。</li>
+  </ol>
+</div>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch10.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">性能优化：fused kernel / flash-attn / recompute / fp8</div>
+  </a>
+  <a class="next" href="ch12.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">Checkpoint：Megatron ↔ HuggingFace 互转</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

@@ -1,0 +1,392 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 12 章 · 写一个新的 PEFT 方法 · PEFT</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">PEFT</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与最小 LoRA 例子</a></li>
+      <li><a data-num="03" href="ch03.html">QLoRA 4bit 最小例子</a></li>
+      <li><a data-num="04" href="ch04.html">三大抽象</a></li>
+      <li><a data-num="05" href="ch05.html">LoRA 深挖</a></li>
+      <li><a data-num="06" href="ch06.html">QLoRA 深挖</a></li>
+      <li><a data-num="07" href="ch07.html">AdaLoRA / DoRA</a></li>
+      <li><a data-num="08" href="ch08.html">IA³ 与其他低成本方法</a></li>
+      <li><a data-num="09" href="ch09.html">Prompt / Prefix / P-Tuning</a></li>
+      <li><a data-num="10" href="ch10.html">多 adapter 高级用法</a></li>
+      <li><a data-num="11" href="ch11.html">调试与踩坑</a></li>
+      <li class="current"><a data-num="12" href="ch12.html">写一个新的 PEFT 方法</a></li>
+      <li><a data-num="13" href="ch13.html">源码走读路线图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">PEFT</a>
+  <span class="sep">›</span>
+  第 12 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 12</div>
+  <h1>写一个新的 PEFT 方法</h1>
+  <div class="meta">
+    <span>📌 commit <code>a106ff4c7061</code></span>
+    <span>从 0 实现一个 PoC tuner：ScaleLoRA</span>
+  </div>
+</div>
+
+<p class="lead">
+  PEFT 的代码骨架做得相对清晰，写一个全新的 tuner 只需要四个文件 ≈ 200 行。
+  本章带你实现一个示例方法 <strong>ScaleLoRA</strong>（在 LoRA 的 BA 外加上可学的逐位置 scaling，类似 DoRA 的简化版），
+  顺道把"PEFT 扩展点"全摸一遍。
+</p>
+
+<h2 class="section"><span class="secnum">12.1</span>需要写哪些文件</h2>
+
+<table>
+  <thead><tr><th>文件</th><th>角色</th></tr></thead>
+  <tbody>
+    <tr><td><code>tuners/scalelora/config.py</code></td>    <td>ScaleLoraConfig dataclass</td></tr>
+    <tr><td><code>tuners/scalelora/layer.py</code></td>     <td>ScaleLoraLinear（替换 nn.Linear）</td></tr>
+    <tr><td><code>tuners/scalelora/model.py</code></td>     <td>ScaleLoraModel（继承 BaseTuner）</td></tr>
+    <tr><td><code>tuners/scalelora/__init__.py</code></td>  <td>导出公共名字</td></tr>
+    <tr><td>注册到 mapping</td>                              <td>修改 <code>peft/utils/peft_types.py</code> + <code>peft/mapping_func.py</code></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">12.2</span>定义算法</h2>
+
+<p>ScaleLoRA 的公式：</p>
+
+<p>$$y = W_0 x + s \odot \frac{\alpha}{r}\, B A x,\quad s \in \mathbb{R}^{d_\text{out}}$$</p>
+
+<p>跟 LoRA 比多了 $s$（每个 output 维度一个标量），训练时一起学。$s$ 初始为 1。</p>
+
+<h2 class="section"><span class="secnum">12.3</span>config.py</h2>
+
+<pre><code># src/peft/tuners/scalelora/config.py
+from dataclasses import dataclass, field
+from typing import List, Optional, Union
+from peft.config import PeftConfig
+from peft.utils import PeftType
+
+@dataclass
+class ScaleLoraConfig(PeftConfig):
+    r: int = field(default=8)
+    target_modules: Optional[Union[List[str], str]] = field(default=None)
+    lora_alpha: int = field(default=16)
+    lora_dropout: float = field(default=0.0)
+    bias: str = field(default="none")
+    modules_to_save: Optional[List[str]] = field(default=None)
+
+    def __post_init__(self):
+        self.peft_type = PeftType.SCALELORA      # ★ 新加的类型
+</code></pre>
+
+<p>记得在 <code>peft/utils/peft_types.py</code> 里加一行：</p>
+
+<pre><code>class PeftType(str, enum.Enum):
+    ...
+    SCALELORA = "SCALELORA"        # ★ 新增</code></pre>
+
+<h2 class="section"><span class="secnum">12.4</span>layer.py</h2>
+
+<pre><code># src/peft/tuners/scalelora/layer.py
+import math
+import torch
+from torch import nn
+from peft.tuners.tuners_utils import BaseTunerLayer
+
+class ScaleLoraLinear(nn.Module, BaseTunerLayer):
+    adapter_layer_names = ("lora_A", "lora_B", "lora_s", "lora_dropout")
+
+    def __init__(self, base_layer: nn.Linear, adapter_name: str,
+                 r: int, lora_alpha: int, lora_dropout: float = 0.0):
+        nn.Module.__init__(self)
+        BaseTunerLayer.__init__(self)
+        self.base_layer = base_layer
+        self.in_features = base_layer.in_features
+        self.out_features = base_layer.out_features
+        # 用 ModuleDict 支持多 adapter
+        self.lora_A = nn.ModuleDict({})
+        self.lora_B = nn.ModuleDict({})
+        self.lora_s = nn.ParameterDict({})
+        self.lora_dropout = nn.ModuleDict({})
+        self.scaling = {}
+        self._active_adapter = adapter_name
+        self.update_layer(adapter_name, r, lora_alpha, lora_dropout)
+
+    def update_layer(self, adapter_name, r, lora_alpha, lora_dropout):
+        self.lora_A[adapter_name] = nn.Linear(self.in_features, r, bias=False)
+        self.lora_B[adapter_name] = nn.Linear(r, self.out_features, bias=False)
+        self.lora_s[adapter_name] = nn.Parameter(torch.ones(self.out_features))
+        self.lora_dropout[adapter_name] = (
+            nn.Dropout(p=lora_dropout) if lora_dropout &gt; 0 else nn.Identity()
+        )
+        self.scaling[adapter_name] = lora_alpha / r
+        nn.init.kaiming_uniform_(self.lora_A[adapter_name].weight, a=math.sqrt(5))
+        nn.init.zeros_(self.lora_B[adapter_name].weight)
+
+    def forward(self, x: torch.Tensor):
+        result = self.base_layer(x)
+        if self.disable_adapters:
+            return result
+        for adapter in self.active_adapters:
+            if adapter not in self.lora_A:
+                continue
+            A = self.lora_A[adapter]
+            B = self.lora_B[adapter]
+            s = self.lora_s[adapter]
+            scaling = self.scaling[adapter]
+            dropout = self.lora_dropout[adapter]
+            update = B(A(dropout(x))) * scaling          # 普通 LoRA 部分
+            update = update * s                          # ★ 我们加的逐位 scaling
+            result = result + update
+        return result
+
+    def merge(self, safe_merge: bool = False, adapter_names=None):
+        for adapter in (adapter_names or self.active_adapters):
+            if adapter in self.merged_adapters: continue
+            A = self.lora_A[adapter].weight
+            B = self.lora_B[adapter].weight
+            s = self.lora_s[adapter]
+            delta_W = (s.unsqueeze(1) * (B @ A)) * self.scaling[adapter]
+            self.base_layer.weight.data += delta_W
+            self.merged_adapters.append(adapter)
+</code></pre>
+
+<h2 class="section"><span class="secnum">12.5</span>model.py</h2>
+
+<pre><code># src/peft/tuners/scalelora/model.py
+import torch
+from torch import nn
+from peft.tuners.tuners_utils import BaseTuner
+from .layer import ScaleLoraLinear
+
+class ScaleLoraModel(BaseTuner):
+    prefix = "lora_"               # ★ 用来标记可训参数的前缀
+
+    def _check_new_adapter_config(self, config):
+        # 通常空着或做简单合法性检查
+        pass
+
+    def _check_target_module_exists(self, peft_config, key):
+        # 用 endswith 匹配
+        if isinstance(peft_config.target_modules, str):
+            import re
+            return re.fullmatch(peft_config.target_modules, key)
+        return any(key.endswith(t) for t in peft_config.target_modules)
+
+    def _create_and_replace(self, peft_config, adapter_name, target, target_name,
+                            parent, current_key):
+        if isinstance(target, nn.Linear):
+            new_module = ScaleLoraLinear(
+                base_layer=target, adapter_name=adapter_name,
+                r=peft_config.r, lora_alpha=peft_config.lora_alpha,
+                lora_dropout=peft_config.lora_dropout,
+            )
+            self._replace_module(parent, target_name, new_module, target)
+
+    def _replace_module(self, parent, child_name, new_module, child):
+        setattr(parent, child_name, new_module)
+        # 保持 weight / bias 设备一致
+        new_module.to(child.weight.device)
+
+    def _mark_only_adapters_as_trainable(self, model):
+        for n, p in model.named_parameters():
+            if "lora_" not in n:
+                p.requires_grad = False
+
+    @staticmethod
+    def _prepare_adapter_config(peft_config, model_config):
+        return peft_config
+</code></pre>
+
+<h2 class="section"><span class="secnum">12.6</span>注册到 PEFT 主入口</h2>
+
+<p>在 <code>src/peft/mapping_func.py</code>（或新版 <code>mapping.py</code>）：</p>
+
+<pre><code>from peft.tuners.scalelora import ScaleLoraConfig, ScaleLoraModel
+
+PEFT_TYPE_TO_CONFIG_MAPPING["SCALELORA"] = ScaleLoraConfig
+PEFT_TYPE_TO_TUNER_MAPPING["SCALELORA"] = ScaleLoraModel</code></pre>
+
+<p>然后还要把它绑定到对应的 PeftModelForXXX 上（同文件附近）：</p>
+
+<pre><code>MODEL_TYPE_TO_PEFT_MODEL_MAPPING = {
+    "CAUSAL_LM": {
+        ...,
+        "SCALELORA": PeftModelForCausalLM,
+    },
+    ...
+}</code></pre>
+
+<h2 class="section"><span class="secnum">12.7</span>试用</h2>
+
+<pre><code>from peft.tuners.scalelora import ScaleLoraConfig
+from peft import get_peft_model
+
+cfg = ScaleLoraConfig(
+    task_type="CAUSAL_LM",
+    r=8, lora_alpha=16,
+    target_modules=["q_proj","v_proj"],
+)
+model = get_peft_model(base_model, cfg)
+model.print_trainable_parameters()
+# trainable: ~0.12% (LoRA 0.10% + s 矩阵约 0.02%)</code></pre>
+
+<p>跑训练、save/load、merge、multi-adapter 全都跟 LoRA 一样能用——因为我们继承了 BaseTuner / BaseTunerLayer 的所有公共行为。</p>
+
+<h2 class="section"><span class="secnum">12.8</span>写完后还要做什么</h2>
+
+<ol>
+  <li><strong>写测试</strong>：参考 <code>tests/test_custom_models.py</code>，把新 tuner 加进 PARAMETRIZED 测试矩阵；</li>
+  <li><strong>写 docstring</strong>：每个公开类的 docstring 必须用 sphinx 风格；</li>
+  <li><strong>跑 ruff + mypy</strong>：仓库根目录 <code>make quality</code>；</li>
+  <li><strong>更新 docs</strong>：<code>docs/source/conceptual_guides/</code> 加方法说明；</li>
+  <li><strong>提 PR</strong>：在 GitHub issue 里先沟通；PR 标题用 <code>FEAT: Add ScaleLoRA</code>。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">12.9</span>真实新方法的常见难点</h2>
+
+<table>
+  <thead><tr><th>问题</th><th>原因 / 处理</th></tr></thead>
+  <tbody>
+    <tr><td>量化兼容</td>
+        <td>nn.Linear 的兼容版 (bnb / awq / gptq) 都要写一份 <code>ScaleLoraLinear</code>，结构相似但 base_layer 不同；可以参考 <code>src/peft/tuners/lora/bnb.py</code></td></tr>
+    <tr><td>save_pretrained 不保存 s</td>
+        <td><code>BaseTunerLayer.adapter_layer_names</code> 必须列出所有 ParameterDict / ModuleDict 名字</td></tr>
+    <tr><td>多 adapter 切换不生效</td>
+        <td><code>active_adapters</code> 必须从 <code>BaseTunerLayer</code> 继承，不要自己实现</td></tr>
+    <tr><td>merge 后效果跟 unmerge 不一致</td>
+        <td>forward 公式和 merge 公式必须严格一致；单元测试一定要写 "merge → 推理 = unmerge → 推理"</td></tr>
+    <tr><td>训练时 lora_s 没梯度</td>
+        <td><code>_mark_only_adapters_as_trainable</code> 里 prefix 没包含 "lora_"，或自己加错了</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">12.10</span>另一条路：写 <code>LoraVariant</code> 而不是新 tuner</h2>
+
+<p>本章前面教的是"完全自定义 tuner"——加 config + layer + model 三件套。但如果你的新方法<strong>只是改变 LoRA 的 forward / merge 行为</strong>（如 DoRA、ALoRA），更优雅的做法是写一个 <code>LoraVariant</code> 子类（见 ch04.8）。</p>
+
+<p>对比两条路：</p>
+
+<table>
+  <thead><tr><th style="width:200px">维度</th><th>完全自定义 tuner</th><th>LoraVariant 子类</th></tr></thead>
+  <tbody>
+    <tr><td>代码量</td>                  <td>config + layer + model + 注册，~200 行</td>            <td>一个 LoraVariant 子类，~50 行</td></tr>
+    <tr><td>新 peft_type</td>            <td>必须新增</td>                                            <td>不需要（复用 LORA）</td></tr>
+    <tr><td>量化兼容</td>                 <td>每个 backend 都要写一份</td>                            <td>自动继承 LoRA 的全部 backend 兼容</td></tr>
+    <tr><td>多 adapter</td>              <td>需要自己实现 ModuleDict</td>                              <td>自动支持</td></tr>
+    <tr><td>典型例子</td>                 <td>IA³ / Prompt / OFT</td>                                  <td>DoRA / ALoRA / VeLoRA</td></tr>
+  </tbody>
+</table>
+
+<p>"新方法仍然把 ΔW = BA 当核心吗？"——是 → 选 LoraVariant；不是 → 完全自定义 tuner。</p>
+
+<h2 class="section"><span class="secnum">12.11</span><code>LoraVariant</code> 模板</h2>
+
+<p>来源：<code>src/peft/tuners/lora/layer.py:53–101</code> 的抽象基类。写一个新 variant 大致这样：</p>
+
+<pre><code>from peft.tuners.lora.layer import LoraVariant
+import torch.nn as nn
+import torch
+
+class MyVariant(LoraVariant):
+    """演示：给 LoRA forward 额外加一个 learnable bias vector"""
+
+    def init(self, layer, adapter_name):
+        # 给每个 adapter 加一个 bias parameter
+        out_features = layer.base_layer.out_features
+        if not hasattr(layer, "my_bias"):
+            layer.my_bias = nn.ParameterDict()
+        layer.my_bias[adapter_name] = nn.Parameter(torch.zeros(out_features))
+
+    def merge_safe(self, layer, adapter_name):
+        # 把 BA + my_bias 写回 base_layer
+        delta_w = layer.lora_B[adapter_name].weight @ layer.lora_A[adapter_name].weight
+        layer.base_layer.weight.data += delta_w * layer.scaling[adapter_name]
+        # bias 单独 merge
+        if layer.base_layer.bias is None:
+            layer.base_layer.bias = nn.Parameter(layer.my_bias[adapter_name].clone())
+        else:
+            layer.base_layer.bias.data += layer.my_bias[adapter_name]
+
+    def merge_unsafe(self, layer, adapter_name):
+        # 不做 NaN 校验的版本
+        self.merge_safe(layer, adapter_name)
+
+    def unmerge(self, layer, adapter_name):
+        # merge_safe 的逆
+        delta_w = layer.lora_B[adapter_name].weight @ layer.lora_A[adapter_name].weight
+        layer.base_layer.weight.data -= delta_w * layer.scaling[adapter_name]
+        if layer.base_layer.bias is not None:
+            layer.base_layer.bias.data -= layer.my_bias[adapter_name]
+
+    def forward(self, layer, x, scaling):
+        # base forward 已经在外面跑过；这里返回 LoRA 增量
+        lora_x = layer.lora_A[layer.active_adapters[0]](x)
+        lora_x = layer.lora_B[layer.active_adapters[0]](lora_x) * scaling
+        lora_x = lora_x + layer.my_bias[layer.active_adapters[0]]
+        return lora_x</code></pre>
+
+<p>注册：在 <code>LoraConfig</code> 用 <code>use_my_variant=True</code> flag 触发（需要给 config 加字段 + 在 layer 的 <code>resolve_lora_variant()</code> 加 case）。</p>
+
+<h2 class="section"><span class="secnum">12.12</span>提 PR 前 5 项 checklist</h2>
+
+<table>
+  <thead><tr><th style="width:60px">序</th><th>必做</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td><strong>单元测试</strong>：保 <code>tests/test_decoder_models.py</code> / <code>tests/test_custom_models.py</code> 风格，至少跑通 "init → forward → save → load → forward 结果一致"</td></tr>
+    <tr><td>2</td><td><strong>merge ↔ unmerge 等价测试</strong>：<code>output_with_adapter == base_output + adapter_output</code> & <code>output_after_merge == output_with_adapter</code></td></tr>
+    <tr><td>3</td><td><strong>多 adapter 测试</strong>：add / set / delete / disable / enable 五个动作分别测</td></tr>
+    <tr><td>4</td><td><strong>文档</strong>：<code>docs/source/package_reference/&lt;your_method&gt;.md</code> 写 config 字段和论文链接</td></tr>
+    <tr><td>5</td><td><strong>example</strong>：<code>examples/&lt;your_method&gt;_finetuning/</code> 给一个跑得通的最简 SFT</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">12.13</span>这章你需要带走的</h2>
+
+<ul>
+  <li>新 PEFT 方法 = config + layer + model 三件套，~ 200 行；</li>
+  <li>layer 继承 <code>BaseTunerLayer</code>，必须实现 <code>update_layer / forward / merge</code>；</li>
+  <li>model 继承 <code>BaseTuner</code>，必须实现 <code>_create_and_replace / _check_target_module_exists / _mark_only_adapters_as_trainable</code>；</li>
+  <li>新增 <code>peft_type</code> 后要注册到 mapping，否则 <code>get_peft_model</code> 找不到；</li>
+  <li><strong>测试一定写 "merge ↔ unmerge 等价"</strong>，否则隐 bug；</li>
+  <li>量化兼容需要为每种 base layer 写一份子类（bnb / awq / gptq …）。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch11.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">调试与踩坑</div>
+  </a>
+  <a class="next" href="ch13.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">源码走读路线图</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

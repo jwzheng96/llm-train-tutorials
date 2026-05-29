@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 10 章 · 训练循环与 checkpoint · nanotron</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">nanotron</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与最小依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 tiny GPT</a></li>
+    <li><a data-num="04" href="ch04.html">ParallelContext</a></li>
+    <li><a data-num="05" href="ch05.html">TP/PP/DP 实现</a></li>
+    <li><a data-num="06" href="ch06.html">Distributed Optimizer</a></li>
+    <li><a data-num="07" href="ch07.html">配置：dataclass + YAML</a></li>
+    <li><a data-num="08" href="ch08.html">Nanoset 数据流水线</a></li>
+    <li><a data-num="09" href="ch09.html">模型层实现</a></li>
+    <li class="current"><a data-num="10" href="ch10.html">训练循环与 checkpoint</a></li>
+    <li><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">nanotron → HF</a></li>
+    <li><a data-num="13" href="ch13.html">5000 行通读路线</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">nanotron</a><span class="sep">›</span>第 10 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 10</div>
+  <h1>训练循环与 checkpoint</h1>
+  <div class="meta"><span>📌 commit <code>2411b02</code></span><span>DistributedTrainer 内部</span></div>
+</div>
+
+<p class="lead">trainer.py（约 800 行）是 nanotron 的"中枢神经"。本章把训练循环和 ckpt 流程过一遍。</p>
+
+<h2 class="section"><span class="secnum">10.1</span>DistributedTrainer 核心</h2>
+
+<pre><code># src/nanotron/trainer.py
+class DistributedTrainer:
+    def __init__(self, config):
+        self.config = config
+        self.parallel_context = ParallelContext(
+            data_parallel_size=config.parallelism.dp,
+            pipeline_parallel_size=config.parallelism.pp,
+            tensor_parallel_size=config.parallelism.tp,
+        )
+
+        self.model = self._init_model()
+        self.optimizer, self.lr_scheduler = self._init_optimizer_and_scheduler()
+        self.loaded_checkpoint = self._load_checkpoint_if_exists()
+
+    def train(self, dataloader_builder):
+        for stage in self.config.data_stages:
+            if self.current_step &lt; stage.start_training_step:
+                continue
+            dataloader = dataloader_builder(stage, self.parallel_context)
+            self._train_stage(dataloader)
+
+    def _train_stage(self, dataloader):
+        for batch in dataloader:
+            if self.current_step &gt;= self.config.tokens.train_steps:
+                return
+            self._training_step(batch)
+            self.current_step += 1
+            self._log_metrics()
+            if self.current_step % ckpt_interval == 0:
+                self._save_checkpoint()</code></pre>
+
+<h2 class="section"><span class="secnum">10.2</span>_training_step</h2>
+
+<pre><code>def _training_step(self, batch):
+    # 1) Optionally split batch into micro_batches
+    micro_batches = split_batch(batch, self.config.tokens.batch_accumulation_per_replica)
+
+    # 2) Forward + backward
+    if self.pp_size &gt; 1:
+        loss = self.pp_engine.step(self.model, micro_batches, self.optimizer)
+    else:
+        loss = 0
+        for mb in micro_batches:
+            with self.tp_context():
+                output = self.model(mb)
+                local_loss = self.loss_fn(output, mb.target)
+                local_loss.backward()
+                loss += local_loss.item()
+
+    # 3) DP sync gradients
+    if self.dp_size &gt; 1:
+        self.sync_gradients()
+
+    # 4) Clip + step
+    torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=clip_grad)
+    self.optimizer.step()
+    self.lr_scheduler.step()
+    self.optimizer.zero_grad()</code></pre>
+
+<h2 class="section"><span class="secnum">10.3</span>checkpoint 设计</h2>
+
+<p>nanotron 的 ckpt 格式按 <strong>(pp, tp, dp_shard)</strong> 三维存：</p>
+
+<pre><code>./checkpoints/iteration_1000/
+├── config.yaml
+├── pp-0-of-2/
+│   ├── tp-0-of-4/
+│   │   ├── optimizer/
+│   │   │   └── dp-0-of-2/...     # ZeRO-1 切到 dp_rank
+│   │   ├── model_weights.safetensors
+│   │   └── ...
+│   └── tp-1-of-4/...
+├── pp-1-of-2/...
+└── metadata.json</code></pre>
+
+<p>save 是 distributed save（每 rank 写自己那份），快、不阻塞。</p>
+
+<h2 class="section"><span class="secnum">10.4</span>save / load</h2>
+
+<pre><code># save
+trainer._save_checkpoint()
+# 内部：
+#   1) 每 rank 把自己那份 weight 写到对应子目录
+#   2) DP 范围内只 rank 0 写 weight（其他 rank 是副本）
+#   3) optimizer state 每 dp_rank 各自写
+
+# load
+trainer._load_checkpoint_if_exists()
+# 自动按当前 ParallelContext 决定从哪几个文件读</code></pre>
+
+<h2 class="section"><span class="secnum">10.5</span>resume 包含</h2>
+
+<table>
+  <thead><tr><th>子项</th><th>是否</th></tr></thead>
+  <tbody>
+    <tr><td>model state</td><td>✅</td></tr>
+    <tr><td>optimizer state</td><td>✅</td></tr>
+    <tr><td>lr scheduler state</td><td>✅</td></tr>
+    <tr><td>current step</td><td>✅</td></tr>
+    <tr><td>data sampler 位置</td><td>✅</td></tr>
+    <tr><td>RNG state</td><td>✅</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">10.6</span>跨 mesh resume</h2>
+
+<p>不像 TorchTitan dcp 支持任意 reshard，nanotron 的 ckpt 跟 <strong>(pp, tp)</strong> 结构强绑定。要换 tp_size 必须先用 <code>tools/converter</code> 脚本重新切。</p>
+
+<h2 class="section"><span class="secnum">10.7</span>训练循环中的 hooks</h2>
+
+<p>nanotron 没有 NeMo / MMEngine 那种 Hook 系统，所有"切点"都直接写在 trainer.py 里（更简单但灵活度低）。常见自定义点：</p>
+
+<ul>
+  <li><code>_log_metrics</code>：每 N step 打日志（含 tensorboard / wandb）；</li>
+  <li><code>_save_checkpoint</code>：每 N step 存 ckpt；</li>
+  <li><code>before_optim_step / after_optim_step</code>：梯度统计、scaling 等。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">10.8</span>这章你需要带走的</h2>
+<ul>
+  <li>DistributedTrainer ~800 行，是 nanotron 的中枢；</li>
+  <li>训练流程：split micro_batch → forward/backward → DP sync → clip + step；</li>
+  <li>checkpoint 按 (pp, tp, dp) 三维存，distributed save；</li>
+  <li>resume 默认完整（含 data sampler 位置）；</li>
+  <li>跨 mesh resume 需要 tools 重新切 ckpt。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch09.html"><div class="direction">← 上一章</div><div class="title">模型层实现</div></a>
+  <a class="next" href="ch11.html"><div class="direction">下一章 →</div><div class="title">调试与常见错误</div></a>
+</div>
+</main></div></body></html>

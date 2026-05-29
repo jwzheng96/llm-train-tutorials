@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Megatron-LM · 中文 Tutorial 入门书</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Megatron-LM</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">环境准备与安装</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：跑通最小可见的训练循环</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：rank / parallel state …</a></li>
+      <li><a data-num="05" href="ch05.html">配置系统：arguments.py 全字段拆解</a></li>
+      <li><a data-num="06" href="ch06.html">数据流水线：indexed dataset 与 mmap</a></li>
+      <li><a data-num="07" href="ch07.html">张量并行 TP 与列并行 / 行并行的实现</a></li>
+      <li><a data-num="08" href="ch08.html">流水线并行 PP 与 interleaved sche…</a></li>
+      <li><a data-num="09" href="ch09.html">序列并行 SP / 上下文并行 CP</a></li>
+      <li><a data-num="10" href="ch10.html">性能优化：fused kernel / flash-a…</a></li>
+      <li><a data-num="11" href="ch11.html">OOM、NCCL hang、loss spike 排查…</a></li>
+      <li><a data-num="12" href="ch12.html">Checkpoint：Megatron ↔ Huggi…</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：从 pretrain_gpt.py 顺藤摸瓜</a></li>
+      <li><a data-num="A" href="appendix-a.html">论文与延伸阅读</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  Megatron-LM
+</div>
+
+<div class="hero">
+  <h1>Megatron-LM</h1>
+  <p class="tagline">中文 Tutorial 入门书</p>
+</div>
+
+<div class="chapter-meta">
+  <strong>📌 版本基线：</strong> <code>NVIDIA/Megatron-LM</code> · <code>main</code> ·
+  commit <code>432d76b2b8bf</code> (2026-05-26) · 详见
+  <a href="../../VERSIONS.html">版本基线表</a>。
+</div>
+
+<blockquote>
+  <p><strong>面向</strong>：第一次接触大规模分布式训练、想知道千亿参数模型到底是怎么训出来的工程师 / 研究者。</p>
+  <p><strong>前置</strong>：会用 PyTorch 写过单卡训练脚本；理解 batch / loss / optimizer 基本概念；用过一两次 DDP。</p>
+</blockquote>
+
+<h2>本书的目标</h2>
+<p>把 NVIDIA Megatron-LM 这套"千亿参数预训练事实标准"的内部结构剥开给你看。读完后你应该可以：</p>
+<ul>
+  <li>看着 GPT-3 / Llama / Mixtral 论文中的并行策略图，对应到 Megatron-LM 的具体代码位置；</li>
+  <li>自己改一份 <code>pretrain_gpt.sh</code> 跑通最小规模的预训练；</li>
+  <li>在 OOM、NCCL hang、loss spike 时知道从哪里开始排查。</li>
+</ul>
+
+<h2>目录</h2>
+<table class="toc-table">
+  <thead>
+    <tr><th style="width:78px">章节</th><th>标题</th><th style="width:90px">状态</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>序</td>      <td>为什么读这本书</td>                                                                          <td>✅</td></tr>
+    <tr><td>第 1 章</td> <td><a href="ch01.html">项目背景与定位</a></td>                                                  <td>✅</td></tr>
+    <tr><td>第 2 章</td> <td><a href="ch02.html">环境准备与安装（NGC / pip / 源码 三条路径）</a></td>                       <td>✅</td></tr>
+    <tr><td>第 3 章</td> <td><a href="ch03.html">快速上手：跑通最小可见的训练循环</a></td>                                  <td>✅</td></tr>
+    <tr><td>第 4 章</td> <td><a href="ch04.html">核心概念：rank / parallel state / micro-batch</a></td>                    <td>✅</td></tr>
+    <tr><td>第 5 章</td> <td><a href="ch05.html">配置系统：<code>arguments.py</code> 全字段拆解</a></td>                    <td>✅</td></tr>
+    <tr><td>第 6 章</td> <td><a href="ch06.html">数据流水线：indexed dataset 与 mmap</a></td>                              <td>✅</td></tr>
+    <tr><td>第 7 章</td> <td><a href="ch07.html">张量并行 TP 与列并行 / 行并行的实现</a></td>                              <td>✅</td></tr>
+    <tr><td>第 8 章</td> <td><a href="ch08.html">流水线并行 PP 与 interleaved schedule</a></td>                            <td>✅</td></tr>
+    <tr><td>第 9 章</td> <td><a href="ch09.html">序列并行 SP / 上下文并行 CP</a></td>                                     <td>✅</td></tr>
+    <tr><td>第 10 章</td><td><a href="ch10.html">性能优化：fused kernel / flash-attn / recompute / fp8</a></td>           <td>✅</td></tr>
+    <tr><td>第 11 章</td><td><a href="ch11.html">OOM、NCCL hang、loss spike 排查指南</a></td>                              <td>✅</td></tr>
+    <tr><td>第 12 章</td><td><a href="ch12.html">Checkpoint：Megatron ↔ HuggingFace 互转</a></td>                          <td>✅</td></tr>
+    <tr><td>第 13 章</td><td><a href="ch13.html">源码导读：从 <code>pretrain_gpt.py</code> 顺藤摸瓜</a></td>                <td>✅</td></tr>
+    <tr><td>附录 A</td>  <td><a href="appendix-a.html">论文与延伸阅读</a></td>                                              <td>✅</td></tr>
+  </tbody>
+</table>
+
+<h2>怎么读这本书</h2>
+<ul>
+  <li><strong>第一次读</strong>：序 → 第 1-4 章 → 第 13 章的"调用栈鸟瞰图"，建立整体印象后再回头啃 5-10 章。</li>
+  <li><strong>实战派</strong>：直接看第 2-3 章把环境搭起来，遇到不理解的概念再回查第 4 章。</li>
+  <li><strong>想懂原理</strong>：第 7-9 章是核心，但建议读完前先把"张量切分"与"流水线 bubble"两个概念在纸上画一遍。</li>
+</ul>
+
+<div class="chapter-meta">
+  📁 配套源码：<code>../../repos/megatron-lm/</code> &nbsp;·&nbsp;
+  🔗 上一级：<a href="../../index.html">总目录</a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

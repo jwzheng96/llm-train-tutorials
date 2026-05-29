@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 7 章 · PEFT 与量化 · Axolotl</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Axolotl</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装：Docker / Modal / 本地</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 QLoRA</a></li>
+    <li><a data-num="04" href="ch04.html">配置文件结构</a></li>
+    <li><a data-num="05" href="ch05.html">数据集格式与 type</a></li>
+    <li><a data-num="06" href="ch06.html">训练算法</a></li>
+    <li class="current"><a data-num="07" href="ch07.html">PEFT 与量化</a></li>
+    <li><a data-num="08" href="ch08.html">DeepSpeed / FSDP</a></li>
+    <li><a data-num="09" href="ch09.html">自定义 prompt 模板</a></li>
+    <li><a data-num="10" href="ch10.html">实战 Hermes 风格对话</a></li>
+    <li><a data-num="11" href="ch11.html">常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">导出与 Inference</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">Axolotl</a><span class="sep">›</span>第 7 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 07</div>
+  <h1>PEFT 集成与 4bit/8bit 量化</h1>
+  <div class="meta"><span>📌 commit <code>ab1a0d8</code></span><span>adapter 字段四档配置</span></div>
+</div>
+
+<p class="lead">Axolotl 的 PEFT / 量化是 YAML 几个字段的组合。本章按 4 种组合讲。</p>
+
+<h2 class="section"><span class="secnum">7.1</span>四种典型组合</h2>
+
+<table>
+  <thead><tr><th>组合</th><th>adapter</th><th>load_in_*</th><th>显存（7B）</th></tr></thead>
+  <tbody>
+    <tr><td>全参 bf16</td><td>未设</td><td>未设</td><td>~80 GB</td></tr>
+    <tr><td>LoRA bf16</td><td>lora</td><td>未设</td><td>~22 GB</td></tr>
+    <tr><td>LoRA + 8bit</td><td>lora</td><td>load_in_8bit: true</td><td>~16 GB</td></tr>
+    <tr><td>QLoRA (4bit)</td><td>qlora</td><td>load_in_4bit: true</td><td>~14 GB</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">7.2</span>LoRA 完整字段</h2>
+
+<pre><code>adapter: lora
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.05
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_proj
+  - up_proj
+  - down_proj
+lora_modules_to_save:                  # 扩词表时加这两个
+  - embed_tokens
+  - lm_head
+lora_fan_in_fan_out: false             # GPT-2 类要 true
+peft_use_dora: false                    # 开 DoRA
+peft_use_rslora: false                  # 开 rsLoRA
+peft_layers_to_transform: null          # 只对部分 layer 上 LoRA
+peft_layers_pattern: model.layers</code></pre>
+
+<h2 class="section"><span class="secnum">7.3</span>QLoRA：bnb 量化集成</h2>
+
+<pre><code>adapter: qlora                          # 必须 qlora（不是 lora）
+load_in_4bit: true
+bnb_4bit_quant_type: nf4
+bnb_4bit_compute_dtype: bfloat16
+bnb_4bit_use_double_quant: true
+
+lora_r: 16
+lora_alpha: 32
+lora_target_modules: [q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj]
+lora_dropout: 0.05
+
+optimizer: paged_adamw_8bit             # 配合 QLoRA 用 paged optimizer</code></pre>
+
+<h2 class="section"><span class="secnum">7.4</span>LoftQ / PiSSA 初始化</h2>
+
+<p>QLoRA 长跑配 LoftQ 更稳，快收敛配 PiSSA。Axolotl 直接支持：</p>
+
+<pre><code>peft_init_lora_weights: loftq           # 或 pissa / pissa_niter_4 / olora
+loftq_bits: 4
+loftq_iter: 1</code></pre>
+
+<h2 class="section"><span class="secnum">7.5</span>其他 8bit 优化器</h2>
+
+<table>
+  <thead><tr><th>optimizer</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td>adamw_torch</td><td>标准</td></tr>
+    <tr><td>adamw_bnb_8bit</td><td>bnb 8bit Adam</td></tr>
+    <tr><td>paged_adamw_8bit</td><td>+ 分页（QLoRA 必备）</td></tr>
+    <tr><td>adamw_torch_fused</td><td>PyTorch fused AdamW（A100+）</td></tr>
+    <tr><td>schedule_free_adamw</td><td>schedule-free AdamW</td></tr>
+    <tr><td>came</td><td>CAME (Confidence-guided Adaptive Memory Efficient)</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">7.6</span>实战配方（7B QLoRA + DoRA）</h2>
+
+<pre><code>base_model: Qwen/Qwen2.5-7B-Instruct
+load_in_4bit: true
+bnb_4bit_quant_type: nf4
+bnb_4bit_compute_dtype: bfloat16
+bnb_4bit_use_double_quant: true
+
+adapter: qlora
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.05
+peft_use_dora: true                     # ★ + DoRA
+peft_init_lora_weights: pissa            # ★ + PiSSA
+
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_proj
+  - up_proj
+  - down_proj
+
+datasets:
+  - path: tatsu-lab/alpaca
+    type: alpaca
+sequence_len: 2048
+sample_packing: true
+micro_batch_size: 2
+gradient_accumulation_steps: 8
+num_epochs: 2
+learning_rate: 2e-4
+optimizer: paged_adamw_8bit
+bf16: auto
+flash_attention: true
+gradient_checkpointing: true
+output_dir: ./out</code></pre>
+
+<h2 class="section"><span class="secnum">7.7</span>合并 LoRA 推理</h2>
+
+<pre><code>axolotl merge-lora my_qlora.yml \
+    --lora_model_dir ./out \
+    --output_dir ./merged</code></pre>
+
+<p>注意 QLoRA 不能直接 merge（4bit 不能加 LoRA）。Axolotl 自动 dequantize 再 merge。</p>
+
+<h2 class="section"><span class="secnum">7.8</span>常见踩坑</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>QLoRA NaN</td><td>必须用 bf16 而非 fp16 作 compute_dtype</td></tr>
+    <tr><td>"adapter qlora not found"</td><td>没装 bitsandbytes</td></tr>
+    <tr><td>训完 merge 后模型 OOM 加载</td><td>正常，merged 是 bf16 全权重</td></tr>
+    <tr><td>DoRA + QLoRA 慢 50%</td><td>正常，DoRA + 量化路径有额外开销</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">7.9</span>Axolotl 量化 backend 全表</h2>
+
+<p>v2026 之后 Axolotl 支持多个量化路径，由 <code>load_in_8bit / load_in_4bit / quantization_config</code> 字段触发。来源 <code>loaders/model.py</code> 第 5 步 "configure quantization"：</p>
+
+<table>
+  <thead><tr><th style="width:200px">量化路径</th><th>YAML 触发</th><th>能 merge?</th><th>典型场景</th></tr></thead>
+  <tbody>
+    <tr><td>BNB 8bit</td>              <td><code>load_in_8bit: true</code></td>                                  <td>✅</td>           <td>8bit LoRA</td></tr>
+    <tr><td>BNB 4bit (NF4)</td>        <td><code>load_in_4bit: true + bnb_4bit_quant_type: nf4</code></td>        <td>✅（自动 dequant）</td><td>QLoRA 主线</td></tr>
+    <tr><td>GPTQ</td>                  <td>base_model 是 GPTQ checkpoint，自动检测</td>                            <td>❌</td>           <td>GPTQ 模型 + LoRA 微调</td></tr>
+    <tr><td>AWQ</td>                   <td>base_model 是 AWQ checkpoint</td>                                        <td>❌</td>           <td>AWQ 模型 + LoRA</td></tr>
+    <tr><td>AQLM</td>                  <td>checkpoint 自带 AQLM 标记</td>                                            <td>❌</td>           <td>2bit AQLM</td></tr>
+    <tr><td>torchao</td>               <td><code>quantization_config: torchao</code></td>                              <td>✅</td>           <td>FP8 / affine quant（2025-Q1 新增）</td></tr>
+    <tr><td><strong>QAT NVFP4</strong></td>  <td><code>qat: { type: nvfp4 }</code></td>                                <td>—</td>            <td>训练时量化感知（2025-Q3 新增）</td></tr>
+    <tr><td><strong>QAT MXFP4</strong></td>  <td><code>qat: { type: mxfp4 }</code></td>                                <td>—</td>            <td>MX Format 4bit QAT</td></tr>
+    <tr><td><strong>Expert quant</strong></td><td><code>expert_quantization: ...</code></td>                            <td>—</td>            <td>MoE expert 单独量化（2026-03，FSDP2 兼容）</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">7.10</span>LoRA target 自动发现</h2>
+
+<p><code>loaders/adapter.py:52–69</code> 的 <code>find_all_linear_names()</code> 决定 <code>lora_target_modules: "all"</code> 时实际选哪些层：</p>
+
+<ol>
+  <li>遍历所有 module，找 <code>isinstance(m, bnb.nn.Linear*) or nn.Linear</code>；</li>
+  <li>跳过 <code>lm_head</code>（除非显式加进 <code>lora_modules_to_save</code>）；</li>
+  <li>Gemma4 特殊处理（line 72–89）：<code>ClippableLinear</code> 包装层要进 inner <code>.linear</code>；</li>
+  <li>返回所有匹配 module 的 short name set。</li>
+</ol>
+
+<p>结果通常是 <code>{q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj}</code>，跟手写 7 个完全等价。</p>
+
+<h2 class="section"><span class="secnum">7.11</span>QAT：训练时量化感知</h2>
+
+<p>2025-Q3 之后引入的 QAT（Quantization-Aware Training）是 axolotl 的进阶特性。配置示例：</p>
+
+<pre><code>qat:
+  type: nvfp4        # nvfp4 / mxfp4 / fp8
+  fake_quant: true
+  granularity: per_token
+
+# 配合 FSDP2 使用
+fsdp_version: 2
+fsdp_config:
+  fsdp_offload_params: false</code></pre>
+
+<p>原理：训练 forward / backward 中插入"假量化"算子，模拟量化误差让模型适应。训完导出真正量化模型时精度损失极小。示例脚本 <code>examples/llama-3/3b-qat-nvfp4.yaml</code>。</p>
+
+<h2 class="section"><span class="secnum">7.12</span>这章你需要带走的</h2>
+<ul>
+  <li>四档组合：full / LoRA / LoRA+8bit / QLoRA(4bit)；</li>
+  <li>QLoRA 必须 <code>adapter: qlora</code> + <code>load_in_4bit: true</code>；</li>
+  <li>QLoRA 配 <code>paged_adamw_8bit</code> 优化器；</li>
+  <li>追极致用 <code>peft_use_dora + peft_init_lora_weights: pissa</code>。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch06.html"><div class="direction">← 上一章</div><div class="title">训练算法</div></a>
+  <a class="next" href="ch08.html"><div class="direction">下一章 →</div><div class="title">DeepSpeed / FSDP</div></a>
+</div>
+</main></div></body></html>

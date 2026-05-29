@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 4 章 · 核心概念 · ColossalAI</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'neutral',themeVariables:{fontFamily:'-apple-system,sans-serif',primaryColor:'#fbfaf6',primaryTextColor:'#2a2723',primaryBorderColor:'#8b1538',lineColor:'#4d4a44',background:'#fbfaf6'}});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">ColossalAI</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：单卡到 8 卡</a></li>
+      <li class="current"><a data-num="04" href="ch04.html">核心概念：Booster / Plugin / ShardFormer</a></li>
+      <li><a data-num="05" href="ch05.html">Gemini 异构显存</a></li>
+      <li><a data-num="06" href="ch06.html">HybridParallelPlugin</a></li>
+      <li><a data-num="07" href="ch07.html">ShardFormer 自动切模型</a></li>
+      <li><a data-num="08" href="ch08.html">实战：Colossal-LLaMA 中文增强</a></li>
+      <li><a data-num="09" href="ch09.html">实战：ColossalChat RLHF</a></li>
+      <li><a data-num="10" href="ch10.html">性能优化</a></li>
+      <li><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+      <li><a data-num="12" href="ch12.html">Checkpoint 与 HF 互转</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读与生态</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">ColossalAI</a>
+  <span class="sep">›</span>
+  第 4 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 04</div>
+  <h1>核心概念：Booster / Plugin / ShardFormer</h1>
+  <div class="meta">
+    <span>📌 commit <code>4f9953be335e</code></span>
+    <span>把"切换并行 = 一行 plugin"做出来的三层抽象</span>
+  </div>
+</div>
+
+<p class="lead">
+  ColossalAI 区别于 Megatron / DeepSpeed / FSDP 的根本设计，就是这三层抽象：
+  <strong>Booster（顶层封装）+ Plugin（并行策略）+ ShardFormer（自动切模型）</strong>。
+  本章把这三个名词讲清楚，让你看任意 ColossalAI 代码都知道每一层在做什么。
+</p>
+
+<h2 class="section"><span class="secnum">4.1</span>三层抽象总览</h2>
+
+<table>
+  <thead>
+    <tr><th style="width:140px">抽象</th><th>角色</th><th>源码位置</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Booster</strong></td>
+      <td>用户唯一接触的顶层封装，提供 <code>boost / backward / save / load</code></td>
+      <td><code>colossalai/booster/booster.py</code></td>
+    </tr>
+    <tr>
+      <td><strong>Plugin</strong></td>
+      <td>选并行策略（DDP / ZeRO / Gemini / HybridParallel / FSDP / MoE）</td>
+      <td><code>colossalai/booster/plugin/</code></td>
+    </tr>
+    <tr>
+      <td><strong>ShardFormer</strong></td>
+      <td>识别 HF 模型层（attention / MLP）并自动切 TP</td>
+      <td><code>colossalai/shardformer/</code></td>
+    </tr>
+  </tbody>
+</table>
+
+<div class="mermaid">
+flowchart LR
+  User[用户代码] --> Boost["Booster<br/>(顶层 API)"]
+  Boost --> Plugin["Plugin<br/>(决定并行策略)"]
+  Plugin -.-> SF["ShardFormer<br/>(TP 路径才用)"]
+  Plugin -.-> ZeRO["LowLevelZero<br/>(ZeRO 路径才用)"]
+  Plugin -.-> Gemini["Gemini<br/>(异构内存才用)"]
+  Plugin -.-> Pipe["Pipeline<br/>(PP 路径才用)"]
+</div>
+
+<h2 class="section"><span class="secnum">4.2</span>Booster：顶层"加速器"</h2>
+
+<p>Booster 是用户唯一<strong>每次都用到</strong>的对象。看 <code>colossalai/booster/booster.py</code> 的接口：</p>
+
+<pre><code>class Booster:
+    def __init__(self, plugin, mixed_precision=None, ...):
+        self.plugin = plugin
+        ...
+
+    def boost(self, model, optimizer=None, criterion=None,
+              dataloader=None, lr_scheduler=None):
+        """
+        把用户的纯 PyTorch 对象包装成分布式版本。
+        返回 5 元组：包装后的 (model, optimizer, criterion, dataloader, lr_scheduler)
+        """
+        return self.plugin.configure(...)
+
+    def backward(self, loss, optimizer):
+        """触发 plugin 自家的反向（ZeRO scatter / Gemini swap / PP schedule）"""
+        self.plugin.backward(loss, optimizer)
+
+    def save_model(self, model, checkpoint, shard=True, ...):
+        """plugin-aware 的 checkpoint 保存"""
+        ...
+
+    def load_model(self, model, checkpoint, ...):
+        ...
+
+    def execute_pipeline(self, data_iter, model, criterion, optimizer):
+        """PP plugin 才用，跑一次 PP forward-backward schedule"""
+        ...</code></pre>
+
+<p>关键设计：<strong>Booster 自己不实现任何并行逻辑</strong>，只是把所有请求转发给 plugin。
+这种"strategy pattern"让 plugin 之间不互相干扰。</p>
+
+<h2 class="section"><span class="secnum">4.3</span>Plugin：并行策略的实现</h2>
+
+<p>ColossalAI 自带 7 个 plugin，每个对应一种并行策略。看 <code>colossalai/booster/plugin/</code>：</p>
+
+<pre><code>colossalai/booster/plugin/
+├── plugin_base.py              ★ 所有 plugin 的基类
+├── dp_plugin_base.py            DP 风格 plugin 的中间基类
+├── pp_plugin_base.py            PP 风格 plugin 的中间基类
+├── torch_ddp_plugin.py          PyTorch DDP
+├── torch_fsdp_plugin.py         PyTorch FSDP
+├── low_level_zero_plugin.py     ZeRO-1/2
+├── gemini_plugin.py             ★ Gemini（ZeRO-3 + 异构内存）
+├── hybrid_parallel_plugin.py    ★ 3D 并行（TP/PP/DP/ZeRO 一锅炖）
+└── moe_hybrid_parallel_plugin.py MoE 专用</code></pre>
+
+<h3>Plugin 的接口</h3>
+
+<p>所有 plugin 继承 <code>Plugin</code> 抽象基类（看 <code>plugin_base.py</code>）：</p>
+
+<pre><code>class Plugin(ABC):
+    @abstractmethod
+    def configure(self, model, optimizer, criterion, dataloader, lr_scheduler):
+        """把 PyTorch 对象转成分布式版本"""
+
+    @abstractmethod
+    def backward(self, loss, optimizer):
+        """反向"""
+
+    @abstractmethod
+    def supported_devices(self) -> List[str]:
+        """如 ["cuda", "npu"]"""
+
+    @abstractmethod
+    def support_no_sync(self) -> bool:
+        """梯度累积是否支持 no_sync context"""
+
+    # 还有 control_checkpoint_io, prepare_dataloader 等</code></pre>
+
+<h3>关键 plugin 对照</h3>
+
+<table>
+  <thead>
+    <tr><th>Plugin</th><th>核心切谁</th><th>类比</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>TorchDDPPlugin</td>           <td>啥也不切</td>                <td>= PyTorch DDP</td></tr>
+    <tr><td>LowLevelZeroPlugin(stage=1)</td><td>切 optimizer states</td>    <td>= DeepSpeed ZeRO-1</td></tr>
+    <tr><td>LowLevelZeroPlugin(stage=2)</td><td>+ 切 gradients</td>          <td>= DeepSpeed ZeRO-2</td></tr>
+    <tr><td>GeminiPlugin</td>             <td>+ 切 parameters + chunk + 异构内存</td><td>≈ ZeRO-3 + offload</td></tr>
+    <tr><td>HybridParallelPlugin</td>      <td>DP × TP × PP × ZeRO</td>      <td>= Megatron + ZeRO</td></tr>
+    <tr><td>TorchFSDPPlugin</td>           <td>PyTorch 原生 FSDP</td>          <td>= 纯 PyTorch FSDP</td></tr>
+    <tr><td>MoeHybridParallelPlugin</td>   <td>+ EP（专家并行）</td>          <td>同上 + Megatron MoE</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">4.4</span>ShardFormer：自动按 layer 切模型</h2>
+
+<p>TP（张量并行）的痛点：传统 Megatron 要<strong>把模型从头重写一遍</strong>（写一份 <code>ParallelLlamaAttention</code>）。
+ColossalAI 的 ShardFormer 用<strong>替换层</strong>的方式让任意 HF 模型自动支持 TP。</p>
+
+<h3>原理</h3>
+
+<div class="mermaid">
+flowchart LR
+  HF["HuggingFace 模型<br/>(LlamaForCausalLM)"]
+  HF --> Detect["检测每一层类型<br/>(LlamaAttention / LlamaMLP / ...)"]
+  Detect --> Match["按预注册的 policy 匹配"]
+  Match --> Replace["用 Colossal 自家的<br/>ColumnParallelLinear / RowParallelLinear 替换"]
+  Replace --> Out["改造后的模型<br/>(forward / API 完全兼容)"]
+</div>
+
+<h3>policy 是什么</h3>
+
+<p>看 <code>colossalai/shardformer/policies/</code>，每个模型有自己的"policy 文件"：</p>
+
+<pre><code>colossalai/shardformer/policies/
+├── llama.py            # LlamaPolicy
+├── qwen2.py            # Qwen2Policy
+├── gemma.py
+├── mistral.py
+├── mixtral.py
+├── chatglm2.py
+├── bert.py
+├── gpt2.py
+├── falcon.py
+└── ...</code></pre>
+
+<p>每个 policy 描述<strong>哪几层要换成什么</strong>：</p>
+
+<pre><code># 简化版（实际 LlamaPolicy 复杂得多）
+class LlamaPolicy(Policy):
+    def module_policy(self):
+        return {
+            LlamaAttention: ModulePolicyDescription(
+                sub_module_replacement=[
+                    SubModuleReplacementDescription(
+                        suffix="q_proj",
+                        target_module=Linear1D_Col,    # 列并行
+                    ),
+                    SubModuleReplacementDescription(
+                        suffix="k_proj",
+                        target_module=Linear1D_Col,
+                    ),
+                    SubModuleReplacementDescription(
+                        suffix="v_proj",
+                        target_module=Linear1D_Col,
+                    ),
+                    SubModuleReplacementDescription(
+                        suffix="o_proj",
+                        target_module=Linear1D_Row,    # 行并行
+                    ),
+                ],
+            ),
+            LlamaMLP: ModulePolicyDescription(
+                sub_module_replacement=[
+                    SubModuleReplacementDescription(suffix="gate_proj", target_module=Linear1D_Col),
+                    SubModuleReplacementDescription(suffix="up_proj",   target_module=Linear1D_Col),
+                    SubModuleReplacementDescription(suffix="down_proj", target_module=Linear1D_Row),
+                ],
+            ),
+        }</code></pre>
+
+<p>核心是<strong>"按 module 类型替换 nn.Linear"</strong>，把 attention 的 QKV 列并行、out 行并行；MLP 的 gate/up 列并行、down 行并行。
+这是 Megatron 经典切法（看 <a href="../01-megatron-lm/ch07.html">Megatron-LM ch07</a>）的自动化版本。</p>
+
+<h2 class="section"><span class="secnum">4.5</span>ShardFormer 的 layer 库</h2>
+
+<p>替换用的 layer 在 <code>colossalai/shardformer/layer/</code>：</p>
+
+<table>
+  <thead><tr><th>类</th><th>对应 PyTorch</th><th>切法</th></tr></thead>
+  <tbody>
+    <tr><td><code>Linear1D_Col</code></td>       <td><code>nn.Linear</code></td>  <td>列并行</td></tr>
+    <tr><td><code>Linear1D_Row</code></td>       <td><code>nn.Linear</code></td>  <td>行并行</td></tr>
+    <tr><td><code>VocabParallelEmbedding1D</code></td><td><code>nn.Embedding</code></td><td>词表沿 vocab 切</td></tr>
+    <tr><td><code>FusedRMSNorm</code></td>        <td><code>RMSNorm</code></td>    <td>fused 版</td></tr>
+    <tr><td><code>FusedLayerNorm</code></td>      <td><code>LayerNorm</code></td>   <td>fused 版</td></tr>
+    <tr><td><code>RingAttention</code></td>        <td><code>SDPA</code></td>      <td>长上下文沿 seq 切</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">4.6</span>Plugin × ShardFormer 怎么配合</h2>
+
+<p>ShardFormer 自己不能用，必须被 plugin 调起来。这种 plugin 包括 <code>HybridParallelPlugin</code> 和 <code>MoeHybridParallelPlugin</code>：</p>
+
+<pre><code>plugin = HybridParallelPlugin(
+    tp_size=2,                        # ★ tp_size&gt;1 自动启用 ShardFormer
+    pp_size=2,
+    zero_stage=1,
+    precision="bf16",
+    enable_fused_normalization=True,   # ShardFormer 内的 fused norm
+    enable_flash_attention=True,
+)
+
+booster = Booster(plugin=plugin)
+model, ... = booster.boost(model, ...)
+# 此时 model 已被 ShardFormer 改造，q_proj/k_proj 等已是 Linear1D_Col</code></pre>
+
+<p><strong>Gemini / LowLevelZero plugin 不用 ShardFormer</strong>（它们走 ZeRO 风格，不需要切张量本身）。</p>
+
+<h2 class="section"><span class="secnum">4.7</span>支持的模型清单</h2>
+
+<p>看 <code>colossalai/shardformer/policies/</code>，目前内置 policy 覆盖：</p>
+
+<table>
+  <thead><tr><th>类别</th><th>模型</th></tr></thead>
+  <tbody>
+    <tr><td>NLP</td>           <td>LLaMA / LLaMA-2/3, Qwen / Qwen2 / Qwen3, Mistral, Mixtral, Gemma / Gemma2, ChatGLM2/3, Bert, GPT-2, Falcon, Bloom, OPT, T5, BART, Cohere</td></tr>
+    <tr><td>视觉</td>           <td>ViT, SAM, BLIP-2</td></tr>
+    <tr><td>MoE</td>            <td>Mixtral, DeepSeek</td></tr>
+  </tbody>
+</table>
+
+<p>不在列表里的模型 → 走 Gemini / ZeRO 路径（不用 ShardFormer 也能训）；或自己写一份 policy。</p>
+
+<h2 class="section"><span class="secnum">4.8</span>三层抽象的代码体感</h2>
+
+<p>把第 3 章那份 30 行脚本对应到三层抽象：</p>
+
+<pre><code>colossalai.launch_from_torch()                # 底层 PyTorch dist init
+
+plugin = GeminiPlugin(...)                     # ← Plugin 层
+booster = Booster(plugin=plugin)               # ← Booster 层
+                                                 # (Gemini 不用 ShardFormer)
+
+model, optimizer, _, dl, _ = booster.boost(model, optimizer, None, dl, None)
+# ↑ booster.boost() 调用 plugin.configure()
+# ↑ plugin 把 model 包装成 GeminiDDP / LowLevelZeroOptimizer / ChunkManager
+
+for batch in dl:
+    loss = model(**batch).loss
+    booster.backward(loss, optimizer)          # ← Booster.backward() → plugin.backward()
+    optimizer.step()                            # plugin 优化器自己知道怎么 step</code></pre>
+
+<h2 class="section"><span class="secnum">4.9</span>这种抽象的优劣</h2>
+
+<table>
+  <thead><tr><th>优点</th><th>缺点</th></tr></thead>
+  <tbody>
+    <tr><td>用户只学一个 API（Booster），换并行像换主题</td>      <td>抽象层多，bug 时调试链路长</td></tr>
+    <tr><td>同一份训练脚本能适配单卡到多机</td>                    <td>plugin 之间能力不完全等价（如 logging）</td></tr>
+    <tr><td>ShardFormer 让 HF 模型自动 TP，省"重写模型"成本</td> <td>新架构需要写 policy，否则不能 TP</td></tr>
+    <tr><td>plugin 之间可以混搭（MoE 时）</td>                     <td>同时配多个 plugin 会有边界问题</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">4.10</span>Booster + 9 个 Plugin 源码定位</h2>
+
+<table>
+  <thead><tr><th style="width:280px">Plugin</th><th>位置</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>Booster</code></td>                       <td><code>booster/booster.py:33</code></td>                              <td>顶层 API：<code>boost() / backward() / execute_pipeline()</code></td></tr>
+    <tr><td><code>TorchDDPPlugin</code></td>                <td><code>booster/plugin/torch_ddp_plugin.py</code></td>                  <td>原生 DDP 兜底</td></tr>
+    <tr><td><code>TorchFSDPPlugin</code></td>               <td><code>booster/plugin/torch_fsdp_plugin.py</code></td>                 <td>原生 FSDP1 包装</td></tr>
+    <tr><td><code>LowLevelZeroPlugin</code></td>            <td><code>booster/plugin/low_level_zero_plugin.py</code></td>             <td>ZeRO-1 / 2，含 FP8Hook</td></tr>
+    <tr><td><code>GeminiPlugin</code></td>                  <td><code>booster/plugin/gemini_plugin.py</code></td>                     <td>★ chunk 化 ZeRO-3</td></tr>
+    <tr><td><code>HybridParallelPlugin</code></td>          <td><code>booster/plugin/hybrid_parallel_plugin.py</code></td>            <td>★ TP × PP × DP × SP × ZeRO 五维</td></tr>
+    <tr><td><code>MoeHybridParallelPlugin</code></td>       <td><code>booster/plugin/moe_hybrid_parallel_plugin.py</code></td>         <td>★ MoE + 混合并行 + 专用 ckpt I/O</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">4.11</span>ShardFormer 内部</h2>
+
+<table>
+  <thead><tr><th style="width:260px">组件</th><th>位置</th></tr></thead>
+  <tbody>
+    <tr><td><code>ShardConfig</code> 开关</td>      <td><code>shardformer/shard/shard_config.py</code></td></tr>
+    <tr><td><code>ShardFormer.optimize()</code></td><td><code>shardformer/shard/shardformer.py</code></td></tr>
+    <tr><td><code>Policy</code> 基类</td>            <td><code>shardformer/policies/base_policy.py</code></td></tr>
+    <tr><td>25 个模型 policy</td>                 <td><code>shardformer/policies/{llama,mistral,mixtral,deepseek_v3,qwen3,chatglm2,bloom,gpt2,t5,bert,...}.py</code></td></tr>
+    <tr><td><code>Linear1D_Col / Linear1D_Row</code></td><td><code>shardformer/layer/_operation.py</code></td></tr>
+  </tbody>
+</table>
+
+<p>Llama policy 范本（<code>policies/llama.py</code>）：QKV / gate / up 列切，o / down 行切，FFN 内零通信。要加新模型 = 拷贝一份 policy 改 module name。</p>
+
+<h2 class="section"><span class="secnum">4.12</span>这章你需要带走的</h2>
+
+<ul>
+  <li><strong>Booster + Plugin + ShardFormer</strong> 是 ColossalAI 全部架构的核心；</li>
+  <li><code>Booster</code> 是用户唯一接触的入口，自己不实现并行，只转发给 plugin；</li>
+  <li><code>Plugin</code> 决定走哪种并行（DDP / ZeRO / Gemini / 3D / FSDP / MoE）；</li>
+  <li><code>ShardFormer</code> 自动把 HF 模型切成 TP 版（只在 HybridParallel / MoE plugin 内启用）；</li>
+  <li>支持哪些模型 = <code>colossalai/shardformer/policies/</code> 里有哪些 policy 文件；</li>
+  <li>不在 policy 列表的模型 → 走 Gemini / ZeRO 路径仍然能训。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch03.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">快速上手</div>
+  </a>
+  <a class="next" href="ch05.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">Gemini 异构显存</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

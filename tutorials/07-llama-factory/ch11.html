@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 11 章 · 常见错误 · LLaMA-Factory</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">LLaMA-Factory</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">环境准备与安装</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：跑通你的第一次 LoRA SFT</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：6 类 args / template / …</a></li>
+      <li><a data-num="05" href="ch05.html">配置系统：YAML 全字段拆解</a></li>
+      <li><a data-num="06" href="ch06.html">SFT：全参 / LoRA / QLoRA / 长上下文</a></li>
+      <li><a data-num="07" href="ch07.html">DPO / ORPO / SimPO：偏好对齐</a></li>
+      <li><a data-num="08" href="ch08.html">PPO 与 GRPO：RLHF 全流程</a></li>
+      <li><a data-num="09" href="ch09.html">多模态：LLaVA / Qwen2-VL / Qwen…</a></li>
+      <li><a data-num="10" href="ch10.html">加速集成：DeepSpeed / FSDP / Uns…</a></li>
+      <li class="current"><a data-num="11" href="ch11.html">常见错误与调试</a></li>
+      <li><a data-num="12" href="ch12.html">模型导出：merge、量化、推理服务</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：Trainer 继承链与文件地图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">LLaMA-Factory</a>
+  <span class="sep">›</span>
+  第 11 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 11</div>
+  <h1>常见错误与调试</h1>
+  <div class="meta"><span>📌 本章错误现象 / 解法基于社区 issue 高频统计与本基线 commit 01398eb18dd4 。 框架快速演进，部分报错文案可能在新版略有差异，但 修复思路通常不变 。</span></div>
+</div>
+
+<p>调试 LLaMA-Factory 的第一条原则：</p>
+
+<div class="callout">
+  <span class="label">第一步永远是</span>
+  跑 <code>llamafactory-cli env</code>，把输出贴去 issue，<strong>绝大多数问题都和版本组合 / 平台有关</strong>，不看版本组合多说无益。
+</div>
+
+<h2>11.1 安装期错误</h2>
+
+<table>
+  <thead><tr><th style="width:280px">现象</th><th>原因</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td><code>ERROR: Could not find a version that satisfies the requirement torch==X.Y.Z</code></td><td>PyTorch 通道没加</td><td><code>pip install torch --index-url https://download.pytorch.org/whl/cu126</code></td></tr>
+    <tr><td><code>RuntimeError: bitsandbytes was compiled without GPU support</code></td><td>装的是 CPU-only 版</td><td>Linux: <code>pip install -U bitsandbytes</code>；Windows: 用 jllllll 预编译 whl</td></tr>
+    <tr><td><code>flash-attn</code> 编译时 OOM 或耗尽内存</td><td>未限制并行编译</td><td><code>MAX_JOBS=4 pip install flash-attn --no-build-isolation</code></td></tr>
+    <tr><td><code>ImportError: cannot import name '...' from 'transformers'</code></td><td>transformers 版本与 LLaMA-Factory 不匹配</td><td><code>pip install -e .</code> 时让 pyproject.toml 把版本锁回来；或单独 <code>pip install transformers==&lt;pin&gt;</code></td></tr>
+    <tr><td><code>OSError: libcuda.so.1: cannot open shared object file</code></td><td>容器没挂 NVIDIA driver</td><td><code>docker run --gpus=all</code> 必须加；或装 nvidia-container-toolkit</td></tr>
+    <tr><td>Windows 启动报 <code>Can't pickle local object</code></td><td>Windows 多进程 spawn 模式</td><td>YAML 加 <code>dataloader_num_workers: 0</code></td></tr>
+  </tbody>
+</table>
+
+<h2>11.2 启动期 / 数据加载错误</h2>
+
+<table>
+  <thead><tr><th style="width:280px">现象</th><th>原因</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td><code>ValueError: Dataset xxx not found</code></td><td>没注册到 <code>data/dataset_info.json</code></td><td>按第 4.5 节注册；或检查 <code>dataset_dir</code> 指向正确</td></tr>
+    <tr><td><code>KeyError: 'instruction'</code> / <code>'output'</code></td><td>数据 schema 不符 alpaca/sharegpt</td><td>检查 <code>formatting</code> 与 <code>columns</code> 映射</td></tr>
+    <tr><td>训练启动几秒后 loss = 0.0</td><td>对 prompt 也算了 loss，被 mask 全 0</td><td><code>train_on_prompt: false</code>；检查 template 是否能区分 user / assistant</td></tr>
+    <tr><td><code>RuntimeError: Index out of range in tokenization</code></td><td>词表与基座不匹配（用了 LLaMA tokenizer 训 Qwen）</td><td>核对 <code>model_name_or_path</code> 与 <code>template</code> 是否同一家</td></tr>
+    <tr><td>多模态：<code>shape mismatch</code> / <code>found N images but K placeholders</code></td><td>data 里 <code>&lt;image&gt;</code> 数量 ≠ <code>images</code> 长度</td><td>数据集预处理时严格校验占位符数</td></tr>
+    <tr><td><code>Map: 0%</code> 卡很久</td><td>preprocess 单进程 / 数据巨大</td><td>升 <code>preprocessing_num_workers</code> 至 8-16</td></tr>
+    <tr><td>启动报 <code>FileNotFoundError: tokenizer.model</code></td><td>SentencePiece 模型需要单独下载</td><td>用 <code>AutoTokenizer.save_pretrained()</code> 重新生成；或换 fast tokenizer</td></tr>
+  </tbody>
+</table>
+
+<h2>11.3 训练期 GPU / 显存错误</h2>
+
+<table>
+  <thead><tr><th style="width:280px">现象</th><th>原因</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td><code>CUDA out of memory</code> 在第 1 步</td><td>basic 配置就装不下</td><td>开 <code>gradient_checkpointing</code>、<code>bf16</code>、<code>flash_attn: fa2</code>；降 <code>cutoff_len</code>；改 QLoRA</td></tr>
+    <tr><td>训 100 步后 OOM</td><td>样本长度不齐，恰好遇到一条超长</td><td>开 <code>packing: true</code>；或 <code>group_by_length: true</code>；卡 <code>cutoff_len</code></td></tr>
+    <tr><td>多卡：1 张爆其他没事</td><td>未平均切分 / DataParallel 旧用法</td><td>用 <code>FORCE_TORCHRUN=1</code> 走 DDP；查 <code>per_device_train_batch_size</code> 一致</td></tr>
+    <tr><td>NCCL hang，几分钟 timeout</td><td>跨机网络 / iptables 阻塞</td><td>核对 <code>MASTER_ADDR</code> 可达；<code>NCCL_DEBUG=INFO</code> 看日志；适当调大 <code>ddp_timeout</code></td></tr>
+    <tr><td>NaN loss / 训到一半飞掉</td><td>fp16 数值范围太小、LR 太大</td><td>从 fp16 切 bf16；降 LR；查数据是否含异常长样本</td></tr>
+    <tr><td>QLoRA + DS3 报 <code>not implemented</code></td><td>bnb 版本太老</td><td>升 <code>bitsandbytes &gt;= 0.43</code>；YAML 加 <code>quantization_device_map: auto</code></td></tr>
+    <tr><td>多机训练 step 速度极慢</td><td>没挂 InfiniBand / RDMA</td><td>查 <code>NCCL_IB_DISABLE</code>；走 RDMA；或单机训</td></tr>
+  </tbody>
+</table>
+
+<h2>11.4 训练效果不达预期</h2>
+
+<table>
+  <thead><tr><th style="width:220px">症状</th><th>多半原因</th><th>修复路线</th></tr></thead>
+  <tbody>
+    <tr><td>Loss 一路平 / 不降</td>          <td>LR 太小、template 错</td>      <td>把 LR ×2；核对 template；用最少样本（<code>max_samples: 50</code>）跑通验证</td></tr>
+    <tr><td>Loss 降到 0 后效果差</td>        <td>训了 prompt 部分 / 数据格式错</td><td><code>train_on_prompt: false</code>；alpaca vs sharegpt 是否对得上</td></tr>
+    <tr><td>训完模型变蠢</td>                <td>数据集与基座风格差距大</td>     <td>加入 <code>identity</code> 数据；缩 epoch；提高 <code>pref_beta</code> 限制漂移</td></tr>
+    <tr><td>训完输出乱码 / 特殊 token 暴露</td><td>template 不匹配</td>           <td>核对 <code>template</code>；推理时也得带同一 template</td></tr>
+    <tr><td>训完模型只会一种回答模式</td>     <td>样本太少 / 太单一</td>          <td>扩充数据多样性；减少 epoch 防过拟合</td></tr>
+    <tr><td>多模态：训完不看图就答</td>       <td>visual encoder 全程冻结 + 数据太少</td><td>放开 <code>freeze_multi_modal_projector: false</code>；或仅 prompt 含图时不要 <code>train_on_prompt</code></td></tr>
+    <tr><td>DPO 后乱说</td>                   <td>没有合适 reference / β 太小</td><td>调 <code>pref_beta</code>: 0.1 → 0.3；加 <code>pref_ftx: 0.5</code></td></tr>
+  </tbody>
+</table>
+
+<h2>11.5 保存 / 加载错误</h2>
+
+<table>
+  <thead><tr><th style="width:280px">现象</th><th>原因</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td><code>OSError: Unable to load weights from pytorch_model.bin</code></td><td>磁盘损坏 / 中途断电</td><td>用上一个 checkpoint <code>resume_from_checkpoint</code></td></tr>
+    <tr><td>DeepSpeed ZeRO-3 保存 model 文件名怪异（多个 <code>mp_rank_*</code>）</td><td>ZeRO-3 分布式 checkpoint</td><td>看 <code>save_strategy</code>；<code>stage3_gather_16bit_weights_on_model_save: true</code> 已开则会自动 gather</td></tr>
+    <tr><td>merge LoRA 时 OOM</td><td>device 选了 GPU</td><td>YAML 改 <code>export_device: cpu</code></td></tr>
+    <tr><td>merge 后模型加载报 dtype mismatch</td><td>QLoRA 不能 merge</td><td>QLoRA 训出的 adapter 只能挂载推理，不能 merge；用普通 LoRA</td></tr>
+    <tr><td>合并量化模型时数据集缺失</td><td>没填 <code>export_quantization_dataset</code></td><td>指定 <code>data/c4_demo.jsonl</code> 或类似校准集</td></tr>
+  </tbody>
+</table>
+
+<h2>11.6 推理错误</h2>
+
+<table>
+  <thead><tr><th style="width:280px">现象</th><th>原因</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td>chat 输出全是乱码 / 特殊 token</td><td><code>template</code> 没指定或不匹配</td><td>推理必须显式 <code>template=...</code></td></tr>
+    <tr><td>vLLM 后端崩溃 <code>RuntimeError: Failed to spawn worker</code></td><td>多卡环境 / Ray 没启动</td><td>设 <code>vllm_gpu_util: 0.7</code>；先 <code>ray start --head</code></td></tr>
+    <tr><td>API 模式响应慢且 GPU 占用低</td><td>HF 后端而非 vLLM</td><td>YAML 改 <code>infer_backend: vllm</code></td></tr>
+    <tr><td>多模态推理时图片不生效</td><td>chat 里用的 <code>&lt;image&gt;</code> 拼写错</td><td>必须是英文尖括号 + 字面 <code>image</code></td></tr>
+  </tbody>
+</table>
+
+<h2>11.7 patcher 自动修复点速查</h2>
+
+<p>很多"为什么我的训练莫名变稳了 / 莫名变乱了"答案在 <code>src/llamafactory/model/patcher.py</code> 的 <code>patch_config()</code>（308–374）和 <code>patch_model()</code>（376–428）里——它们在模型加载前后默默给一组已知坑打补丁。下表是会影响最多用户的几条：</p>
+
+<table>
+  <thead><tr><th style="width:280px">patch（位置）</th><th>触发条件</th><th>做了什么</th></tr></thead>
+  <tbody>
+    <tr><td><code>configure_attn_implementation</code>（patcher.py:321）</td>     <td>YAML <code>flash_attn: auto / fa2 / sdpa / disabled</code></td>          <td>映射到 HF <code>config._attn_implementation</code>；Gemma-2 强制 fa2，Youtu-VL 强制 eager</td></tr>
+    <tr><td><code>configure_rope</code>（line 322）</td>                          <td>YAML <code>rope_scaling: linear / dynamic / yarn / llama3</code></td>   <td>按 <code>ceil(model_max_length / original_max_length)</code> 计算 factor，写进 config.rope_scaling</td></tr>
+    <tr><td><code>configure_longlora</code>（line 323）</td>                      <td>rope_scaling 已设</td>                                                  <td>patch attention forward 在 training 时启用 group_size 移位（仅 50% head 移位）</td></tr>
+    <tr><td><code>configure_kv_cache</code>（line 327）</td>                       <td>训练 vs 推理</td>                                                        <td>训练时强制 <code>use_cache=False</code>；推理时按 <code>use_kv_cache</code> 决定</td></tr>
+    <tr><td><code>configure_moe</code>（line 325）</td>                            <td><code>moe_aux_loss_coef &gt; 0</code></td>                                <td>按 mixtral / qwen_moe / glm4 / deepseek 等不同字段名设置 router 辅助 loss</td></tr>
+    <tr><td><code>configure_visual_model</code>（line 326）</td>                   <td>多模态</td>                                                              <td>把 <code>hidden_size</code> 同步给顶层 config（DS-ZeRO3 兼容）；Yi-VL projector 单独 patch</td></tr>
+    <tr><td>low_cpu_mem_usage 禁用（patcher.py:365）</td>                          <td>ZeRO-3 / FSDP 启用时</td>                                                <td>自动关掉，避免加载冲突</td></tr>
+    <tr><td>do_sample 修正（patcher.py:384–389）</td>                              <td>generation_config 里 do_sample=False + temp/top_p ≠ 1.0</td>            <td>自动设 do_sample=True，避免矛盾</td></tr>
+    <tr><td><code>resize_embedding_layer</code>（line 399–405）</td>               <td><code>resize_vocab: true</code> + 新 token</td>                          <td>resize embedding 到 tokenizer 实际大小</td></tr>
+    <tr><td><code>autocast_projector_dtype</code></td>                            <td>VLM 训练</td>                                                            <td>给 projector 注册 post-hook，把输出强转 compute_dtype（QLoRA VLM 稳定关键）</td></tr>
+    <tr><td><code>add_z3_leaf_module</code>（moe.py:36–40）</td>                   <td>MoE + ZeRO-3 / FSDP</td>                                                 <td>标记 expert block 为 leaf module，否则 ZeRO-3 切碎了 expert</td></tr>
+    <tr><td>Gemma-3n grad ckpt 禁用（patcher.py:408–409）</td>                     <td>训练 Gemma-3n</td>                                                       <td>架构与 gradient_checkpointing 冲突，强制关</td></tr>
+    <tr><td>Qwen3.5 + FA2 + cu_seqlens（patcher.py:418–419）</td>                  <td>训练 Qwen3.5</td>                                                        <td>patch forward 支持 FLA varlen kernel（packing 友好）</td></tr>
+  </tbody>
+</table>
+
+<p>"我换了模型 / 换了字段后行为变了"——先去 <code>patcher.py</code> grep 模型名或字段名，确认是不是触发了一条 patch。这能省下大量调试时间。</p>
+
+<h2>11.8 BNB QLoRA + FSDP 的关键陷阱</h2>
+
+<p>QLoRA 配合 FSDP 时经常碰到 dtype 异常，源头在 <code>quantization.py:178</code> 这一行：</p>
+
+<pre><code>bnb_4bit_quant_storage = compute_dtype     # 给 FSDP 用</code></pre>
+
+<p>含义：BNB 4-bit 在内部把权重存成一个 <code>compute_dtype</code>（bf16 或 fp16）的张量来 mask 出 4-bit 真实数据。<strong>FSDP shard 参数时只认 storage dtype</strong>——如果 storage 不是 bf16/fp16 而是默认的 uint8，FSDP 会按 uint8 切，导致 forward 报 dtype mismatch。</p>
+
+<p>诊断：</p>
+
+<ul>
+  <li>报错形如 <code>RuntimeError: expected scalar type Float but got UInt8</code> → 检查 BNB 版本（&gt;=0.43 才支持 quant_storage）；</li>
+  <li>报错形如 <code>FSDP requires uniform dtype across params</code> → 同上；</li>
+  <li>同时不开 FSDP 训练正常，开了 FSDP 立刻报错 → 几乎必是这里。</li>
+</ul>
+
+<p>修复：升 BNB 到 0.43+；YAML 显式写 <code>bf16: true</code> 确保 compute_dtype 是 bf16；不要混用 fp16/bf16 标志。</p>
+
+<h2>11.9 通用调试技巧</h2>
+
+<ol>
+  <li><strong>用 <code>max_samples: 50</code> 跑通整条链路</strong>再上大数据。loss 降不降一目了然。</li>
+  <li><strong>开 <code>logging_steps: 1</code> 看前 20 步</strong>，多数错误（NaN、template 错）这里就暴露。</li>
+  <li><strong>preview command</strong>：用 Web UI 拼好后点 "Preview command"，对照 CLI 学。</li>
+  <li><strong>对照 <code>examples/</code> 里的官方 YAML</strong>：你的配置不对时，diff 一份相同任务的官方例子最快。</li>
+  <li><strong>少用 <code>flash_attn: auto</code></strong>：显式写 <code>fa2</code> 或 <code>sdpa</code>，避免环境不一致带来的意外。</li>
+  <li><strong>把 <code>output_dir</code> 放到大盘</strong>：checkpoint 文件大；ZeRO-3 还会乘以 GPU 数。</li>
+  <li><strong>升级前看 CHANGELOG</strong>：LLaMA-Factory 高频迭代，大版本可能改字段名。</li>
+</ol>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch10.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">加速集成：DeepSpeed / FSDP / Unsloth / FlashAttention</div>
+  </a>
+  <a class="next" href="ch12.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">模型导出：merge、量化、推理服务</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

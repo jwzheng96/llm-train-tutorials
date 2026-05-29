@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 13 章 · 源码导读 · TRL</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">TRL</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 SFTTrainer</a></li>
+    <li><a data-num="04" href="ch04.html">三模型角色</a></li>
+    <li><a data-num="05" href="ch05.html">SFTTrainer 全字段</a></li>
+    <li><a data-num="06" href="ch06.html">DPO 与变体</a></li>
+    <li><a data-num="07" href="ch07.html">GRPOTrainer</a></li>
+    <li><a data-num="08" href="ch08.html">PPOTrainer</a></li>
+    <li><a data-num="09" href="ch09.html">RewardTrainer</a></li>
+    <li><a data-num="10" href="ch10.html">vLLM 集成</a></li>
+    <li><a data-num="11" href="ch11.html">调试与踩坑</a></li>
+    <li><a data-num="12" href="ch12.html">完整实战链路</a></li>
+    <li class="current"><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">TRL</a><span class="sep">›</span>第 13 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 13</div>
+  <h1>源码导读：Trainer 继承关系图</h1>
+  <div class="meta"><span>📌 commit <code>8221a9f</code></span><span>读懂 13 个 Trainer 的设计</span></div>
+</div>
+
+<p class="lead">TRL 大约 3 万行核心代码，骨架是十几个 Trainer。本章给一份阅读路线。</p>
+
+<h2 class="section"><span class="secnum">13.1</span>仓库结构</h2>
+
+<pre><code>trl/
+├── trl/
+│   ├── trainer/
+│   │   ├── sft_trainer.py / sft_config.py
+│   │   ├── dpo_trainer.py / dpo_config.py
+│   │   ├── grpo_trainer.py / grpo_config.py
+│   │   ├── ppo_trainer.py / ppo_config.py
+│   │   ├── reward_trainer.py / reward_config.py
+│   │   ├── kto_trainer.py / kto_config.py
+│   │   ├── orpo_trainer.py / orpo_config.py
+│   │   ├── cpo_trainer.py / cpo_config.py
+│   │   ├── rloo_trainer.py            离线 PPO 变种
+│   │   ├── nash_md_trainer.py / xpo_trainer.py / gkd_trainer.py
+│   │   ├── online_dpo_trainer.py / online_dpo_config.py
+│   │   ├── utils.py                  GAE / log-prob / mask
+│   │   └── callbacks.py              wandb / sync_ref_model
+│   ├── models/
+│   │   ├── modeling_value_head.py    AutoModelForCausalLMWithValueHead
+│   │   ├── modeling_base.py
+│   │   └── utils.py
+│   ├── extras/
+│   │   ├── vllm_client.py
+│   │   └── profiling.py
+│   ├── scripts/
+│   │   └── vllm_serve.py             trl vllm-serve 命令
+│   ├── data_utils.py
+│   └── core.py
+├── examples/scripts/                 13 个跑得通的 CLI 脚本
+├── tests/
+└── docs/source/</code></pre>
+
+<h2 class="section"><span class="secnum">13.2</span>建议阅读顺序</h2>
+
+<table>
+  <thead><tr><th>#</th><th>文件</th><th>读什么</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td><code>trl/__init__.py</code></td><td>公共 API 边界</td></tr>
+    <tr><td>2</td><td><code>trl/trainer/sft_trainer.py</code></td><td>最简单的 Trainer，建立心智模型</td></tr>
+    <tr><td>3</td><td><code>trl/trainer/sft_config.py</code></td><td>看 SFTConfig 加了哪些字段</td></tr>
+    <tr><td>4</td><td><code>trl/trainer/dpo_trainer.py::compute_loss</code></td><td>DPO 的 loss 怎么写</td></tr>
+    <tr><td>5</td><td><code>trl/trainer/utils.py</code></td><td>masked_log_prob / pad / cat 等共用工具</td></tr>
+    <tr><td>6</td><td><code>trl/trainer/reward_trainer.py</code></td><td>Bradley-Terry 实现</td></tr>
+    <tr><td>7</td><td><code>trl/trainer/grpo_trainer.py</code></td><td>R1 同款算法实现</td></tr>
+    <tr><td>8</td><td><code>trl/trainer/ppo_trainer.py</code></td><td>四模型 PPO 全流程</td></tr>
+    <tr><td>9</td><td><code>trl/extras/vllm_client.py</code></td><td>vLLM 集成原理</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.3</span>Trainer 继承图</h2>
+
+<pre><code>transformers.Trainer
+    │
+    ├── SFTTrainer
+    │
+    ├── DPOTrainer
+    │     ├── compute_loss 覆盖
+    │     └── 支持 loss_type=sigmoid/ipo/kto_pair/...
+    │
+    ├── KTOTrainer / ORPOTrainer / CPOTrainer
+    │     └── 各自实现 compute_loss
+    │
+    ├── RewardTrainer
+    │     └── Bradley-Terry compute_loss
+    │
+    ├── PPOTrainer (v0.10+)
+    │     ├── 重写 train()（自带 rollout/update 循环）
+    │     └── 用 reward_model + value_model
+    │
+    └── GRPOTrainer
+          ├── 类似 PPO 但去掉 value
+          └── 支持 reward_funcs 列表
+
+trl/models/AutoModelForCausalLMWithValueHead
+    └── 在 base 上挂 nn.Linear(d, 1) 当 critic / RM</code></pre>
+
+<h2 class="section"><span class="secnum">13.4</span>关键 commit 时间线</h2>
+
+<table>
+  <thead><tr><th>时间</th><th>变更</th></tr></thead>
+  <tbody>
+    <tr><td>2023-03</td><td>v0.1：SFTTrainer + PPOTrainer 老版本</td></tr>
+    <tr><td>2023-09</td><td>DPOTrainer</td></tr>
+    <tr><td>2024-02</td><td>KTO / IPO / CPO</td></tr>
+    <tr><td>2024-04</td><td>ORPO 集成</td></tr>
+    <tr><td>2024-06</td><td>SimPO / RPO</td></tr>
+    <tr><td>2024-08</td><td>online DPO + Nash-MD + XPO</td></tr>
+    <tr><td>2024-10</td><td>PPOTrainer 重构（声明式）</td></tr>
+    <tr><td>2024-12</td><td>GRPOTrainer 上线（R1 同款）</td></tr>
+    <tr><td>2025-Q1</td><td>vLLM 原生集成 + colocate/server 模式</td></tr>
+    <tr><td>2025-Q2</td><td>multi-reward function / RLOO / GKD</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.5</span>对照其他对齐框架</h2>
+
+<table>
+  <thead><tr><th></th><th>TRL</th><th>OpenRLHF</th><th>verl</th></tr></thead>
+  <tbody>
+    <tr><td>定位</td><td>HF 官方，最广用</td><td>高性能 PPO/GRPO</td><td>字节火山 HybridFlow</td></tr>
+    <tr><td>覆盖算法</td><td>13+</td><td>5-7</td><td>多</td></tr>
+    <tr><td>分布式</td><td>accelerate + DeepSpeed</td><td>Ray + DeepSpeed</td><td>Ray + Megatron</td></tr>
+    <tr><td>易用性</td><td>★★★★★</td><td>★★★</td><td>★★</td></tr>
+    <tr><td>极致性能</td><td>★★★</td><td>★★★★</td><td>★★★★★</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.6</span>社区入口</h2>
+
+<ul>
+  <li>GitHub: <code>https://github.com/huggingface/trl</code>（18k+ ⭐）</li>
+  <li>官方文档: <code>https://huggingface.co/docs/trl</code></li>
+  <li>HF Discord / Forum</li>
+  <li>每月 RLHF roundup（HF 博客）</li>
+</ul>
+
+<h2 class="section"><span class="secnum">13.7</span>27 个 Trainer 全表（v1 实际状态）</h2>
+
+<p>13.3 的继承图是简化版。截至本书基线，TRL 实际有 27 个 Trainer 散落在 stable / experimental 两区。下面这张表是<strong>实战选型时的查表</strong>：</p>
+
+<table>
+  <thead><tr><th style="width:200px">Trainer</th><th>位置</th><th>状态</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>SFTTrainer</code></td>                <td><code>trl/trainer/sft_trainer.py:811</code></td>                        <td>stable</td>           <td>监督微调</td></tr>
+    <tr><td><code>DPOTrainer</code></td>                 <td><code>trl/trainer/dpo_trainer.py:406</code></td>                        <td>stable</td>           <td>偏好对齐（15 种 loss）</td></tr>
+    <tr><td><code>GRPOTrainer</code></td>                <td><code>trl/trainer/grpo_trainer.py:133</code></td>                        <td>stable ⚡</td>        <td>R1 同款</td></tr>
+    <tr><td><code>RLOOTrainer</code></td>                <td><code>trl/trainer/rloo_trainer.py:105</code></td>                        <td>stable ⚡</td>        <td>无 critic RL</td></tr>
+    <tr><td><code>RewardTrainer</code></td>              <td><code>trl/trainer/reward_trainer.py</code></td>                          <td>stable</td>           <td>训 ORM</td></tr>
+    <tr><td><code>KTOTrainer</code></td>                 <td><code>trl/trainer/kto_trainer.py</code> → experimental 包装</td>          <td>stable wrapper</td>   <td>Kahneman-Tversky 单标签</td></tr>
+    <tr><td><code>PPOTrainer</code></td>                  <td><code>trl/experimental/ppo/ppo_trainer.py:305</code></td>                <td>experimental 🧪</td>  <td>经典 PPO（已退役）</td></tr>
+    <tr><td><code>OnlineDPOTrainer</code></td>           <td><code>trl/experimental/online_dpo/</code></td>                            <td>experimental ⚡🧪</td><td>在线偏好</td></tr>
+    <tr><td><code>NashMDTrainer</code></td>              <td><code>trl/experimental/nash_md/</code></td>                              <td>experimental ⚡🧪</td><td>博弈论 nash</td></tr>
+    <tr><td><code>XPOTrainer</code></td>                  <td><code>trl/experimental/xpo/</code></td>                                  <td>experimental ⚡🧪</td><td>exploration PO</td></tr>
+    <tr><td><code>ORPOTrainer</code></td>                <td><code>trl/experimental/orpo/</code></td>                                 <td>experimental 🧪</td>  <td>odds-ratio PO</td></tr>
+    <tr><td><code>BCOTrainer</code></td>                  <td><code>trl/experimental/bco/</code></td>                                  <td>experimental 🧪</td>  <td>Binary Classifier</td></tr>
+    <tr><td><code>CPOTrainer</code></td>                  <td><code>trl/experimental/cpo/</code></td>                                  <td>experimental 🧪</td>  <td>Conditional PO</td></tr>
+    <tr><td><code>PRMTrainer</code></td>                  <td><code>trl/experimental/prm/</code></td>                                  <td>experimental 🧪</td>  <td>过程奖励模型</td></tr>
+    <tr><td><code>GKDTrainer</code></td>                  <td><code>trl/experimental/gkd/</code></td>                                  <td>experimental 🧪</td>  <td>Generative KD</td></tr>
+    <tr><td><code>MiniLLMTrainer</code></td>              <td><code>trl/experimental/minillm/</code></td>                              <td>experimental 🧪</td>  <td>大模型蒸馏小</td></tr>
+    <tr><td><code>SDFTTrainer</code></td>                 <td><code>trl/experimental/sdft/</code></td>                                 <td>experimental 🧪</td>  <td>speculative SFT</td></tr>
+    <tr><td><code>SDPOTrainer</code></td>                 <td><code>trl/experimental/sdpo/</code></td>                                 <td>experimental 🧪</td>  <td>speculative DPO</td></tr>
+    <tr><td><code>SSDTrainer</code></td>                 <td><code>trl/experimental/ssd/</code></td>                                  <td>experimental 🧪</td>  <td>Speculative Self-Decoding</td></tr>
+    <tr><td><code>GFPOTrainer</code></td>                 <td><code>trl/experimental/gfpo/</code></td>                                 <td>experimental 🧪</td>  <td>Group filtering PO</td></tr>
+    <tr><td><code>GOLDTrainer</code></td>                 <td><code>trl/experimental/gold/</code></td>                                 <td>experimental 🧪</td>  <td>—</td></tr>
+    <tr><td><code>PAPOTrainer</code></td>                 <td><code>trl/experimental/papo/</code></td>                                 <td>experimental 🧪</td>  <td>Pairwise Advantage PO</td></tr>
+    <tr><td><code>TPOTrainer</code></td>                  <td><code>trl/experimental/tpo/</code></td>                                  <td>experimental 🧪</td>  <td>—</td></tr>
+    <tr><td><code>DistillationTrainer</code></td>          <td><code>trl/experimental/distillation/</code></td>                         <td>experimental 🧪</td>  <td>通用蒸馏</td></tr>
+    <tr><td><code>AsyncGRPOTrainer</code></td>             <td><code>trl/experimental/async_grpo/</code></td>                           <td>experimental 🧪</td>  <td>异步 GRPO</td></tr>
+    <tr><td><code>GRPOWithReplayBufferTrainer</code></td>  <td><code>trl/experimental/grpo_with_replay_buffer/</code></td>              <td>experimental 🧪</td>  <td>GRPO + 经验回放</td></tr>
+    <tr><td><code>DPPOTrainer</code></td>                  <td><code>trl/experimental/dppo/</code></td>                                 <td>experimental 🧪</td>  <td>—</td></tr>
+  </tbody>
+</table>
+
+<p>符号约定：<strong>⚡</strong> = 支持 vLLM；<strong>🧪</strong> = experimental（patch 版本可能动 API）。共 <strong>6 stable + 21 experimental = 27 个</strong>。</p>
+
+<h2 class="section"><span class="secnum">13.8</span><code>_BaseTrainer</code> 与"自包含"设计哲学</h2>
+
+<p>13.3 那张继承图缺一层：<code>_BaseTrainer</code>（<code>trl/trainer/base_trainer.py:30</code>）。所有主 trainer 都先继承它再才到 <code>transformers.Trainer</code>：</p>
+
+<pre><code>transformers.Trainer
+    │
+    └── trl._BaseTrainer          # 只放 model card / telemetry 等共享逻辑
+            │
+            ├── SFTTrainer
+            ├── DPOTrainer
+            ├── GRPOTrainer
+            ├── RLOOTrainer
+            ├── RewardTrainer
+            └── OnlineDPOTrainer
+                    │
+                    ├── NashMDTrainer
+                    └── XPOTrainer</code></pre>
+
+<p>设计要点（仓库 <code>CLAUDE.md</code> 明确写的）：</p>
+
+<ul>
+  <li><strong>故意代码重复</strong>：每个 trainer 文件几乎自包含，<code>dpo_trainer.py</code> 不靠 <code>grpo_trainer.py</code> 的任何工具；</li>
+  <li><strong>_BaseTrainer 极薄</strong>：只放真正所有 trainer 都用的（model card 生成、telemetry，等），不做"算法基类"；</li>
+  <li><strong>很多子类重写 <code>train()</code></strong>：PPO / GRPO / Online DPO 都不复用 HF Trainer 的 step 循环，因为它们要 rollout；</li>
+  <li><strong>online preference 单独成系</strong>：OnlineDPO / NashMD / XPO 才是真正的"继承链"。</li>
+</ul>
+
+<p>这个哲学的好处：读 <code>dpo_trainer.py</code> 不用跳来跳去；改 <code>grpo_trainer.py</code> 不会破坏 DPO。代价：grep "_compute_loss" 会出现 5 处近似实现。</p>
+
+<h2 class="section"><span class="secnum">13.9</span>跟着测试读 API</h2>
+
+<p>每个 trainer 的<strong>最小可跑示例都在 tests/</strong>。下表是 5 份高密度入口：</p>
+
+<table>
+  <thead><tr><th style="width:340px">测试文件</th><th>展示了什么</th></tr></thead>
+  <tbody>
+    <tr><td><code>tests/test_sft_trainer.py</code></td>          <td>SFTConfig + 数据格式（messages/text/prompt-completion）+ chunked CE</td></tr>
+    <tr><td><code>tests/test_dpo_trainer.py</code></td>          <td>DPOConfig + DataCollatorForPreference + 15 种 loss_type</td></tr>
+    <tr><td><code>tests/test_grpo_trainer.py</code></td>          <td>GRPOConfig + reward function callable + vLLM mock + tool use（<code>multiply_tool</code> 示例）</td></tr>
+    <tr><td><code>tests/test_rloo_trainer.py</code></td>          <td>RLOOConfig + group sampling</td></tr>
+    <tr><td><code>tests/test_reward_trainer.py</code></td>        <td>RewardConfig + pairwise data collator</td></tr>
+  </tbody>
+</table>
+
+<p>"想用 X trainer 但官方文档没写细" → 直接 grep <code>tests/test_X_trainer.py</code>，比文档准。</p>
+
+<h2 class="section"><span class="secnum">13.10</span>4 个 reward function 锚点</h2>
+
+<p>ch07.8 已经讲过 4 个内置 reward。这里给行号速查：</p>
+
+<table>
+  <thead><tr><th style="width:280px">函数</th><th>位置</th></tr></thead>
+  <tbody>
+    <tr><td><code>accuracy_reward</code></td>                    <td><code>trl/rewards/accuracy_rewards.py:27</code></td></tr>
+    <tr><td><code>reasoning_accuracy_reward</code></td>          <td><code>trl/rewards/accuracy_rewards.py:117</code></td></tr>
+    <tr><td><code>think_format_reward</code></td>                 <td><code>trl/rewards/format_rewards.py:18</code></td></tr>
+    <tr><td><code>get_soft_overlong_punishment</code></td>        <td><code>trl/rewards/other_rewards.py:18</code></td></tr>
+  </tbody>
+</table>
+
+<p>"我要自己写一个 reward" → 复制 <code>accuracy_reward</code> 的签名改 body。函数签名是 <code>fn(completions, **kw) → list[float | None]</code> 这一种就够用。</p>
+
+<h2 class="section"><span class="secnum">13.11</span>这章你需要带走的</h2>
+
+<ul>
+  <li>TRL 实际有 27 个 Trainer：<strong>6 stable + 21 experimental</strong>；</li>
+  <li>所有 trainer 走 <code>_BaseTrainer</code>，但故意"自包含 + 代码重复"；</li>
+  <li>online preference 系是个独立小继承链（OnlineDPO → Nash-MD / XPO）；</li>
+  <li>选 trainer 时优先 stable 6 个，experimental 用前看自己接受 API 变化；</li>
+  <li>不知道怎么用某 trainer 时 grep <code>tests/test_*_trainer.py</code> 比 doc 准。</li>
+</ul>
+
+
+<div class="chapter-foot">
+  <a class="prev" href="ch12.html"><div class="direction">← 上一章</div><div class="title">完整实战链路</div></a>
+  <a class="next" href="../../index.html"><div class="direction">回 →</div><div class="title">总目录</div></a>
+</div>
+</main></div></body></html>

@@ -1,0 +1,482 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 13 章 · 源码导读 · Unsloth</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'neutral',themeVariables:{fontFamily:'-apple-system,sans-serif',primaryColor:'#fbfaf6',primaryTextColor:'#2a2723',primaryBorderColor:'#8b1538',lineColor:'#4d4a44',background:'#fbfaf6'}});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Unsloth</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与硬件支持矩阵</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：Colab 跑 Llama-3 8B</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：FastLanguageModel 与 patcher</a></li>
+      <li><a data-num="05" href="ch05.html">加速原理：Triton kernel 与 fused LoRA</a></li>
+      <li><a data-num="06" href="ch06.html">显存优化</a></li>
+      <li><a data-num="07" href="ch07.html">长上下文</a></li>
+      <li><a data-num="08" href="ch08.html">与 TRL / LLaMA-Factory 集成</a></li>
+      <li><a data-num="09" href="ch09.html">多 GPU：Unsloth Pro / 社区方案</a></li>
+      <li><a data-num="10" href="ch10.html">实战：4090 训中文对话模型</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误</a></li>
+      <li><a data-num="12" href="ch12.html">模型导出与 GGUF</a></li>
+      <li class="current"><a data-num="13" href="ch13.html">源码导读：Triton kernel</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">Unsloth</a>
+  <span class="sep">›</span>
+  第 13 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 13</div>
+  <h1>源码导读：Triton kernel 文件结构</h1>
+  <div class="meta">
+    <span>📌 commit <code>1cf145c070ea</code></span>
+    <span>10 个文件读懂 Unsloth 全部技术栈</span>
+  </div>
+</div>
+
+<p class="lead">
+  本章给一张<strong>"哪个文件做什么"</strong>的源码地图，覆盖 Unsloth 的 kernel 层、patcher 层、loader 层。
+  目标是让你<strong>给 Unsloth 提 PR 时知道改哪个文件</strong>，或者照搬一段 Triton 代码到自己项目里。
+</p>
+
+<h2 class="section"><span class="secnum">13.1</span>顶层目录地图</h2>
+
+<pre><code>unsloth/
+├── unsloth/                            ★ 主代码
+│   ├── __init__.py                     入口，含 MLX 检测
+│   ├── _gpu_init.py                    GPU 检测 + 早期环境变量
+│   ├── _auto_install.py                自动安装 Triton / flash-attn
+│   ├── device_type.py                  设备分类
+│   ├── chat_templates.py               ★ 所有模型的 chat template + train_on_responses_only
+│   ├── tokenizer_utils.py              tokenizer 修复
+│   ├── trainer.py                      UnslothTrainer (continue pre-training 用)
+│   ├── save.py                         ★ 所有 save_pretrained_* 实现
+│   │
+│   ├── kernels/                        ★ 所有 Triton kernel
+│   │   ├── __init__.py
+│   │   ├── cross_entropy_loss.py       chunked CE
+│   │   ├── fast_lora.py                ★ fused LoRA 前后向
+│   │   ├── flex_attention.py           PyTorch FlexAttention 集成
+│   │   ├── fp8.py                      H100 fp8 训练
+│   │   ├── geglu.py                    GeGLU (Gemma 用)
+│   │   ├── layernorm.py                LayerNorm
+│   │   ├── moe/                         MoE 专家 kernel
+│   │   ├── rms_layernorm.py            ★ RMSNorm fused
+│   │   ├── rope_embedding.py           ★ RoPE fused
+│   │   ├── swiglu.py                   SwiGLU fused
+│   │   └── utils.py
+│   │
+│   ├── models/                          ★ 各架构 patch + Fast*Model
+│   │   ├── __init__.py
+│   │   ├── _utils.py                   通用工具 + gradient ckpt
+│   │   ├── loader.py                   ★ FastLanguageModel.from_pretrained 入口
+│   │   ├── loader_utils.py
+│   │   ├── mapper.py                   HF 模型名 ↔ Unsloth 预量化版映射
+│   │   ├── llama.py                    Llama / Llama-3
+│   │   ├── llama4.py                   Llama-4 MoE
+│   │   ├── mistral.py                  Mistral / Mixtral
+│   │   ├── qwen2.py / qwen3.py / qwen3_moe.py
+│   │   ├── gemma.py / gemma2.py
+│   │   ├── cohere.py                   Command-R
+│   │   ├── granite.py / falcon_h1.py / glm4_moe.py / ...
+│   │   ├── vision.py                   FastVisionModel
+│   │   ├── sentence_transformer.py     SentenceTransformerModel
+│   │   ├── dpo.py                      PatchDPOTrainer
+│   │   ├── rl.py / rl_replacements.py  PatchFastRL (GRPO 等)
+│   │
+│   ├── dataprep/                        数据预处理工具
+│   ├── optimizers/                      自家 optimizer（如果有）
+│   ├── ollama_template_mappers.py       Modelfile 模板生成
+│   ├── registry/                        模型注册表
+│   └── utils/                            通用工具
+│
+├── studio/                              Unsloth Studio（Tauri GUI）
+├── unsloth_cli/                         CLI 入口
+├── unsloth-cli.py                       CLI 主脚本
+├── cli.py
+├── install.sh / install.ps1            ★ 安装脚本
+├── tests/                                测试 + Colab notebook
+│   ├── notebooks/                       50+ 个官方 Colab
+│   ├── python/                          单元测试
+│   ├── qlora / saving / security / ...
+│   └── run_all.sh
+├── scripts/                              辅助脚本
+├── pyproject.toml
+└── README.md</code></pre>
+
+<h2 class="section"><span class="secnum">13.2</span>五条主线代码</h2>
+
+<table>
+  <thead><tr><th style="width:200px">主线</th><th>核心文件</th></tr></thead>
+  <tbody>
+    <tr><td><strong>入口 + loader</strong></td>          <td><code>unsloth/models/loader.py</code></td></tr>
+    <tr><td><strong>架构 patcher</strong></td>           <td><code>unsloth/models/llama.py</code>（最有代表性）</td></tr>
+    <tr><td><strong>fast LoRA kernel</strong></td>       <td><code>unsloth/kernels/fast_lora.py</code></td></tr>
+    <tr><td><strong>chunked CE</strong></td>             <td><code>unsloth/kernels/cross_entropy_loss.py</code></td></tr>
+    <tr><td><strong>chat template + save</strong></td>   <td><code>unsloth/chat_templates.py</code> + <code>unsloth/save.py</code></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.3</span>调用栈：从用户代码到 Triton kernel</h2>
+
+<div class="mermaid">
+flowchart TB
+  U["用户代码：FastLanguageModel.from_pretrained(...)"]
+  U --> Loader["unsloth/models/loader.py · FastLanguageModel.from_pretrained()"]
+  Loader --> Detect["按 config.model_type 选 patcher<br/>(LlamaForCausalLM → FastLlamaModel)"]
+  Detect --> Pre["FastLlamaModel.pre_patch()<br/>(unsloth/models/llama.py)"]
+  Pre --> HFLoad["AutoModelForCausalLM.from_pretrained<br/>(实际加载权重)"]
+  HFLoad --> Post["FastLlamaModel.post_patch()<br/>+ tokenizer_utils 修复"]
+  Post --> Return["返回 (model, tokenizer)"]
+
+  Return --> Train["用户调 trainer.train()"]
+  Train --> Forward["每 step：HF 模型 forward"]
+  Forward --> Attn["LlamaAttention.forward<br/>(已被 patch 成 unsloth 版)"]
+  Attn --> Rope["unsloth.kernels.rope_embedding"]
+  Attn --> SDPA["flash-attn / sdpa"]
+  Forward --> MLP["LlamaMLP.forward 已 patch"]
+  MLP --> Swiglu["unsloth.kernels.swiglu"]
+  Forward --> Norm["LlamaRMSNorm.forward 已 patch"]
+  Norm --> RMS["unsloth.kernels.rms_layernorm"]
+  Forward --> CE["计算 loss"]
+  CE --> CCE["unsloth.kernels.cross_entropy_loss (chunked)"]
+</div>
+
+<h2 class="section"><span class="secnum">13.4</span>unsloth/models/loader.py：入口</h2>
+
+<p>这是<strong>最重要的入口文件</strong>。<code>FastLanguageModel.from_pretrained()</code> 大致流程：</p>
+
+<pre><code>class FastLanguageModel:
+    @staticmethod
+    def from_pretrained(model_name, max_seq_length, dtype, load_in_4bit, ...):
+        # 1. 探测模型架构
+        config = AutoConfig.from_pretrained(model_name)
+        model_type = config.model_type   # "llama" / "qwen2" / "gemma" / ...
+
+        # 2. 选 patcher 类
+        if model_type == "llama":
+            from .llama import FastLlamaModel as PatcherClass
+        elif model_type == "qwen3":
+            from .qwen3 import FastQwen3Model as PatcherClass
+        elif model_type == "gemma":
+            from .gemma import FastGemmaModel as PatcherClass
+        # ... 各种 if elif
+
+        # 3. 调用 patcher 的 pre_patch（在加载模型前 patch 类）
+        PatcherClass.pre_patch()
+
+        # 4. 加载实际权重（这一步会触发 patch 后的 forward）
+        model = AutoModelForCausalLM.from_pretrained(
+            model_name,
+            quantization_config=bnb_config if load_in_4bit else None,
+            torch_dtype=dtype,
+            ...
+        )
+
+        # 5. tokenizer
+        tokenizer = AutoTokenizer.from_pretrained(model_name)
+        tokenizer = fix_tokenizer(tokenizer)         # padding_side / eos / pad
+
+        # 6. post-patch
+        PatcherClass.post_patch(model, tokenizer)
+
+        return model, tokenizer</code></pre>
+
+<h2 class="section"><span class="secnum">13.5</span>unsloth/models/llama.py：单个架构 patcher</h2>
+
+<p>每种架构一个 patcher 类。以 llama.py 为例，大致结构：</p>
+
+<pre><code>class FastLlamaModel:
+    @staticmethod
+    def pre_patch():
+        # 1. 替换 LlamaAttention.forward
+        from transformers.models.llama.modeling_llama import LlamaAttention
+        LlamaAttention.forward = unsloth_attention_forward
+
+        # 2. 替换 RMSNorm
+        from transformers.models.llama.modeling_llama import LlamaRMSNorm
+        LlamaRMSNorm.forward = unsloth_rms_forward
+
+        # 3. 替换 RoPE
+        from transformers.models.llama.modeling_llama import LlamaRotaryEmbedding
+        LlamaRotaryEmbedding.forward = unsloth_rotary_forward
+
+        # 4. 替换 MLP（SwiGLU）
+        from transformers.models.llama.modeling_llama import LlamaMLP
+        LlamaMLP.forward = unsloth_mlp_forward
+
+        # 5. 替换 cross_entropy_loss
+        import transformers
+        transformers.modeling_utils.cross_entropy_loss = unsloth_cross_entropy
+
+    @staticmethod
+    def post_patch(model, tokenizer):
+        # 1. 设 padding_side
+        # 2. 处理 EOS / PAD token
+        # 3. 关键：注入 use_cache=False 等训练设置
+
+    @staticmethod
+    def get_peft_model(model, r, ...):
+        # 1. 调 peft.get_peft_model
+        # 2. 把 peft.LoraLayer 替换为 fast_lora.Linear
+        # 3. 处理 use_gradient_checkpointing="unsloth"</code></pre>
+
+<h2 class="section"><span class="secnum">13.6</span>unsloth/kernels/fast_lora.py</h2>
+
+<p>fused LoRA 实现。核心是几个 Triton kernel：</p>
+
+<table>
+  <thead><tr><th>kernel</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>matmul_lora</code></td>            <td>$y = Wx + \tfrac{\alpha}{r} BAx$ 单 kernel</td></tr>
+    <tr><td><code>matmul_lora_dot</code></td>         <td>不同精度组合的版本</td></tr>
+    <tr><td><code>LoRA_W</code></td>                  <td>反向算 base W 的梯度（如果训）</td></tr>
+    <tr><td><code>fast_dequantize</code></td>         <td>4bit 反量化 fused 进 matmul</td></tr>
+  </tbody>
+</table>
+
+<p>读这个文件能学到的 Triton 风格：</p>
+
+<ul>
+  <li>autotune 配置：声明几组 BLOCK_M / BLOCK_N / num_warps，让 Triton 选最佳；</li>
+  <li>guarded loads：用 mask 处理边界，避免越界；</li>
+  <li>反向 kernel 复用前向 layout，省一次内存读写。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">13.7</span>unsloth/kernels/cross_entropy_loss.py</h2>
+
+<p>chunked CE 是 Unsloth 显存优势的核心。关键设计：</p>
+
+<pre><code>@triton.jit
+def _cross_entropy_forward(
+    logits_ptr, labels_ptr, loss_ptr, ...,
+    VOCAB_SIZE, CHUNK_SIZE,
+):
+    # 处理一个 (chunk_size, vocab_size) 的 logits 块
+    # 1. 算 max(logits)（数值稳定）
+    # 2. 算 logsumexp
+    # 3. 算 -log_softmax(label)
+    # 4. 累加 loss
+
+
+def chunked_ce_forward(hidden, lm_head, labels, chunk_size=1024):
+    # 不实例化完整 logits 矩阵
+    losses = []
+    for chunk_start in range(0, hidden.shape[0], chunk_size):
+        h_chunk = hidden[chunk_start:chunk_start+chunk_size]
+        l_chunk = labels[chunk_start:chunk_start+chunk_size]
+        # 当场算 logits，当场算 loss，当场释放 logits
+        logits = h_chunk @ lm_head.T
+        loss = triton_ce(logits, l_chunk)
+        losses.append(loss)
+    return sum(losses) / total_tokens</code></pre>
+
+<p>反向也分块，<strong>整个训练过程都不会出现完整 logits 矩阵</strong>。</p>
+
+<h2 class="section"><span class="secnum">13.8</span>unsloth/kernels/rms_layernorm.py</h2>
+
+<p>RMSNorm fused 实现。前向：</p>
+
+<pre><code>@triton.jit
+def _rms_layernorm_forward(
+    Y_ptr, X_ptr, W_ptr, R_ptr,
+    n_cols, eps,
+    BLOCK_SIZE: tl.constexpr,
+):
+    row_idx = tl.program_id(0)
+    X_row = X_ptr + row_idx * n_cols
+    Y_row = Y_ptr + row_idx * n_cols
+
+    cols = tl.arange(0, BLOCK_SIZE)
+    mask = cols &lt; n_cols
+    x = tl.load(X_row + cols, mask=mask, other=0.0).to(tl.float32)
+
+    # 算 1/RMS（用 rsqrt）
+    sum_sq = tl.sum(x * x)
+    rms = tl.math.rsqrt(sum_sq / n_cols + eps)
+    tl.store(R_ptr + row_idx, rms)             # 反向需要
+
+    w = tl.load(W_ptr + cols, mask=mask, other=0.0)
+    y = (x * rms).to(Y_ptr.dtype.element_ty) * w
+    tl.store(Y_row + cols, y, mask=mask)</code></pre>
+
+<p>整层 norm 用一个 kernel，对 hidden state 只读写一次（vs. 原 PyTorch 5 次）。</p>
+
+<h2 class="section"><span class="secnum">13.9</span>unsloth/chat_templates.py</h2>
+
+<p>这个文件维护所有支持模型的 chat template + tokenizer 修复，是用户最常碰的工具文件。</p>
+
+<table>
+  <thead><tr><th>函数</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>get_chat_template(tokenizer, "llama-3")</code></td>      <td>注入正确的 chat_template</td></tr>
+    <tr><td><code>train_on_responses_only(trainer, ...)</code></td>         <td>只对 assistant 计 loss</td></tr>
+    <tr><td><code>standardize_sharegpt(dataset, ...)</code></td>             <td>统一 sharegpt 格式</td></tr>
+    <tr><td><code>to_sharegpt(dataset, ...)</code></td>                      <td>转 sharegpt 格式</td></tr>
+  </tbody>
+</table>
+
+<p>支持的模板：<code>"llama-3"</code>, <code>"chatml"</code>, <code>"gemma"</code>, <code>"mistral"</code>, <code>"phi-3"</code>, <code>"qwen-2.5"</code>, <code>"qwen-3"</code>, <code>"unsloth"</code>（自家通用）。</p>
+
+<h2 class="section"><span class="secnum">13.10</span>unsloth/save.py</h2>
+
+<p>所有 <code>save_pretrained_*</code> 实现都在这里：</p>
+
+<table>
+  <thead><tr><th>函数</th><th>做什么</th></tr></thead>
+  <tbody>
+    <tr><td><code>save_pretrained_merged</code></td>     <td>合并 LoRA + 量化转换</td></tr>
+    <tr><td><code>save_pretrained_gguf</code></td>        <td>合并 + 调 llama.cpp 转 GGUF + 量化</td></tr>
+    <tr><td><code>push_to_hub_merged</code></td>          <td>推 HF Hub</td></tr>
+    <tr><td><code>push_to_hub_gguf</code></td>             <td>推 GGUF 到 HF Hub</td></tr>
+  </tbody>
+</table>
+
+<p>读这里能理解 GGUF 量化的整个流程（自动 clone llama.cpp + 编译 + 调 convert + quantize）。</p>
+
+<h2 class="section"><span class="secnum">13.11</span>阅读路线总结</h2>
+
+<ol>
+  <li><strong>跑通 ch03 hello world</strong>：建立感觉；</li>
+  <li>读 <code>unsloth/__init__.py</code>：看 MLX 检测和 import 入口；</li>
+  <li>读 <code>unsloth/models/loader.py</code>：理解 FastLanguageModel 的实现；</li>
+  <li>读 <code>unsloth/models/llama.py</code>：理解 patcher 风格；</li>
+  <li>读 <code>unsloth/kernels/rms_layernorm.py</code>：学一个简单 Triton kernel；</li>
+  <li>读 <code>unsloth/kernels/fast_lora.py</code>：硬核 Triton 实战；</li>
+  <li>读 <code>unsloth/kernels/cross_entropy_loss.py</code>：理解 chunked 思想；</li>
+  <li>读 <code>unsloth/save.py</code>：理解 GGUF 导出全流程；</li>
+  <li>看一份 <code>tests/notebooks/Llama3_(8B)-Alpaca.ipynb</code>：作为参考实现。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">13.12</span>想给 Unsloth 提 PR？从这里入手</h2>
+
+<table>
+  <thead><tr><th>改动类型</th><th>对应文件</th></tr></thead>
+  <tbody>
+    <tr><td>支持新模型架构（如 Llama-5）</td>      <td>新增 <code>unsloth/models/&lt;new&gt;.py</code> + <code>mapper.py</code> 加映射</td></tr>
+    <tr><td>新 fused kernel</td>                   <td><code>unsloth/kernels/&lt;new&gt;.py</code></td></tr>
+    <tr><td>新 chat template</td>                  <td><code>unsloth/chat_templates.py</code> 加 dict entry</td></tr>
+    <tr><td>新 RL 算法</td>                         <td><code>unsloth/models/rl.py</code> + <code>rl_replacements.py</code></td></tr>
+    <tr><td>新量化方法</td>                         <td><code>unsloth/save.py</code></td></tr>
+    <tr><td>修 transformers 升级导致的 break</td>   <td>对应 <code>unsloth/models/&lt;arch&gt;.py</code> 的 pre_patch</td></tr>
+    <tr><td>VLM 新模型</td>                         <td><code>unsloth/models/vision.py</code></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.13</span>真实源码树（v2026）</h2>
+
+<pre><code>unsloth/
+├── _gpu_init.py:92            ★ enforce unsloth_zoo >= 2026.5.2
+├── import_fixes.py            HF transformers / PEFT / TRL 兼容修补
+├── device_type.py              CUDA / ROCm / Intel XPU / MLX
+├── trainer.py                  UnslothTrainer + Q-GaLore（line 219-339）
+├── chat_templates.py（127KB） 500+ chat 模板
+├── tokenizer_utils.py
+├── save.py:1339                save_to_gguf / push_to_hub_merged
+│
+├── models/                    ★ 按模型一个文件
+│   ├── loader.py:241          FastLanguageModel / FastModel
+│   ├── llama.py（149KB）       Llama 全家 + get_peft_model:2833
+│   ├── mistral.py              含 patch_mistral_nemo_attention:416
+│   ├── qwen2.py / qwen3.py / qwen3_moe.py
+│   ├── gemma.py / gemma2.py
+│   ├── granite.py:135          含 Granite-VL
+│   ├── cohere.py / falcon_h1.py
+│   ├── vision.py（73KB）       FastVisionModel + get_peft_model:1340
+│   ├── rl.py（98KB）           GRPO/DPO/ORPO/KTO patch
+│   ├── sentence_transformer.py（98KB）  embedding 模型
+│   ├── _utils.py（128KB）       patch_fast_lora:2544、patch_llama_rope_scaling:2060
+│   └── mapper.py / dpo.py
+│
+├── kernels/                   ★ Triton 实现
+│   ├── fast_lora.py             apply_lora_mlp_swiglu:235 / apply_lora_qkv:535
+│   ├── rope_embedding.py        Fast_RoPE_Embedding:185
+│   ├── rms_layernorm.py         Fast_RMS_Layernorm:162
+│   ├── cross_entropy_loss.py    chunked CE
+│   ├── swiglu.py / geglu.py / layernorm.py
+│   ├── flex_attention.py        PyTorch 2.6+
+│   ├── fp8.py                    ★ 2026 新
+│   └── moe/                      MoE 专用
+│
+├── dataprep/                  RawTextDataLoader / TextPreprocessor
+├── registry/                  model 元数据
+├── optimizers/                Q-GaLore
+└── utils/                      packing / 注意力 dispatch
+</code></pre>
+
+<h2 class="section"><span class="secnum">13.14</span>unsloth_zoo 依赖（外置库）</h2>
+
+<table>
+  <thead><tr><th style="width:300px">模块</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>unsloth_zoo.mlx.trainer</code></td>            <td>Apple Silicon MLX 后端（<code>FastMLXModel</code>）</td></tr>
+    <tr><td><code>unsloth_zoo.peft_utils</code></td>             <td>PEFT regex 匹配、量化跳过列表</td></tr>
+    <tr><td><code>unsloth_zoo.hf_utils</code></td>               <td>HF 加载工具</td></tr>
+    <tr><td><code>unsloth_zoo.training_utils</code></td>         <td>UnslothVisionDataCollator</td></tr>
+    <tr><td><code>unsloth_zoo.rl_environments</code></td>        <td>GRPO 自带环境</td></tr>
+    <tr><td><code>unsloth_zoo.tiled_mlp</code></td>              <td>patched MLP（FFN 中间维 fuse）</td></tr>
+  </tbody>
+</table>
+
+<p>不能少：<code>_gpu_init.py:92</code> 硬卡 <code>unsloth_zoo &gt;= 2026.5.2</code>。</p>
+
+<h2 class="section"><span class="secnum">13.15</span>延伸阅读</h2>
+
+<table>
+  <thead><tr><th>资源</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><a href="https://github.com/unslothai/unsloth">GitHub unslothai/unsloth</a></td>     <td>主仓库</td></tr>
+    <tr><td><a href="https://unsloth.ai/docs">unsloth.ai/docs</a></td>                            <td>官方文档（最新最全）</td></tr>
+    <tr><td><a href="https://discord.gg/unsloth">Discord</a></td>                                 <td>社区支持非常活跃</td></tr>
+    <tr><td><a href="https://reddit.com/r/unsloth">r/unsloth</a></td>                              <td>Reddit 社区</td></tr>
+    <tr><td><a href="https://triton-lang.org/main/getting-started/tutorials/index.html">Triton 官方 tutorial</a></td><td>学 Triton</td></tr>
+    <tr><td><a href="../15-peft/index.html">本目录 PEFT 那本书</a></td>                            <td>对比 LoRA 标准实现</td></tr>
+    <tr><td><a href="../07-llama-factory/ch10.html">LLaMA-Factory ch10</a></td>                    <td>看上层框架怎么集成 Unsloth</td></tr>
+    <tr><td><a href="../12-trl/index.html">TRL 那本书</a></td>                                     <td>TRL 是 Unsloth 配套的训练框架</td></tr>
+  </tbody>
+</table>
+
+<div class="callout tip">
+  <span class="label">恭喜</span>
+  到这里你已经读完了 Unsloth 中文 tutorial 的全部 13 章。
+  这本书在 commit <code>1cf145c070ea</code> 上是精确的，对应 Unsloth v2026 系列。
+  这套框架每月都有更新（新模型支持、新 kernel、新算法），关注 GitHub Releases 跟进。
+</div>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch12.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">模型导出与 GGUF</div>
+  </a>
+  <a class="next" href="index.html">
+    <div class="direction">返回目录</div>
+    <div class="title">本书目录</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

@@ -1,0 +1,424 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 13 章 · 源码导读 · OpenRLHF</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'neutral',themeVariables:{fontFamily:'-apple-system,sans-serif',primaryColor:'#fbfaf6',primaryTextColor:'#2a2723',primaryBorderColor:'#8b1538',lineColor:'#4d4a44',background:'#fbfaf6'}});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">OpenRLHF</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：单机 PPO demo</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：四个角色</a></li>
+      <li><a data-num="05" href="ch05.html">Ray 在 OpenRLHF 里做什么</a></li>
+      <li><a data-num="06" href="ch06.html">vLLM rollout 采样后端</a></li>
+      <li><a data-num="07" href="ch07.html">DeepSpeed 训练后端</a></li>
+      <li><a data-num="08" href="ch08.html">三种部署模式</a></li>
+      <li><a data-num="09" href="ch09.html">算法：PPO / GRPO / RLOO / REINFORCE++</a></li>
+      <li><a data-num="10" href="ch10.html">自定义 Reward 与数据</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与排查</a></li>
+      <li><a data-num="12" href="ch12.html">案例：70B PPO 全流程</a></li>
+      <li class="current"><a data-num="13" href="ch13.html">源码导读</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">OpenRLHF</a>
+  <span class="sep">›</span>
+  第 13 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 13</div>
+  <h1>源码导读：Trainer / Strategy / Engine 三层抽象</h1>
+  <div class="meta">
+    <span>📌 commit <code>6c6056daa522</code></span>
+    <span>10 个文件读懂整套架构</span>
+  </div>
+</div>
+
+<p class="lead">
+  本章给你一张<strong>"哪个文件做什么"的源码地图</strong>，把 OpenRLHF 的整套架构剥开。
+  目标是让你在<strong>给 OpenRLHF 提 PR 时知道改哪里</strong>。
+</p>
+
+<h2 class="section"><span class="secnum">13.1</span>顶层目录地图</h2>
+
+<pre><code>OpenRLHF/
+├── openrlhf/                       ★ 主代码
+│   ├── cli/                        命令行入口（5 个）
+│   │   ├── train_sft.py            SFT 训练
+│   │   ├── train_rm.py             Reward Model 训练
+│   │   ├── train_dpo.py            DPO / IPO / SimPO 等
+│   │   ├── train_ppo_ray.py        ★ PPO / GRPO / RLOO 等 RL 训练
+│   │   ├── serve_rm.py             把 RM 起成 HTTP service
+│   │   └── lora_combiner.py        merge LoRA 权重
+│   ├── trainer/                    训练逻辑
+│   │   ├── sft_trainer.py          SFT loop
+│   │   ├── rm_trainer.py           RM loop
+│   │   ├── dpo_trainer.py          DPO loop
+│   │   ├── ppo_trainer.py          ★ PPO loop（单进程版，被 RayActor 调用）
+│   │   ├── ppo_trainer_async.py    异步版本（multi-turn agent 用）
+│   │   ├── ppo_utils/              experience / KL / replay buffer 等
+│   │   └── ray/                    ★ Ray actor 封装
+│   │       ├── launcher.py         RayActorGroup / BaseDistributedActor
+│   │       ├── ppo_actor.py        actor 端 Ray actor 实现
+│   │       ├── ppo_critic.py       critic 端 Ray actor 实现
+│   │       ├── vllm_engine.py      ★ vLLM rollout 的 Ray actor
+│   │       └── vllm_worker_wrap.py vLLM worker 内部 patch
+│   ├── models/                      模型实现
+│   │   ├── actor.py                Actor 类（包 HF 模型）
+│   │   ├── model.py                get_llm_for_sequence_regression（RM / Critic 用）
+│   │   ├── loss.py                  ★ PolicyLoss / ValueLoss / DPOLoss
+│   │   ├── ring_attn_utils.py       Ring Attention 实现
+│   │   └── utils.py
+│   ├── datasets/                    数据加载
+│   │   ├── prompts_dataset.py       PPO 用的 prompt dataset
+│   │   ├── reward_dataset.py        RM 训练用的 preference dataset
+│   │   ├── sft_dataset.py           SFT 用
+│   │   └── utils.py
+│   └── utils/                       工具
+│       ├── deepspeed/               DeepspeedStrategy + offload
+│       ├── distributed_util.py      stateless NCCL group
+│       ├── logging_utils.py
+│       └── ...
+├── examples/
+│   ├── scripts/                     20+ 个生产级启动脚本
+│   └── python/                      自定义 reward / agent 范例
+├── tests/                            单元测试
+├── docs/
+├── dockerfile
+├── requirements.txt
+├── pyproject.toml
+└── setup.py</code></pre>
+
+<h2 class="section"><span class="secnum">13.2</span>五条主线代码</h2>
+
+<table>
+  <thead><tr><th style="width:200px">主线</th><th>核心文件</th></tr></thead>
+  <tbody>
+    <tr><td><strong>入口 + 参数解析</strong></td>      <td><code>cli/train_ppo_ray.py</code></td></tr>
+    <tr><td><strong>Ray 编排</strong></td>             <td><code>trainer/ray/launcher.py</code></td></tr>
+    <tr><td><strong>主循环</strong></td>                <td><code>trainer/ppo_utils/experience_maker.py</code></td></tr>
+    <tr><td><strong>PPO 训练 step</strong></td>         <td><code>trainer/ray/ppo_actor.py</code> + <code>trainer/ppo_trainer.py</code></td></tr>
+    <tr><td><strong>vLLM 集成</strong></td>             <td><code>trainer/ray/vllm_engine.py</code></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.3</span>从命令行到训练循环的调用栈</h2>
+
+<div class="mermaid">
+flowchart TB
+  CLI["bash train_ppo_ray_hybrid_engine.sh"]
+  CLI --> Py["python -m openrlhf.cli.train_ppo_ray &lt;一长串 --args&gt;"]
+  Py --> Main["train_ppo_ray.py · train(args)"]
+  Main --> Init["ray.init()<br/>初始化 Ray 集群"]
+  Main --> Groups["创建 4 个 RayActorGroup<br/>(actor / ref / critic / reward)<br/>+ 若干 vLLMEngine"]
+  Groups --> EM["新建 RemoteExperienceMaker<br/>(experience_maker.py)"]
+  Main --> Loop["for episode / for step:"]
+  Loop --> ME["experience = EM.make_experience(prompts)"]
+  ME --> R1["actor → vllm 同步权重"]
+  ME --> R2["vllm.generate() → responses"]
+  ME --> R3["ref/reward/critic 并行 forward"]
+  ME --> R4["KL / advantage 计算 (kl_controller.py)"]
+  Loop --> Train["actor_group.training_step(experience)<br/>critic_group.training_step(experience)"]
+  Train --> PA["ppo_actor.py · DeepspeedPPOActor.training_step()"]
+  PA --> PT["ppo_trainer.py · PolicyLoss + backward"]
+</div>
+
+<h2 class="section"><span class="secnum">13.4</span>cli/train_ppo_ray.py：入口</h2>
+
+<p>这是<strong>所有 RL 训练命令的真正入口</strong>。它做几件事：</p>
+
+<ol>
+  <li>解析数百个 <code>--xxx</code> flag；</li>
+  <li>初始化 Ray；</li>
+  <li>按用户配置创建 RayActorGroup（一个 group 对应一个角色）；</li>
+  <li>创建 vLLM engines；</li>
+  <li>调 <code>trainer.fit()</code> 开始主循环。</li>
+</ol>
+
+<pre><code># 简化版
+def train(args):
+    ray.init()
+
+    # 按 args 起 4 个角色（按 colocate 配置决定是否合并 PG）
+    actor_group  = RayActorGroup(args.actor.num_nodes, args.actor.num_gpus_per_node, PPOActor)
+    ref_group    = RayActorGroup(args.ref.num_nodes, args.ref.num_gpus_per_node, ReferenceActor)
+    critic_group = RayActorGroup(args.critic.num_nodes, args.critic.num_gpus_per_node, CriticActor)
+    reward_group = RayActorGroup(args.reward.num_nodes, args.reward.num_gpus_per_node, RewardActor)
+
+    # 起 vLLM
+    vllm_engines = [LLMRayActor.remote(...) for _ in range(args.vllm.num_engines)]
+
+    # 初始化模型（每个 group 各自加载）
+    refs = []
+    refs.extend(actor_group.async_init_model_from_pretrained(args))
+    refs.extend(ref_group.async_init_model_from_pretrained(args))
+    refs.extend(critic_group.async_init_model_from_pretrained(args))
+    refs.extend(reward_group.async_init_model_from_pretrained(args))
+    ray.get(refs)
+
+    # 建 actor ↔ vllm 的 NCCL group
+    setup_weight_sync(actor_group, vllm_engines)
+
+    # 跑主循环
+    experience_maker = RemoteExperienceMaker(actor_group, critic_group, reward_group, ref_group, ...)
+    for episode in range(args.train.num_episodes):
+        for step in range(args.train.steps_per_episode):
+            experience = experience_maker.make_experience(prompts)
+            actor_group.async_run_method("training_step", experience)
+            critic_group.async_run_method("training_step", experience)
+            if step % args.ckpt.save_steps == 0:
+                save_checkpoint(...)</code></pre>
+
+<h2 class="section"><span class="secnum">13.5</span>trainer/ray/launcher.py：RayActorGroup 实现</h2>
+
+<table>
+  <thead><tr><th>类</th><th>角色</th></tr></thead>
+  <tbody>
+    <tr><td><code>BaseDistributedActor</code></td>     <td>所有 Ray actor 的基类，把 PyTorch distributed 信息塞进环境变量</td></tr>
+    <tr><td><code>RayActorGroup</code></td>            <td>N 个 actor 的包装，create placement group + 起 N 个 Ray actor</td></tr>
+  </tbody>
+</table>
+
+<p>读这个文件能理解"角色 → placement_group → N 个 Ray actor"是怎么落地的。</p>
+
+<h2 class="section"><span class="secnum">13.6</span>trainer/ray/ppo_actor.py：训练 actor 主逻辑</h2>
+
+<p>这是 OpenRLHF 中<strong>最重要的一个文件</strong>。每个 RayActorGroup 里的 actor 都是这个类的实例。它的关键方法：</p>
+
+<table>
+  <thead><tr><th>方法</th><th>做什么</th></tr></thead>
+  <tbody>
+    <tr><td><code>init_model_from_pretrained()</code></td>          <td>加载 HF 模型 + DeepSpeed engine 初始化</td></tr>
+    <tr><td><code>training_step(experience)</code></td>             <td>PPO 一步训练（forward + loss + backward + step）</td></tr>
+    <tr><td><code>forward(sequences)</code></td>                     <td>算 log_prob（ref / actor 都用这个）</td></tr>
+    <tr><td><code>broadcast_to_vllm()</code></td>                     <td>把当前权重 broadcast 到 vLLM</td></tr>
+    <tr><td><code>save_checkpoint()</code></td>                       <td>分布式 save</td></tr>
+    <tr><td><code>offload_states() / reload_states()</code></td>      <td>colocate 时的 sleep 接口</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.7</span>trainer/ppo_utils/experience_maker.py：主循环</h2>
+
+<p>这里是<strong>"actor / ref / reward / critic 协同"</strong>真正发生的地方。<code>RemoteExperienceMaker.make_experience()</code> 大致：</p>
+
+<pre><code>def make_experience(self, prompts):
+    # 1. actor 权重同步到 vllm
+    self.actor_model_group.async_run_method("broadcast_to_vllm")
+
+    # 2. vllm rollout
+    sequences = []
+    for engine in self.vllm_engines:
+        result = engine.generate.remote(prompts)
+        sequences.append(ray.get(result))
+    sequences = concat(sequences)
+
+    # 3. 并行调 ref / reward / critic
+    ref_logp_ref = self.initial_model_group.async_run_method("forward", sequences)
+    reward_ref   = self.reward_model_group.async_run_method("forward", sequences)
+    value_ref    = self.critic_model_group.async_run_method("forward", sequences)
+    actor_logp_ref = self.actor_model_group.async_run_method("forward", sequences)
+
+    # 4. 等所有结果
+    ref_logp, reward, value, actor_logp = ray.get([ref_logp_ref, reward_ref, value_ref, actor_logp_ref])
+
+    # 5. 算 advantage + KL
+    advantages, returns = compute_advantages(
+        rewards, values, ref_logp, actor_logp,
+        gamma=self.gamma, lam=self.lam,
+        adv_estimator=self.adv_estimator,
+    )
+
+    return Experience(sequences, ref_logp, actor_logp, reward, value, advantages, returns)</code></pre>
+
+<h2 class="section"><span class="secnum">13.8</span>trainer/ray/vllm_engine.py：vLLM 集成</h2>
+
+<table>
+  <thead><tr><th>类 / 方法</th><th>作用</th></tr></thead>
+  <tbody>
+    <tr><td><code>LLMRayActor</code></td>                          <td>vLLM engine 的 Ray Actor 包装</td></tr>
+    <tr><td><code>LLMRayActor.generate()</code></td>                <td>调 vllm.LLM.generate</td></tr>
+    <tr><td><code>LLMRayActor.init_weight_update_group()</code></td><td>建 actor ↔ vllm 的 NCCL group</td></tr>
+    <tr><td><code>LLMRayActor.update_weight()</code></td>           <td>接收 actor 广播过来的权重</td></tr>
+    <tr><td><code>LLMRayActor.sleep() / wake_up()</code></td>       <td>sleep mode</td></tr>
+  </tbody>
+</table>
+
+<p><code>vllm_worker_wrap.py</code> 是注入到 vLLM 内部 worker 的 patch，让它能接收 NCCL broadcast 的权重。</p>
+
+<h2 class="section"><span class="secnum">13.9</span>models/loss.py：所有 loss 函数</h2>
+
+<table>
+  <thead><tr><th>类</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>PolicyLoss</code></td>     <td>PPO clipped objective</td></tr>
+    <tr><td><code>ValueLoss</code></td>      <td>critic value regression loss</td></tr>
+    <tr><td><code>DPOLoss</code></td>        <td>DPO + IPO + SimPO 系</td></tr>
+    <tr><td><code>SwitchBalancingLoss</code></td><td>MoE 负载均衡（MoE 训练用）</td></tr>
+  </tbody>
+</table>
+
+<p>新增算法（比如 GSPO / ORPO）从这里开始，加一个新的 loss class + 在 dispatch 处加 case。</p>
+
+<h2 class="section"><span class="secnum">13.10</span>models/actor.py：模型抽象</h2>
+
+<p>OpenRLHF 的 <code>Actor</code> 类是 HuggingFace 模型的一层封装：</p>
+
+<ul>
+  <li>构造时按 <code>--actor.model_name_or_path</code> 加载 HF 模型；</li>
+  <li><code>forward(input_ids, attention_mask) -&gt; (logits, logp)</code> 是核心方法；</li>
+  <li>支持 packing samples + position_ids 跨样本边界处理；</li>
+  <li>支持 ring_attn / flash_attn / fused kernel。</li>
+</ul>
+
+<p>Reference 和 Actor 用<strong>同一个类</strong>，区别只是 reference 全程 <code>requires_grad=False</code>。</p>
+
+<h2 class="section"><span class="secnum">13.11</span>utils/deepspeed/：训练后端</h2>
+
+<table>
+  <thead><tr><th>文件</th><th>角色</th></tr></thead>
+  <tbody>
+    <tr><td><code>DeepspeedStrategy</code></td>                <td>统一的训练策略入口</td></tr>
+    <tr><td><code>deepspeed_utils.py</code></td>               <td>offload / reload states 等工具</td></tr>
+    <tr><td><code>deepspeed_config.py</code></td>              <td>动态生成 ds_config（从 --ds.* flag）</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.12</span>阅读路线总结</h2>
+
+<ol>
+  <li><strong>跑通 ch03 单机 demo</strong>：建立感觉；</li>
+  <li>读 <code>cli/train_ppo_ray.py</code>：理解入口；</li>
+  <li>读 <code>trainer/ray/launcher.py</code>：理解 RayActorGroup；</li>
+  <li>读 <code>trainer/ppo_utils/experience_maker.py · make_experience()</code>：理解主循环；</li>
+  <li>读 <code>trainer/ray/ppo_actor.py · training_step()</code>：理解训练实现；</li>
+  <li>读 <code>trainer/ray/vllm_engine.py</code>：理解 vLLM 集成；</li>
+  <li>读 <code>models/loss.py</code>：理解 PPO loss 实现；</li>
+  <li>看 <code>trainer/ppo_utils/kl_controller.py</code>：理解自适应 KL；</li>
+  <li>动手提一个 PR（哪怕修文档）。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">13.13</span>2025–2026 新增子模块速查</h2>
+
+<p>13.1 给的目录树偏简化。下面是基线 commit 上有但容易忽略的新增子模块：</p>
+
+<table>
+  <thead><tr><th style="width:300px">文件 / 目录</th><th>关键符号 (file:line)</th><th>对应章节</th></tr></thead>
+  <tbody>
+    <tr><td><code>openrlhf/trainer/ppo_trainer_async.py</code></td>           <td>异步 PPO 主循环（与 ppo_trainer.py 镜像但 generate / train 并行）</td><td>ch08.5 / ch11.9</td></tr>
+    <tr><td><code>openrlhf/utils/agent.py</code></td>                          <td><code>AgentExecutorBase:31 / AgentInstanceBase / MultiTurnAgentExecutor</code></td><td>ch10.13</td></tr>
+    <tr><td><code>openrlhf/utils/vlm_utils.py</code></td>                      <td>VLM 图像加载、processor、像素张量</td><td>ch10.14</td></tr>
+    <tr><td><code>openrlhf/utils/distributed_util.py</code></td>               <td><code>stateless_init_process_group()</code> 给 vLLM weight sync 用</td><td>ch06.11</td></tr>
+    <tr><td><code>openrlhf/utils/seqlen_balancing.py</code></td>               <td>序列长度均衡（动态 batch 配套）</td><td>ch11.11</td></tr>
+    <tr><td><code>openrlhf/utils/loss_utils.py</code></td>                      <td><code>get_loss_batch_info()</code> 动态 batch 时 token 数统计</td><td>ch11.11</td></tr>
+    <tr><td><code>openrlhf/models/ring_attn_utils.py</code></td>                <td><code>patch_transformers_for_ring_flash_attn:9</code> + <code>reset_ring_attn_position_ids:32</code></td><td>ch07.13 / ch11.12</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.14</span>7 个 loss 类的完整对照</h2>
+
+<p>ch13.9 提了 4 个核心 loss。<code>openrlhf/models/loss.py</code> 实际共有 7 个 loss 类：</p>
+
+<table>
+  <thead><tr><th style="width:200px">类</th><th>用途</th><th>核心公式 / 特征</th></tr></thead>
+  <tbody>
+    <tr><td><code>GPTLMLoss</code></td>                  <td>预训练 / SFT 因果 LM</td>          <td><code>CrossEntropyLoss(logits, labels)</code>，含 Ring Attention 兼容</td></tr>
+    <tr><td><code>SFTLoss</code></td>                    <td>SFT 微调（支持 packing）</td>      <td><code>-per_token_logps</code>，token / sequence 级聚合</td></tr>
+    <tr><td><code>PolicyLoss</code></td>                 <td>PPO actor loss</td>                <td><code>min(ratio·adv, clamp(ratio)·adv)</code>，支持 PPO / GSPO / DualClip + vLLM IS 矫正</td></tr>
+    <tr><td><code>ValueLoss</code></td>                  <td>PPO critic loss</td>                <td><code>0.5·(values - returns)²</code>，可选 value clip</td></tr>
+    <tr><td><code>PairWiseLoss</code></td>               <td>Reward Model</td>                   <td><code>-logsigmoid(chosen - rejected - margin)</code>，Bradley-Terry</td></tr>
+    <tr><td><code>LogExpLoss</code></td>                  <td>RM 变种</td>                        <td><code>log(1 + exp(rejected - chosen))</code>（arXiv:2204.05862）</td></tr>
+    <tr><td><code>DPOLoss</code></td>                    <td>DPO / IPO</td>                      <td><code>beta · (pi_logratios - ref_logratios)</code>，label_smoothing + IPO 变体</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.15</span>建议阅读升级版（7 天路线）</h2>
+
+<table>
+  <thead><tr><th style="width:60px">天</th><th>目标</th><th>主要文件</th></tr></thead>
+  <tbody>
+    <tr><td>D1</td><td>跑通 ch03 最小 PPO demo</td>                <td><code>train_ppo_ray_hybrid_engine.sh</code></td></tr>
+    <tr><td>D2</td><td>读 controller 入口</td>                      <td><code>cli/train_ppo_ray.py</code> + 9 大 args group 拆解</td></tr>
+    <tr><td>D3</td><td>读 Ray 抽象</td>                              <td><code>trainer/ray/launcher.py:202 RayActorGroup</code> + duplicate_actors</td></tr>
+    <tr><td>D4</td><td>读主循环</td>                                <td><code>trainer/ppo_utils/experience_maker.py:make_experience()</code></td></tr>
+    <tr><td>D5</td><td>读训练 step</td>                             <td><code>trainer/ray/ppo_actor.py:training_step()</code> + <code>trainer/ppo_trainer.py</code></td></tr>
+    <tr><td>D6</td><td>读 vLLM 集成</td>                            <td><code>trainer/ray/vllm_engine.py</code> + <code>vllm_worker_wrap.py</code> 注入</td></tr>
+    <tr><td>D7</td><td>读算法 + agent</td>                          <td><code>models/loss.py</code> + <code>utils/agent.py</code> + ring_attn_utils</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.16</span>想给 OpenRLHF 提 PR？从这里入手</h2>
+
+<table>
+  <thead><tr><th>改动类型</th><th>对应文件</th></tr></thead>
+  <tbody>
+    <tr><td>新 advantage estimator</td>          <td><code>trainer/ppo_utils/experience_maker.py</code> 加 case</td></tr>
+    <tr><td>新 loss 函数</td>                    <td><code>models/loss.py</code></td></tr>
+    <tr><td>新 reward 来源类型</td>              <td><code>trainer/ppo_utils/experience_maker.py</code> + <code>cli/train_ppo_ray.py</code></td></tr>
+    <tr><td>新模型架构</td>                       <td><code>models/actor.py</code> + <code>models/model.py</code></td></tr>
+    <tr><td>新数据格式</td>                       <td><code>datasets/prompts_dataset.py</code></td></tr>
+    <tr><td>新采样后端（SGLang / TRT-LLM）</td>   <td>仿照 <code>trainer/ray/vllm_engine.py</code> 写一个</td></tr>
+    <tr><td>新训练后端</td>                       <td><code>utils/deepspeed/</code> 替换或并行加</td></tr>
+    <tr><td>新部署模式</td>                       <td><code>trainer/ray/launcher.py</code> placement group 策略</td></tr>
+    <tr><td>新 CLI flag</td>                      <td><code>cli/train_ppo_ray.py</code> args 注册</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.14</span>延伸阅读</h2>
+
+<table>
+  <thead><tr><th>资源</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td>GitHub <code>OpenRLHF/OpenRLHF</code></td>             <td>主仓库</td></tr>
+    <tr><td><a href="https://openrlhf.readthedocs.io/">openrlhf.readthedocs.io</a></td><td>官方文档</td></tr>
+    <tr><td><a href="https://deepwiki.com/OpenRLHF/OpenRLHF">DeepWiki</a></td><td>AI 生成的代码 wiki</td></tr>
+    <tr><td><a href="https://www.researchgate.net/publication/393414548">Tech Report</a></td><td>系统论文</td></tr>
+    <tr><td><a href="../14-verl/index.html">verl 那本书</a></td>      <td>对比另一种 RLHF 框架设计（HybridFlow）</td></tr>
+    <tr><td><a href="../12-trl/index.html">TRL 那本书</a></td>        <td>对比单机风格 RLHF</td></tr>
+    <tr><td><a href="../02-deepspeed/index.html">DeepSpeed 那本书</a></td><td>OpenRLHF 训练后端的本体</td></tr>
+  </tbody>
+</table>
+
+<div class="callout tip">
+  <span class="label">恭喜</span>
+  到这里你已经读完了 OpenRLHF 中文 tutorial 的全部 13 章。
+  这本书在 commit <code>6c6056daa522</code> 上是精确的，对应 OpenRLHF v0.10.3。
+  这套框架仍在快速演进，关注新增的 VLM RLHF / Multi-Turn Agent / REINFORCE++-baseline 等方向。
+</div>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch12.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">案例：70B PPO 全流程</div>
+  </a>
+  <a class="next" href="index.html">
+    <div class="direction">返回目录</div>
+    <div class="title">本书目录</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

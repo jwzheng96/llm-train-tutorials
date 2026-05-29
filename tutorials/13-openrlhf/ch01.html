@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 1 章 · 项目背景与定位 · OpenRLHF</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({
+  startOnLoad: true,
+  theme: 'neutral',
+  themeVariables: {
+    fontFamily: '-apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", sans-serif',
+    fontSize: '14px',
+    primaryColor: '#fbfaf6',
+    primaryTextColor: '#2a2723',
+    primaryBorderColor: '#8b1538',
+    lineColor: '#4d4a44',
+    secondaryColor: '#f3f1e8',
+    tertiaryColor: '#e9e6d9',
+    background: '#fbfaf6',
+    mainBkg: '#fbfaf6',
+    secondBkg: '#f3f1e8',
+    tertiaryTextColor: '#2a2723',
+    nodeBorder: '#c2bea9',
+    clusterBkg: '#f6f4eb',
+    clusterBorder: '#d6d3c4',
+    titleColor: '#8b1538',
+    edgeLabelBackground: '#fbfaf6',
+    textColor: '#2a2723'
+  },
+  flowchart: { htmlLabels: true, curve: 'basis' }
+});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">OpenRLHF</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li class="current"><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：单机 PPO demo</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：四个角色</a></li>
+      <li><a data-num="05" href="ch05.html">Ray 在 OpenRLHF 里做什么</a></li>
+      <li><a data-num="06" href="ch06.html">vLLM rollout 采样后端</a></li>
+      <li><a data-num="07" href="ch07.html">DeepSpeed 训练后端</a></li>
+      <li><a data-num="08" href="ch08.html">三种部署模式</a></li>
+      <li><a data-num="09" href="ch09.html">算法：PPO / GRPO / RLOO / REINFORCE++</a></li>
+      <li><a data-num="10" href="ch10.html">自定义 Reward 与数据</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与排查</a></li>
+      <li><a data-num="12" href="ch12.html">案例：70B PPO 全流程</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">OpenRLHF</a>
+  <span class="sep">›</span>
+  第 1 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 01</div>
+  <h1>项目背景与定位</h1>
+  <div class="meta"><span>📌 本章基于 OpenRLHF/OpenRLHF · commit 6c6056daa522 （2026-05-26）。</span></div>
+</div>
+
+<h2>1.1 一句话定位</h2>
+<p>OpenRLHF 是开源社区维护的、<strong>主打"千亿模型 PPO/GRPO 工业级 RLHF"的高性能分布式框架</strong>。它的最大特色是把 <strong>Ray（资源调度）+ DeepSpeed（训练后端）+ vLLM（采样推理）</strong> 三件套拼成一个统一架构，让 RLHF 中最慢的 rollout 步骤跑在专门的 vLLM 进程上，达到比"全部用 PyTorch 训练 + sample"快几倍的吞吐。</p>
+
+<h2>1.2 为什么会有 OpenRLHF</h2>
+<p>RLHF 这件事的难处不在算法，而在系统：</p>
+<ul>
+  <li>PPO 每个训练 step 要走 <strong>rollout（生成回复）→ 评估（reward）→ 更新（gradient）</strong> 三阶段；</li>
+  <li>其中 rollout 阶段，<strong>模型在做自回归推理，不是训练</strong>——但传统实现会拿训练框架（HF transformers + DeepSpeed）来跑 <code>generate()</code>，<strong>慢、显存占用还高</strong>；</li>
+  <li>同时 actor / reference / critic / reward 四个模型可能加起来超过一台机器的显存；</li>
+  <li>单机解决不了，必须多机；多机调度需要 Ray。</li>
+</ul>
+
+<p>OpenRLHF 的核心洞察是：<strong>rollout 不要用训练框架做，丢给 vLLM 这种专门的高性能推理引擎；训练用 DeepSpeed ZeRO-3；Ray 负责把这些"长得不一样的进程"编排在一起</strong>。</p>
+
+<div class="mermaid">
+flowchart LR
+  subgraph Ray["Ray Cluster"]
+    Actor["Actor (训练)<br/>DeepSpeed ZeRO-3"]
+    Ref["Reference<br/>(forward only)"]
+    Critic["Critic"]
+    Reward["Reward Model"]
+    Rollout["vLLM Rollout Workers<br/>(异步生成)"]
+  end
+  Rollout -- "采样输出" --> Reward
+  Rollout -- "采样输出" --> Ref
+  Reward -- "scalar reward" --> Actor
+  Ref -- "logp" --> Actor
+  Critic -- "value" --> Actor
+  Actor -. "权重同步" .-> Rollout
+</div>
+
+<p>这种设计带来 2-10× 的端到端 RLHF 速度提升，<strong>这正是它在工业界被快速采纳的核心原因</strong>。</p>
+
+<h2>1.3 它和 TRL / verl 的对比</h2>
+
+<table>
+  <thead><tr><th style="width:120px">维度</th><th>OpenRLHF</th><th>TRL</th><th>verl</th></tr></thead>
+  <tbody>
+    <tr><td>主战场</td>     <td>千亿模型 PPO/GRPO</td>     <td>算法覆盖最广</td>           <td>千亿模型 PPO/GRPO</td></tr>
+    <tr><td>调度</td>       <td>Ray</td>                   <td>accelerate</td>             <td>Ray + 自家 HybridFlow</td></tr>
+    <tr><td>Rollout</td>    <td>vLLM</td>                  <td>transformers generate</td>  <td>vLLM / SGLang</td></tr>
+    <tr><td>训练后端</td>   <td>DeepSpeed</td>             <td>accelerate</td>             <td>FSDP / Megatron</td></tr>
+    <tr><td>入门难度</td>   <td>中-高</td>                 <td>低</td>                     <td>高</td></tr>
+    <tr><td>配置</td>       <td>argparse + bash 脚本</td>  <td>Python API</td>             <td>YAML + Hydra</td></tr>
+  </tbody>
+</table>
+
+<h2>1.4 设计哲学：异构架构 + 模块化</h2>
+<ul>
+  <li><strong>Ray 是骨架</strong>：每个 actor / critic / reward / rollout 进程都是一个 Ray Actor；</li>
+  <li><strong>bash 启动脚本即配置</strong>：仓库里大量 <code>examples/scripts/train_ppo_llama_ray.sh</code> 这样的脚本；</li>
+  <li><strong>算法实现紧贴论文</strong>：PPO、GRPO、RLOO、REINFORCE++ 各有清晰的 <code>*Trainer</code> 类；</li>
+  <li><strong>Strategy 抽象</strong>：训练后端被抽象成 <code>Strategy</code>（默认是 <code>DeepspeedStrategy</code>），未来可以替换成 FSDP / Megatron。</li>
+</ul>
+
+<p>代价：<strong>Ray + DeepSpeed + vLLM 任何一个出问题都会 cascade</strong>，调试比 TRL 难；<strong>最低硬件门槛较高</strong>——至少需要 8 卡 A100/H100 才合适。</p>
+
+<h2>1.5 它适合用来做什么、不适合做什么</h2>
+
+<table>
+  <thead><tr><th style="width:90px">判断</th><th>典型场景</th></tr></thead>
+  <tbody>
+    <tr><td><strong>✅ 适合</strong></td><td>7B-70B 甚至更大模型的 PPO / GRPO 工业级 RLHF</td></tr>
+    <tr><td></td><td>多机多卡环境，有 Ray 集群运维能力</td></tr>
+    <tr><td></td><td>想用 vLLM 加速 RLHF 的 rollout 阶段</td></tr>
+    <tr><td></td><td>做"reward 函数自定义"的研究</td></tr>
+    <tr><td><strong>❌ 不适合</strong></td><td>单机单卡 / 几张消费级卡</td></tr>
+    <tr><td></td><td>想做 DPO 等 offline 对齐（用 TRL 就够）</td></tr>
+    <tr><td></td><td>想要 GUI / 极简 YAML 配置</td></tr>
+  </tbody>
+</table>
+
+<h2>1.6 本书将怎么带你走完这趟旅程</h2>
+<ul>
+  <li><strong>第 2-3 章</strong>装好 Ray + DeepSpeed + vLLM，跑通单机 PPO；</li>
+  <li><strong>第 4 章</strong>讲透 RLHF 里 Actor / Critic / Reference / Reward 四种模型的角色；</li>
+  <li><strong>第 5-7 章</strong>Ray、vLLM、DeepSpeed 三者在 OpenRLHF 中扮演的角色与配置；</li>
+  <li><strong>第 8 章</strong>三种典型部署模式的选择与权衡；</li>
+  <li><strong>第 9 章</strong>算法对比：PPO / GRPO / RLOO / REINFORCE++；</li>
+  <li><strong>第 10 章</strong>怎么自定义 reward；</li>
+  <li><strong>第 11-12 章</strong>踩坑 + 70B 完整 PPO 案例；</li>
+  <li><strong>第 13 章</strong>源码导读，重点是 Trainer / Strategy / Engine 三层抽象。</li>
+</ul>
+
+<h2>1.7 OpenRLHF 在 2025–2026 的关键节点</h2>
+
+<p>仓库 README 顶上的 "Latest News" 透露了 OpenRLHF 这两年的发展主线：<strong>从 PPO 工具升级为"千亿 RL + 多模态 + 多轮 agent" 的完整栈</strong>。下表按时间倒序整理本书基线 commit <code>6c6056daa522</code> 当时已合入 main 的关键节点：</p>
+
+<table>
+  <thead><tr><th style="width:130px">时间</th><th style="width:220px">特性 / 事件</th><th>说明</th><th style="width:140px">本书章节</th></tr></thead>
+  <tbody>
+    <tr><td>2026-04</td><td><strong>VLM 多轮 RL</strong></td>                       <td>支持图像反馈的多步交互（截图等）；<code>vlm_multiturn_agent.py</code></td><td>ch10.7</td></tr>
+    <tr><td>2026-04</td><td><strong>VLM RLHF（Qwen3.5 等）</strong></td>             <td>端到端 VLM PPO/GRPO；<code>train_vlm_math_hybrid_engine.sh</code></td><td>ch04.7 / ch10.7</td></tr>
+    <tr><td>2026-02</td><td><strong>ProRL V2</strong> 1.5B 推理 SOTA</td>            <td>基于 REINFORCE++-baseline；<code>train_prorlv2_math_hybrid_engine.sh</code></td><td>ch09.8 / ch12.7</td></tr>
+    <tr><td>2025-10</td><td><strong>ScaleRL</strong> 大规模验证</td>                 <td>万卡规模复现 REINFORCE++ 有效性</td><td>ch09.7</td></tr>
+    <tr><td>2025-05</td><td><strong>异步 RL</strong>（async_enable）</td>            <td>generate 与 train 并行；<code>ppo_trainer_async.py</code></td><td>ch08.5 / ch11.6</td></tr>
+    <tr><td>2025-04</td><td>vLLM 最佳实践 blog</td>                                 <td>colocate / sleep mode / NCCL IPC 三个优化的总结</td><td>ch06.7</td></tr>
+    <tr><td>2025-Q1</td><td><strong>Ring Attention 集成</strong></td>                <td>序列并行 <code>--ds.ring_attn_size</code>，支持长 CoT</td><td>ch07.6</td></tr>
+    <tr><td>2024-12</td><td><strong>REINFORCE++ 论文 + 实现</strong></td>            <td>OpenRLHF 团队论文 + 简单高效无 critic 算法</td><td>ch09.4</td></tr>
+    <tr><td>2024-Q4</td><td>GRPO / RLOO / DAPO 集成</td>                              <td>整套 critic-less 算法谱系</td><td>ch09</td></tr>
+    <tr><td>2024-Q2</td><td>Hybrid Engine 模式</td>                                  <td>actor + rollout 共置同卡，省 GPU 资源</td><td>ch08.3</td></tr>
+    <tr><td>2023-08</td><td>OpenRLHF 项目开源</td>                                    <td>第一个开源的 Ray+vLLM+DeepSpeed PPO 框架</td><td>—</td></tr>
+  </tbody>
+</table>
+
+<h2>1.8 跟 verl / TRL 在 2025–2026 的具体差异</h2>
+
+<p>1.3 那张表是"宏观对比"。下面这张是"实际选型时关键差异点"——只有真正写过两个项目才看得出来的几条：</p>
+
+<table>
+  <thead><tr><th style="width:160px">维度</th><th>OpenRLHF</th><th>verl</th><th>TRL</th></tr></thead>
+  <tbody>
+    <tr><td>异构架构哲学</td>            <td>每个角色 = 独立 Ray actor</td>          <td>controller 单进程 + worker 群</td>      <td>单 Trainer 进程</td></tr>
+    <tr><td>vLLM 集成</td>              <td>独立 Ray actor + NCCL IPC 权重同步</td>  <td>Hybrid Engine resharding</td>         <td>colocate / server</td></tr>
+    <tr><td>千亿模型</td>                <td>实战已验证（DeepSeek-V3-671B 等）</td>   <td>实战已验证（Qwen3-235B 等）</td>          <td>偏中小</td></tr>
+    <tr><td>多模态 RL</td>                <td>✅ VLM + 图像反馈多轮 agent</td>          <td>✅ verl-omni 子项目</td>                <td>有限支持</td></tr>
+    <tr><td>异步 pipeline</td>           <td><code>async_enable</code> + partial rollout</td><td>fully_async / one-step off-policy</td>  <td>—</td></tr>
+    <tr><td>配置风格</td>                <td>bash 一长串 <code>--xxx</code></td>      <td>Hydra YAML</td>                         <td>Python 代码 + argparse</td></tr>
+    <tr><td>论文 followup 速度</td>      <td>新算法 1-2 个月内</td>                   <td>新算法 1-2 个月内</td>                   <td>新算法 1-3 周内</td></tr>
+  </tbody>
+</table>
+
+<p>实战经验：</p>
+
+<ul>
+  <li><strong>千亿 RLHF</strong> → OpenRLHF 或 verl，两个都验证过；OpenRLHF 配置直观但要懂 Ray，verl 抽象重但代码更结构化；</li>
+  <li><strong>10B 以内 + 算法实验</strong> → TRL 足够；</li>
+  <li><strong>长 CoT R1 风格</strong> → OpenRLHF 的 ProRL V2 配方是开源 SOTA 参考点。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="index.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">本书目录</div>
+  </a>
+  <span></span>
+</div>
+</main>
+</div>
+</body>
+</html>

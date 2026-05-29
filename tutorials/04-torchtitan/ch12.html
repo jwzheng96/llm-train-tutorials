@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 12 章 · 自定义架构 · TorchTitan</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">TorchTitan</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 Llama-3 8B</a></li>
+    <li><a data-num="04" href="ch04.html">DTensor / DeviceMesh / ParallelStyle</a></li>
+    <li><a data-num="05" href="ch05.html">FSDP2 vs FSDP1</a></li>
+    <li><a data-num="06" href="ch06.html">TP/PP 原生实现</a></li>
+    <li><a data-num="07" href="ch07.html">配置：toml + ArgumentParser</a></li>
+    <li><a data-num="08" href="ch08.html">train.py 拆解</a></li>
+    <li><a data-num="09" href="ch09.html">性能优化</a></li>
+    <li><a data-num="10" href="ch10.html">Checkpoint dcp/HF</a></li>
+    <li><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+    <li class="current"><a data-num="12" href="ch12.html">案例：用 TorchTitan 训自定义架构</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读 + 路线图</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">TorchTitan</a><span class="sep">›</span>第 12 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 12</div>
+  <h1>案例：用 TorchTitan 训自定义架构</h1>
+  <div class="meta"><span>📌 commit <code>af33f76</code></span><span>把一个新模型加进 torchtitan/models/</span></div>
+</div>
+
+<p class="lead">TorchTitan 默认只支持 Llama 3 / DeepSeek-V3 / Mixtral 等几个模型。本章手把手加一个新模型（假设叫 MyArch）。</p>
+
+<h2 class="section"><span class="secnum">12.1</span>需要写哪些文件</h2>
+
+<table>
+  <thead><tr><th>文件</th><th>作用</th></tr></thead>
+  <tbody>
+    <tr><td><code>torchtitan/models/my_arch/model.py</code></td><td>nn.Module 实现</td></tr>
+    <tr><td><code>torchtitan/models/my_arch/args.py</code></td><td>模型 config dataclass</td></tr>
+    <tr><td><code>torchtitan/models/my_arch/parallelize.py</code></td><td>TP / PP / FSDP plan</td></tr>
+    <tr><td><code>torchtitan/models/my_arch/__init__.py</code></td><td>注册 + 暴露 build_model</td></tr>
+    <tr><td><code>train_configs/my_arch.toml</code></td><td>跑配置</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">12.2</span>model.py 骨架</h2>
+
+<pre><code># 标准 PyTorch nn.Module，不要任何分布式
+class MyTransformerBlock(nn.Module):
+    def __init__(self, cfg: MyArchArgs):
+        super().__init__()
+        self.attention = Attention(cfg)
+        self.feed_forward = FeedForward(cfg)
+        self.attention_norm = RMSNorm(cfg.dim)
+        self.ffn_norm = RMSNorm(cfg.dim)
+    def forward(self, x, freqs_cis):
+        h = x + self.attention(self.attention_norm(x), freqs_cis)
+        out = h + self.feed_forward(self.ffn_norm(h))
+        return out
+
+class MyModel(nn.Module):
+    def __init__(self, cfg: MyArchArgs):
+        super().__init__()
+        self.embed = nn.Embedding(cfg.vocab_size, cfg.dim)
+        self.layers = nn.ModuleDict({str(i): MyTransformerBlock(cfg) for i in range(cfg.n_layers)})
+        self.norm = RMSNorm(cfg.dim)
+        self.output = nn.Linear(cfg.dim, cfg.vocab_size, bias=False)
+    def forward(self, ids):
+        h = self.embed(ids)
+        for layer in self.layers.values():
+            h = layer(h, freqs_cis=...)
+        return self.output(self.norm(h))</code></pre>
+
+<p><strong>注意</strong>：写的是普通 PyTorch nn.Module，<strong>不要在这里搞 ParallelLinear</strong>。所有并行在 parallelize.py 注入。</p>
+
+<h2 class="section"><span class="secnum">12.3</span>args.py</h2>
+
+<pre><code>@dataclass
+class MyArchArgs:
+    dim: int = 2048
+    n_layers: int = 16
+    n_heads: int = 16
+    vocab_size: int = 32000
+    max_seq_len: int = 4096
+    ...
+    # 多种 flavor
+    @classmethod
+    def from_flavor(cls, flavor):
+        return {
+            "1B": cls(dim=2048, n_layers=16, n_heads=16),
+            "7B": cls(dim=4096, n_layers=32, n_heads=32),
+        }[flavor]</code></pre>
+
+<h2 class="section"><span class="secnum">12.4</span>parallelize.py</h2>
+
+<pre><code>from torch.distributed.tensor.parallel import (
+    ColwiseParallel, RowwiseParallel, parallelize_module
+)
+from torch.distributed.fsdp import fully_shard
+
+def parallelize_my_arch(model, mesh, parallel_dims, config):
+    # TP
+    if parallel_dims.tp_enabled:
+        tp_mesh = mesh["tp"]
+        for layer in model.layers.values():
+            plan = {
+                "attention.wq": ColwiseParallel(),
+                "attention.wk": ColwiseParallel(),
+                "attention.wv": ColwiseParallel(),
+                "attention.wo": RowwiseParallel(),
+                "feed_forward.w1": ColwiseParallel(),
+                "feed_forward.w2": RowwiseParallel(),
+                "feed_forward.w3": ColwiseParallel(),
+            }
+            parallelize_module(layer, tp_mesh, plan)
+        # embed / output 也要 TP
+        parallelize_module(model.embed, tp_mesh, RowwiseParallel())
+        parallelize_module(model.output, tp_mesh, ColwiseParallel())
+
+    # AC
+    if config.activation_checkpoint.mode != "none":
+        for layer in model.layers.values():
+            apply_ac_to_layer(layer, config.activation_checkpoint)
+
+    # FSDP2
+    if parallel_dims.dp_shard_enabled:
+        dp_mesh = mesh["dp_shard"]
+        for layer in model.layers.values():
+            fully_shard(layer, mesh=dp_mesh)
+        fully_shard(model, mesh=dp_mesh)
+
+    return model</code></pre>
+
+<h2 class="section"><span class="secnum">12.5</span>__init__.py：注册</h2>
+
+<pre><code>from .model import MyModel
+from .args import MyArchArgs
+from .parallelize import parallelize_my_arch
+
+def build_my_model(args: MyArchArgs) -&gt; MyModel:
+    return MyModel(args)
+
+# 在 torchtitan/models/__init__.py 里注册
+from torchtitan.models.my_arch import build_my_model, MyArchArgs, parallelize_my_arch
+
+MODELS_REGISTRY["my_arch"] = {
+    "build_model_fn": build_my_model,
+    "args_cls": MyArchArgs,
+    "parallelize_fn": parallelize_my_arch,
+}</code></pre>
+
+<h2 class="section"><span class="secnum">12.6</span>train_configs/my_arch.toml</h2>
+
+<pre><code>[model]
+name = "my_arch"
+flavor = "7B"
+
+[training]
+batch_size = 1
+seq_len = 4096
+tensor_parallel_degree = 2
+data_parallel_shard_degree = 4
+...</code></pre>
+
+<h2 class="section"><span class="secnum">12.7</span>跑</h2>
+
+<pre><code>torchrun --nproc_per_node=8 torchtitan/train.py \
+    --job.config_file ./train_configs/my_arch.toml</code></pre>
+
+<p>能跑通就 OK。后续可以加新的 flavor、调 TP plan、加 PP 切层。</p>
+
+<h2 class="section"><span class="secnum">12.8</span>注意事项</h2>
+
+<ul>
+  <li>weight 命名要跟 HF 一致（方便 ckpt 转）；</li>
+  <li>用 RMSNorm 不用 LayerNorm（性能差不少）；</li>
+  <li>Attention 用 SDPA（torch 2.5+ 自动选 flash 实现）；</li>
+  <li>layers 用 ModuleDict 而非 ModuleList（FSDP2 prefetch 更友好）。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">12.9</span>这章你需要带走的</h2>
+<ul>
+  <li>加新架构 = 4 个文件 + 1 个 toml；</li>
+  <li>model 写普通 nn.Module，并行在 parallelize 注入；</li>
+  <li>TP plan 关键是 QKV 列切 + O 行切；MLP gate/up 列切 + down 行切；</li>
+  <li>看 <code>torchtitan/models/llama/</code> 是最好的模板。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch11.html"><div class="direction">← 上一章</div><div class="title">调试与常见错误</div></a>
+  <a class="next" href="ch13.html"><div class="direction">下一章 →</div><div class="title">源码导读 + 路线图</div></a>
+</div>
+</main></div></body></html>

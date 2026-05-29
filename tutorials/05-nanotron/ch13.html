@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 13 章 · 5000 行通读路线 · nanotron</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">nanotron</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与最小依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 tiny GPT</a></li>
+    <li><a data-num="04" href="ch04.html">ParallelContext</a></li>
+    <li><a data-num="05" href="ch05.html">TP/PP/DP 实现</a></li>
+    <li><a data-num="06" href="ch06.html">Distributed Optimizer</a></li>
+    <li><a data-num="07" href="ch07.html">配置：dataclass + YAML</a></li>
+    <li><a data-num="08" href="ch08.html">Nanoset 数据流水线</a></li>
+    <li><a data-num="09" href="ch09.html">模型层实现</a></li>
+    <li><a data-num="10" href="ch10.html">训练循环与 checkpoint</a></li>
+    <li><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">nanotron → HF</a></li>
+    <li class="current"><a data-num="13" href="ch13.html">5000 行通读路线</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">nanotron</a><span class="sep">›</span>第 13 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 13</div>
+  <h1>5000 行通读路线</h1>
+  <div class="meta"><span>📌 commit <code>2411b02</code></span><span>读完它你能号称"读过一个完整的预训练框架"</span></div>
+</div>
+
+<p class="lead">本书的最大目标是让你<strong>真正读完一个完整的预训练框架</strong>。nanotron 5000 行刚好做到这件事。本章给一份"按章节倒序的通读清单"。</p>
+
+<h2 class="section"><span class="secnum">13.1</span>三天通读计划</h2>
+
+<table>
+  <thead><tr><th>Day</th><th>文件</th><th>累计行数</th></tr></thead>
+  <tbody>
+    <tr>
+      <td>Day 1<br>（架构）</td>
+      <td>
+        <code>config/config.py</code><br>
+        <code>parallel/context.py</code><br>
+        <code>parallel/parameters.py</code><br>
+        <code>helpers.py</code>
+      </td>
+      <td>~1200 行</td>
+    </tr>
+    <tr>
+      <td>Day 2<br>（分布式核心）</td>
+      <td>
+        <code>parallel/tensor_parallel/nn.py</code><br>
+        <code>parallel/tensor_parallel/functional.py</code><br>
+        <code>parallel/pipeline_parallel/engine.py</code><br>
+        <code>parallel/pipeline_parallel/state.py</code><br>
+        <code>optim/zero.py</code><br>
+        <code>optim/clip_grads.py</code>
+      </td>
+      <td>~1800 行</td>
+    </tr>
+    <tr>
+      <td>Day 3<br>（模型 + 训练）</td>
+      <td>
+        <code>models/llama.py</code><br>
+        <code>trainer.py</code><br>
+        <code>data/dataloader.py</code><br>
+        <code>serialize/main.py</code>
+      </td>
+      <td>~2000 行</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.2</span>每天怎么读</h2>
+
+<ol>
+  <li>当天开始先<strong>读对应本书章节</strong>（4-5 / 5-6 / 9-10）；</li>
+  <li>带着问题打开源码：找本书引用的那些函数；</li>
+  <li>对每个非平凡函数，自己 <strong>用伪代码改写一遍</strong>，验证理解；</li>
+  <li>跑一次 tiny config + 加 print，验证执行顺序符合理解。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">13.3</span>读完后你应该能回答</h2>
+
+<ul>
+  <li>3 维 process group 怎么排？rank 怎么算？</li>
+  <li>TP ColumnLinear / RowLinear 内部各几次通信？什么类型？</li>
+  <li>1F1B pipeline 的 warmup / cool-down 步数公式？</li>
+  <li>ZeRO-1 optimizer step 完后怎么 sync 到其他 rank？</li>
+  <li>梯度累积时 DP all-reduce 在哪一步？</li>
+  <li>QKV / gate+up 为什么 fuse？省了什么？</li>
+  <li>nanotron checkpoint 跨 mesh resume 为什么不行？</li>
+</ul>
+
+<p>能流畅回答这 7 个问题，<strong>你已经理解 90% 的现代预训练框架架构</strong>，去读 Megatron / TorchTitan 都轻松很多。</p>
+
+<h2 class="section"><span class="secnum">13.4</span>项目时间线</h2>
+
+<table>
+  <thead><tr><th>时间</th><th>变更</th></tr></thead>
+  <tbody>
+    <tr><td>2023-12</td><td>HF 开源 nanotron v0.1</td></tr>
+    <tr><td>2024-02</td><td>Llama / GPT 模型</td></tr>
+    <tr><td>2024-05</td><td>FineWeb 训练实战（HF 自家 1.5T token 数据集）</td></tr>
+    <tr><td>2024-09</td><td>SmolLM2 训练用 nanotron</td></tr>
+    <tr><td>2024-12</td><td>FP8 训练实验</td></tr>
+    <tr><td>2025-Q1</td><td>MoE 支持（DeepSeek 风）</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.5</span>对照其他</h2>
+
+<table>
+  <thead><tr><th></th><th>nanotron</th><th>TorchTitan</th><th>Megatron-LM</th></tr></thead>
+  <tbody>
+    <tr><td>代码量</td><td>~5K</td><td>~5K</td><td>~50K</td></tr>
+    <tr><td>分布式抽象</td><td>自家</td><td>DTensor</td><td>自家</td></tr>
+    <tr><td>性能</td><td>★★★</td><td>★★★★</td><td>★★★★★</td></tr>
+    <tr><td>易读</td><td>★★★★★</td><td>★★★★★</td><td>★★</td></tr>
+    <tr><td>跟 HF 生态</td><td>★★★★★</td><td>★★★</td><td>★★★</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.6</span>HF 的训练栈整体观</h2>
+
+<p>HF 自家训练栈是三层：</p>
+
+<ul>
+  <li><strong>nanotron</strong>：预训练；</li>
+  <li><strong>TRL</strong>：对齐（SFT/DPO/GRPO/PPO）；</li>
+  <li><strong>PEFT</strong>：参数高效微调；</li>
+  <li>+ <strong>accelerate</strong>：底层分布式启动；</li>
+  <li>+ <strong>datasets / tokenizers / transformers</strong> 全套。</li>
+</ul>
+
+<p>三者解耦但能配合，HF 路线图非常清晰。</p>
+
+<h2 class="section"><span class="secnum">13.7</span>社区入口</h2>
+<ul>
+  <li>GitHub: <code>https://github.com/huggingface/nanotron</code>（2.7k+ ⭐）</li>
+  <li>HF Discord / forum</li>
+  <li>FineWeb / SmolLM 项目代码（用 nanotron 训）</li>
+  <li>HF 博客的 nanotron 相关 post</li>
+</ul>
+
+<h2 class="section"><span class="secnum">13.8</span>真实源码树（v2026）</h2>
+
+<pre><code>nanotron/
+├── run_train.py:1                ★ CLI 入口：torchrun + --config-file
+│
+└── src/nanotron/
+    ├── trainer.py                 DistributedTrainer
+    ├── helpers.py                 ckpt 恢复 / step 计算工具
+    ├── distributed.py:1-50        torch.distributed 薄封装
+    ├── constants.py / sanity_checks.py
+    │
+    ├── parallel/                  ★ 3D+ 并行
+    │   ├── context.py:12-58       ParallelContext (tp/pp/dp/cp/ep)
+    │   ├── parameters.py          NanotronParameter
+    │   ├── pipeline_parallel/     PipelineEngine + TensorPointer
+    │   ├── tensor_parallel/       TensorParallelLinearColumn / Row
+    │   ├── data_parallel/
+    │   ├── tied_parameters.py
+    │   └── sharded_parameters.py
+    │
+    ├── models/                    ★ 模型实现（每个一文件）
+    │   ├── base.py:1-50            NanotronModel ABC
+    │   ├── llama.py (54KB)         LlamaForTraining / LlamaBlock / Attention
+    │   ├── qwen.py (48KB)          Qwen2ForTraining（含 MoE）
+    │   └── starcoder2.py (72KB)
+    │
+    ├── optim/
+    │   ├── base.py:28              BaseOptimizer ABC
+    │   ├── gradient_accumulator.py:18  FP32 主梯度 + allreduce
+    │   ├── optimizer_from_gradient_accumulator.py  胶水
+    │   ├── zero.py                  ZeRO 实现
+    │   ├── clip_grads.py / named_optimizer.py / inherit_from_other_optimizer.py
+    │
+    ├── config/
+    │   ├── config.py:1-100         主 Config（YAML + dacite）
+    │   ├── models_config.py        每模型 args
+    │   └── parallelism_config.py
+    │
+    ├── fp8/                       ★ FP8 训练（nanotron 的招牌）
+    │   ├── linear.py:24            FP8Linear（继承 nn.Linear）
+    │   ├── tensor.py               动态 amax / scaling
+    │   ├── parameter.py            FP8Parameter
+    │   ├── meta.py                 FP8Meta TypedDict
+    │   ├── kernel.py               fp8_matmul_kernel
+    │   ├── dtypes.py / constants.py
+    │
+    ├── nn/                        ★ 自家算子
+    │   ├── moe.py:26               Router + grouped GEMM
+    │   ├── ring_attention.py       长上下文 ring attn
+    │   ├── flex_attention.py       PyTorch 2.4+ FlexAttn
+    │   ├── llama3_ring_attention.py
+    │   ├── attention.py / layer_norm.py
+    │
+    ├── data/                      dataloader / clm_process / samplers
+    ├── generation/                 推理 / 采样
+    └── scaling/parametrization.py SpectralMup
+</code></pre>
+
+<h2 class="section"><span class="secnum">13.9</span>FP8 训练源码地图</h2>
+
+<table>
+  <thead><tr><th style="width:280px">文件</th><th>关键内容</th></tr></thead>
+  <tbody>
+    <tr><td><code>fp8/linear.py:24</code></td>     <td><code>FP8Linear</code>: 继承 <code>nn.Linear</code>，把 weight / grad 包成 FP8Parameter</td></tr>
+    <tr><td><code>fp8/tensor.py</code></td>        <td><code>update_scaling_factor()</code>: 按 amax 动态调 scale</td></tr>
+    <tr><td><code>fp8/meta.py</code></td>          <td><code>FP8LinearMeta</code>: <code>{input_grad: FP8E4M3, weight_grad: FP8E4M3, output_grad: FP8E5M2}</code></td></tr>
+    <tr><td><code>fp8/kernel.py</code></td>        <td>定制 CUDA kernel（用 TransformerEngine 底层）</td></tr>
+  </tbody>
+</table>
+
+<p>这是<strong>当前所有开源训练框架里 FP8 训练最易读的实现</strong>，只有几百行核心代码。</p>
+
+<h2 class="section"><span class="secnum">13.10</span>HF 转换脚本对照</h2>
+
+<table>
+  <thead><tr><th style="width:300px">脚本</th><th>方向</th></tr></thead>
+  <tbody>
+    <tr><td><code>examples/llama/convert_hf_to_nanotron.py:1-40</code></td>   <td>HF → nanotron（含 head interleave / QKV fuse）</td></tr>
+    <tr><td><code>examples/llama/convert_nanotron_to_hf.py</code></td>        <td>nanotron → HF（safetensors）</td></tr>
+    <tr><td><code>examples/llama/convert_weights.py</code></td>                <td>weight name mapping 表</td></tr>
+    <tr><td><code>examples/mamba/convert_hf_to_nanotron.py</code></td>         <td>Mamba 专用</td></tr>
+    <tr><td><code>examples/inference/qwen_moe/convert.py</code></td>            <td>Qwen2-MoE 专用</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">13.11</span>结语</h2>
+
+<p>
+  nanotron 是 HuggingFace 给社区的"分布式训练教科书"——
+  代码精炼到能在一周内读完，覆盖了 3D 并行 + ZeRO-1 + checkpoint 的所有核心机制。
+  跟着本书走完三天的通读计划，你就完成了大多数人没机会做的事——<strong>真正理解了一个工业级预训练框架是怎么搭起来的</strong>。
+</p>
+
+<p>
+  剩下的进阶之路：
+</p>
+
+<ul>
+  <li>读 TorchTitan：看 PyTorch 新抽象（DTensor / FSDP2）；</li>
+  <li>读 Megatron-Core：看最高性能实现；</li>
+  <li>读 ColossalAI：看更高层 plugin 设计；</li>
+  <li>读 NeMo：看多模态 + 端到端栈；</li>
+  <li>自己改 nanotron，加新模型、新 schedule、新 optimizer。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch12.html"><div class="direction">← 上一章</div><div class="title">nanotron → HF</div></a>
+  <a class="next" href="../../index.html"><div class="direction">回 →</div><div class="title">总目录</div></a>
+</div>
+</main></div></body></html>

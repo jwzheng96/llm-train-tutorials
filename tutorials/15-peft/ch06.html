@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 6 章 · QLoRA 深挖 · PEFT</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">PEFT</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与最小 LoRA 例子</a></li>
+      <li><a data-num="03" href="ch03.html">QLoRA 4bit 最小例子</a></li>
+      <li><a data-num="04" href="ch04.html">三大抽象</a></li>
+      <li><a data-num="05" href="ch05.html">LoRA 深挖</a></li>
+      <li class="current"><a data-num="06" href="ch06.html">QLoRA 深挖</a></li>
+      <li><a data-num="07" href="ch07.html">AdaLoRA / DoRA</a></li>
+      <li><a data-num="08" href="ch08.html">IA³ 与其他低成本方法</a></li>
+      <li><a data-num="09" href="ch09.html">Prompt / Prefix / P-Tuning</a></li>
+      <li><a data-num="10" href="ch10.html">多 adapter 高级用法</a></li>
+      <li><a data-num="11" href="ch11.html">调试与踩坑</a></li>
+      <li><a data-num="12" href="ch12.html">写一个新的 PEFT 方法</a></li>
+      <li><a data-num="13" href="ch13.html">源码走读路线图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">PEFT</a>
+  <span class="sep">›</span>
+  第 6 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 06</div>
+  <h1>QLoRA 深挖：量化集成怎么落地</h1>
+  <div class="meta">
+    <span>📌 commit <code>a106ff4c7061</code></span>
+    <span>bnb / awq / gptq / hqq / torchao 五种量化的 LoRA 兼容层</span>
+  </div>
+</div>
+
+<p class="lead">
+  第 3 章给了能跑通的最小 QLoRA 例子，本章把"为什么 PEFT 能同时支持 5 种量化"讲清楚——
+  关键是 <code>src/peft/tuners/lora/</code> 下针对每种量化方案各写一份 <code>LoraLinear</code> 兼容层。
+</p>
+
+<h2 class="section"><span class="secnum">6.1</span>量化感知 LoRA 的核心问题</h2>
+
+<p>普通 LoRA 在 <code>nn.Linear</code> 上挂 BA：</p>
+
+<p>$$y = W_0 x + (\alpha/r)\, BA x$$</p>
+
+<p>但 base 现在是量化层（<code>bnb.nn.Linear4bit</code>、<code>AwqLinear</code> 等），$W_0$ 存的是 int4/int8 + scale。挂 LoRA 要解决：</p>
+
+<ol>
+  <li>forward 时仍能正确算 $W_0 x$（量化层自家的 kernel 会处理）；</li>
+  <li>LoRA 部分必须用 fp16/bf16（量化值不能反向传梯度）；</li>
+  <li>不能直接 <code>merge_and_unload</code>（merge 后 $W_0 + \Delta W$ 不再是合法量化值）。</li>
+</ol>
+
+<p>PEFT 的解决方案：<strong>对每种量化方案各写一份兼容 <code>LoraLinear</code></strong>，统一接口、不同实现。</p>
+
+<h2 class="section"><span class="secnum">6.2</span>5 种量化兼容层</h2>
+
+<table>
+  <thead><tr><th>量化方案</th><th>文件</th><th>对应 base layer</th></tr></thead>
+  <tbody>
+    <tr><td>bitsandbytes 8bit / 4bit</td>   <td><code>tuners/lora/bnb.py</code></td>      <td><code>Linear8bitLt / Linear4bit</code></td></tr>
+    <tr><td>AWQ</td>                         <td><code>tuners/lora/awq.py</code></td>      <td><code>WQLinear_GEMM</code></td></tr>
+    <tr><td>GPTQ / AutoGPTQ</td>            <td><code>tuners/lora/gptq.py</code></td>     <td><code>QuantLinear</code></td></tr>
+    <tr><td>HQQ</td>                         <td><code>tuners/lora/hqq.py</code></td>      <td><code>HQQLinear</code></td></tr>
+    <tr><td>TorchAO</td>                     <td><code>tuners/lora/torchao.py</code></td>  <td>quantized tensor</td></tr>
+    <tr><td>Intel Neural Compressor</td>     <td><code>tuners/lora/inc.py</code></td>      <td>INC quant module</td></tr>
+    <tr><td>EETQ</td>                         <td><code>tuners/lora/eetq.py</code></td>    <td>EETQ Linear</td></tr>
+  </tbody>
+</table>
+
+<p>每种实现的<strong>骨架几乎相同</strong>，看一眼 bnb 4bit 版（简化）：</p>
+
+<pre><code># src/peft/tuners/lora/bnb.py
+class Linear4bit(torch.nn.Module, LoraLayer):
+    def __init__(self, base_layer, adapter_name, r=0, lora_alpha=1, ...):
+        super().__init__()
+        LoraLayer.__init__(self, base_layer)
+        self.update_layer(adapter_name, r, lora_alpha, ...)
+
+    def forward(self, x):
+        if self.disable_adapters:
+            return self.base_layer(x)
+        result = self.base_layer(x)             # 量化层的 kernel
+        for active_adapter in self.active_adapters:
+            lora_A = self.lora_A[active_adapter]
+            lora_B = self.lora_B[active_adapter]
+            scaling = self.scaling[active_adapter]
+            # LoRA 必须升到 bf16/fp16 算
+            compute_dtype = lora_A.weight.dtype
+            x_in_compute = x.to(compute_dtype)
+            result = result + lora_B(lora_A(x_in_compute)) * scaling
+        return result
+
+    def merge(self, ...):
+        raise NotImplementedError("4bit 不支持 in-place merge")</code></pre>
+
+<h2 class="section"><span class="secnum">6.3</span>prepare_model_for_kbit_training 详解</h2>
+
+<p>看 <code>src/peft/utils/other.py::prepare_model_for_kbit_training</code> 全貌：</p>
+
+<pre><code>def prepare_model_for_kbit_training(model, use_gradient_checkpointing=True,
+                                     gradient_checkpointing_kwargs=None):
+    # 1. 把所有 layernorm 升回 fp32
+    for name, param in model.named_parameters():
+        param.requires_grad = False               # ★ 冻结一切
+        if param.ndim == 1:
+            param.data = param.data.to(torch.float32)   # ★ 升精度
+
+    # 2. embedding 的 input 必须 requires_grad，否则 gradient checkpointing 失效
+    if use_gradient_checkpointing:
+        if hasattr(model, "enable_input_require_grads"):
+            model.enable_input_require_grads()
+        else:
+            def make_inputs_require_grad(module, input, output):
+                output.requires_grad_(True)
+            model.get_input_embeddings().register_forward_hook(make_inputs_require_grad)
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs or {})
+
+    return model</code></pre>
+
+<p>三件事：</p>
+<ol>
+  <li><strong>冻结一切 base 参数</strong>，等 <code>get_peft_model</code> 再 unfreeze LoRA；</li>
+  <li><strong>把 LayerNorm 升回 fp32</strong>，避免 4bit 训练数值爆炸（数值范围小但敏感）；</li>
+  <li>启用 <strong>gradient_checkpointing</strong> 并 hook input embedding 让其有梯度。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">6.4</span>常见 BitsAndBytesConfig 推荐</h2>
+
+<pre><code># 推荐配方（QLoRA 论文同款）
+BitsAndBytesConfig(
+    load_in_4bit=True,
+    bnb_4bit_quant_type="nf4",
+    bnb_4bit_compute_dtype=torch.bfloat16,
+    bnb_4bit_use_double_quant=True,
+)</code></pre>
+
+<table>
+  <thead><tr><th>字段</th><th>取值</th><th>推荐</th></tr></thead>
+  <tbody>
+    <tr><td>quant_type</td>             <td>nf4 / fp4</td>      <td><strong>nf4</strong>（效果更好）</td></tr>
+    <tr><td>compute_dtype</td>          <td>bf16 / fp16</td>    <td><strong>bf16</strong>（数值范围更稳）</td></tr>
+    <tr><td>use_double_quant</td>       <td>True / False</td>   <td><strong>True</strong>（多省 0.4 bit）</td></tr>
+    <tr><td>quant_storage</td>          <td>uint8 / bf16</td>   <td>uint8（默认，更省）</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">6.5</span>LoftQ：让 QLoRA 长跑更稳</h2>
+
+<p>NF4 量化本身有重建误差 $\epsilon = W_0 - Q(W_0)$。LoftQ 的思路：让 LoRA 的初始 $\Delta W$ 等于 $\epsilon$，从一开始就补偿量化误差。</p>
+
+<p>$$BA \;\approx\; \arg\min_{B,A} \lVert W_0 - Q(W_0) - BA \rVert_F^2 \;\;\text{(top-r SVD)}$$</p>
+
+<p>实现：<code>src/peft/utils/loftq_utils.py</code>。启用方式：</p>
+
+<pre><code>cfg = LoraConfig(
+    ...,
+    init_lora_weights="loftq",
+    loftq_config=LoftQConfig(loftq_bits=4, loftq_iter=1),
+)</code></pre>
+
+<p>实际收益：QLoRA 长训（≥ 1k step）时 loss 比默认初始化低 5-15%。</p>
+
+<h2 class="section"><span class="secnum">6.6</span>PiSSA：用 base 权重的主成分初始化</h2>
+
+<p>PiSSA 把 $W_0 = U \Sigma V^\top$ 做 SVD，把 top-r 的奇异向量当成 $BA$ 的初始化，剩下的 $W_0 - BA$ 当成 base：</p>
+
+<p>$$W_0 \to W_\text{res} + BA_\text{init},\quad BA_\text{init} = U_{:,1:r}\Sigma_{1:r,1:r} V_{:,1:r}^\top$$</p>
+
+<p>训练时只更新 BA，相当于<strong>从一开始就学最重要的方向</strong>，收敛速度比 LoRA 快 2-3×。开关：</p>
+
+<pre><code>LoraConfig(..., init_lora_weights="pissa")
+# 或省内存版（不用全 SVD）：
+LoraConfig(..., init_lora_weights="pissa_niter_4")</code></pre>
+
+<h2 class="section"><span class="secnum">6.7</span>QLoRA 推理三选一</h2>
+
+<table>
+  <thead><tr><th>方案</th><th>速度</th><th>显存</th><th>适合</th></tr></thead>
+  <tbody>
+    <tr><td>挂 LoRA 推理（4bit base + bf16 LoRA）</td><td>慢 30%</td>  <td>最省</td>     <td>显存吃紧</td></tr>
+    <tr><td>merge 回 bf16 推理</td>                  <td>正常</td>     <td>全量 bf16</td><td>需要快速生成</td></tr>
+    <tr><td>merge 后 GPTQ/AWQ 重新量化</td>          <td>最快</td>     <td>4bit 部署</td><td>vLLM/TGI 生产</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">6.8</span>常见错误</h2>
+
+<table>
+  <thead><tr><th style="width:260px">现象</th><th>原因</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td><code>RuntimeError: expected scalar type Float but found Half</code></td>
+        <td>没调 prepare_model_for_kbit_training</td><td>加上即可</td></tr>
+    <tr><td>4bit 训练 loss 抖动 / 偶 NaN</td>
+        <td>compute_dtype 选了 fp16</td><td>换 bf16</td></tr>
+    <tr><td>merge_and_unload 报错</td>
+        <td>4bit base 不支持 merge</td><td>先 dequantize 回 bf16</td></tr>
+    <tr><td>save 后体积变成 14GB</td>
+        <td>是不是把整个模型保了</td><td>用 <code>model.save_pretrained()</code> 而非 PyTorch <code>torch.save</code></td></tr>
+    <tr><td>load 推理时 LoRA 没生效</td>
+        <td>compute_dtype 不一致</td><td>load 时跟训练保持同 dtype</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">6.9</span>9 个量化 backend 全表</h2>
+
+<p>PEFT 不只对接 bnb。<code>src/peft/tuners/lora/</code> 下一字排开有 9 个量化 backend 文件，每个一个 dispatch 函数。这张表是<strong>"我用 X 量化模型能不能加 LoRA"</strong>的查表：</p>
+
+<table>
+  <thead><tr><th style="width:140px">backend</th><th>位置</th><th>支持 merge?</th><th>典型场景</th></tr></thead>
+  <tbody>
+    <tr><td><code>bnb</code> 8-bit</td>      <td><code>lora/bnb.py:35</code> <code>Linear8bitLt</code></td>             <td>✅（dequant → merge → 再量化）</td>            <td>8bit QLoRA 基础</td></tr>
+    <tr><td><code>bnb</code> 4-bit</td>      <td><code>lora/bnb.py:100+</code> <code>Linear4bit</code></td>             <td>✅</td>                                          <td>NF4 QLoRA（最常用）</td></tr>
+    <tr><td><code>gptq</code></td>           <td><code>lora/gptq.py:26–80</code> <code>GPTQLoraLinear</code></td>      <td><strong>❌</strong>（comment 注明 "merging is not supported"）</td><td>挂 GPTQ 模型上加 LoRA 训练</td></tr>
+    <tr><td><code>awq</code></td>            <td><code>lora/awq.py:26–80</code> <code>AwqLoraLinear</code></td>         <td>❌</td>                                          <td>AWQ 模型 + LoRA</td></tr>
+    <tr><td><code>aqlm</code></td>           <td><code>lora/aqlm.py</code></td>                                        <td>❌</td>                                          <td>AQLM 2-bit 模型</td></tr>
+    <tr><td><code>hqq</code></td>            <td><code>lora/hqq.py:30–100</code> <code>HqqLoraLinear</code></td>        <td>✅（dequant → merge → re-quantize via <code>HQQLinear.quantize</code>）</td><td>HQQ 1-8 bit</td></tr>
+    <tr><td><code>eetq</code></td>           <td><code>lora/eetq.py</code></td>                                         <td>❌</td>                                          <td>EETQ 8bit 训练</td></tr>
+    <tr><td><code>inc</code></td>            <td><code>lora/inc.py</code></td>                                          <td>—</td>                                            <td>Intel Neural Compressor</td></tr>
+    <tr><td><code>te</code></td>             <td><code>lora/te.py</code></td>                                           <td>—</td>                                            <td>NVIDIA Transformer Engine</td></tr>
+    <tr><td><code>torchao</code></td>        <td><code>lora/torchao.py</code></td>                                      <td>✅（2025-Q1 新增）</td>                          <td>PyTorch 官方量化栈</td></tr>
+  </tbody>
+</table>
+
+<p>"为什么 GPTQ / AWQ / AQLM / EETQ 不能 merge？" → 它们都用 packed int4 存储（权重压成 int32 块），<strong>merge 后没法还原回 packed 格式</strong>。要 merge 必须 dequantize 回 fp16 再量化。bnb 和 HQQ 因为存的是 quantization parameters + int4 raw blocks，可以 dequant → 加 delta → 重新 quantize。</p>
+
+<h2 class="section"><span class="secnum">6.10</span>dispatch 路由的真实顺序</h2>
+
+<p>"我加载了一个 GPTQ 模型 + 调 <code>get_peft_model</code>，PEFT 怎么知道用 GPTQLoraLinear 而不是普通 LoraLinear？" 看 <code>lora/model.py:51–61</code>：</p>
+
+<pre><code># lora/model.py 51-61，简化版
+from .aqlm import dispatch_aqlm
+from .awq import dispatch_awq
+from .gptq import dispatch_gptq
+from .hqq import dispatch_hqq
+from .eetq import dispatch_eetq
+from .torchao import dispatch_torchao
+from .te import dispatch_transformer_engine
+from .tp_layer import dispatch_megatron
+from .bnb import dispatch_bnb_8bit, dispatch_bnb_4bit
+from .inc import dispatch_inc</code></pre>
+
+<p>每个 dispatcher 形如：</p>
+
+<pre><code>def dispatch_gptq(target, adapter_name, **kwargs):
+    if isinstance(target, GPTQQuantLinear):
+        return GPTQLoraLinear(target, adapter_name, ...)
+    return None</code></pre>
+
+<p>LoraModel 创建 wrapper 时<strong>按一个固定顺序</strong>依次试每个 dispatcher，第一个返回非 None 的就用它；都不命中才退到默认 <code>LoraLinear</code>。这种"chain of responsibility"让<strong>加新 backend 不需要改 LoraModel 核心代码</strong>。</p>
+
+<h2 class="section"><span class="secnum">6.11</span>这章你需要带走的</h2>
+
+<ul>
+  <li>QLoRA 在 PEFT 里 = <strong>量化兼容 LoraLinear</strong> 自动选择；</li>
+  <li><code>prepare_model_for_kbit_training</code> 是 4bit/8bit 训练前的必调函数；</li>
+  <li>nf4 + bf16 compute_dtype + double_quant 是默认推荐配方；</li>
+  <li>长训用 LoftQ 初始化，快收敛用 PiSSA；</li>
+  <li>4bit base 不能 in-place merge，要 merge 先 dequantize 回 bf16；</li>
+  <li>PEFT 支持 bnb / AWQ / GPTQ / HQQ / TorchAO / EETQ 多家量化，接口统一。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch05.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">LoRA 深挖</div>
+  </a>
+  <a class="next" href="ch07.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">AdaLoRA / DoRA</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

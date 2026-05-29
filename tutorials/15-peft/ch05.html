@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 5 章 · LoRA 深挖 · PEFT</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">PEFT</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与最小 LoRA 例子</a></li>
+      <li><a data-num="03" href="ch03.html">QLoRA 4bit 最小例子</a></li>
+      <li><a data-num="04" href="ch04.html">三大抽象</a></li>
+      <li class="current"><a data-num="05" href="ch05.html">LoRA 深挖</a></li>
+      <li><a data-num="06" href="ch06.html">QLoRA</a></li>
+      <li><a data-num="07" href="ch07.html">AdaLoRA / DoRA</a></li>
+      <li><a data-num="08" href="ch08.html">IA³ 与其他低成本方法</a></li>
+      <li><a data-num="09" href="ch09.html">Prompt / Prefix / P-Tuning</a></li>
+      <li><a data-num="10" href="ch10.html">多 adapter 高级用法</a></li>
+      <li><a data-num="11" href="ch11.html">调试与踩坑</a></li>
+      <li><a data-num="12" href="ch12.html">写一个新的 PEFT 方法</a></li>
+      <li><a data-num="13" href="ch13.html">源码走读路线图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">PEFT</a>
+  <span class="sep">›</span>
+  第 5 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 05</div>
+  <h1>LoRA 深挖：每个超参在干什么</h1>
+  <div class="meta">
+    <span>📌 commit <code>a106ff4c7061</code></span>
+    <span>r / alpha / target_modules / init_lora_weights / rsLoRA / DoRA 全面拆解</span>
+  </div>
+</div>
+
+<p class="lead">
+  LoRA 看似只有 r 和 alpha 两个超参，实际 <code>LoraConfig</code> 里有 25+ 个字段。
+  本章按"对效果影响"的顺序排列，告诉你每个开关在调什么、什么时候该动它。
+</p>
+
+<h2 class="section"><span class="secnum">5.1</span>LoRA 公式回顾</h2>
+
+<p>$$h = W_0 x + \Delta W \cdot x,\quad \Delta W = \frac{\alpha}{r}\, B A,\quad B\in\mathbb R^{d\times r},\;A\in\mathbb R^{r\times d}$$</p>
+
+<p>$W_0$ 冻结、$A, B$ 可训。<strong>关键事实</strong>：</p>
+<ul>
+  <li>$A$ 高斯初始化、$B$ 初始为零 → 训练开始时 $\Delta W = 0$，等价于 base 模型；</li>
+  <li>scaling $\alpha/r$ 单独控制 update 的强度，不动 $A, B$ 本身的方差；</li>
+  <li>可学参数量 = $2dr$（一个 Linear），相对全参 $d \times d$ 比例 $2r/d$。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">5.2</span>r（rank）</h2>
+
+<p>$r$ 直接决定容量。经验起点：</p>
+
+<table>
+  <thead><tr><th>场景</th><th>推荐 r</th><th>典型 trainable%</th></tr></thead>
+  <tbody>
+    <tr><td>风格调整、轻微微调</td>                 <td>4–8</td>     <td>0.05–0.1%</td></tr>
+    <tr><td>通用 SFT（指令跟随）</td>              <td>8–16</td>    <td>0.1–0.3%</td></tr>
+    <tr><td>领域增强（医疗 / 法律 / 代码）</td>     <td>16–32</td>   <td>0.5–1%</td></tr>
+    <tr><td>多任务 / 多语言增强</td>               <td>32–64</td>   <td>1–2%</td></tr>
+    <tr><td>追求接近全参效果</td>                  <td>64–128</td>  <td>2–5%</td></tr>
+  </tbody>
+</table>
+
+<p>r 翻倍后参数量翻倍、显存翻倍，但<strong>边际效果递减</strong>。一般 r=16 是甜点。</p>
+
+<h2 class="section"><span class="secnum">5.3</span>lora_alpha 和 scaling</h2>
+
+<p>scaling = $\alpha/r$。LoRA 论文设 $\alpha = r$，即 scaling = 1；社区惯例 $\alpha = 2r$，即 scaling = 2。理由：</p>
+
+<ul>
+  <li>固定 $\alpha$ 时，<strong>调 r 只改容量、不改 update 幅度</strong>；</li>
+  <li>固定 $\alpha = 2r$ 时，update 幅度跟 r 同步增大，效果通常更稳。</li>
+</ul>
+
+<p>调试时建议<strong>先固定 alpha = 2r，调 r 找甜点</strong>，最后再微调 alpha。</p>
+
+<h3>rsLoRA：让 scaling 更稳</h3>
+
+<p>大 r（&gt; 32）时 $\alpha/r$ 会很小，update 信号减弱。rsLoRA 改成 $\alpha / \sqrt{r}$：</p>
+
+<p>$$\Delta W = \frac{\alpha}{\sqrt{r}}\, BA$$</p>
+
+<p>启用：<code>LoraConfig(use_rslora=True, ...)</code>。当 r &gt; 16 时建议开。</p>
+
+<h2 class="section"><span class="secnum">5.4</span>target_modules</h2>
+
+<p>选哪些 layer 上 LoRA 是最影响效果的参数。常见配方：</p>
+
+<table>
+  <thead><tr><th>策略</th><th>配置</th><th>trainable%</th><th>效果</th></tr></thead>
+  <tbody>
+    <tr><td>QKV 三件套</td>      <td><code>["q_proj","v_proj"]</code></td>  <td>~0.1%</td>   <td>论文原版，最小</td></tr>
+    <tr><td>QKV + O</td>          <td><code>["q_proj","k_proj","v_proj","o_proj"]</code></td><td>~0.2%</td><td>稍好</td></tr>
+    <tr><td>QKV + MLP</td>        <td>+ <code>gate_proj/up_proj/down_proj</code></td><td>~0.5%</td><td>常见 SFT</td></tr>
+    <tr><td>全部 Linear</td>      <td><code>"all-linear"</code></td>          <td>~1%</td>    <td>效果最好</td></tr>
+    <tr><td>+ embedding</td>      <td>+ <code>modules_to_save=["embed_tokens","lm_head"]</code></td><td>视词表</td><td>扩词表必加</td></tr>
+  </tbody>
+</table>
+
+<p>实战建议：<strong>SFT 用 "all-linear" 起步</strong>；嫌慢再砍 MLP。</p>
+
+<h3>modules_to_save</h3>
+
+<p>这些模块<strong>不上 LoRA，但仍然可训且会被保存</strong>。典型场景：扩了词表后让 embedding/lm_head 全参微调。</p>
+
+<pre><code>LoraConfig(
+    target_modules="all-linear",
+    modules_to_save=["embed_tokens", "lm_head"],
+)</code></pre>
+
+<h2 class="section"><span class="secnum">5.5</span>init_lora_weights</h2>
+
+<p>看 <code>LoraConfig.init_lora_weights</code>：</p>
+
+<table>
+  <thead><tr><th>取值</th><th>初始化方式</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>True</code>（默认）</td><td>$A$ 用 Kaiming uniform、$B$ 零</td><td>大多数场景</td></tr>
+    <tr><td><code>"gaussian"</code></td><td>$A$ 高斯、$B$ 零</td>                    <td>等价 PyTorch 默认</td></tr>
+    <tr><td><code>False</code></td>     <td>$A, B$ 都随机非零</td>                    <td><strong>谨慎</strong>：起点 $\Delta W \ne 0$</td></tr>
+    <tr><td><code>"loftq"</code></td>    <td>LoftQ 初始化（用 SVD 近似量化误差）</td><td>QLoRA 长跑场景</td></tr>
+    <tr><td><code>"pissa"</code></td>    <td>用 base weight 的 top-r 奇异向量初始化 BA</td><td>快速收敛</td></tr>
+    <tr><td><code>"pissa_niter_N"</code></td><td>PiSSA 但用 niter 步 randomized SVD（更快）</td><td>大模型上 PiSSA 必备</td></tr>
+    <tr><td><code>"olora"</code></td>     <td>OLoRA：用 QR 分解的正交矩阵初始化</td><td>正交方向训练</td></tr>
+    <tr><td><code>"eva"</code></td>       <td>EVA：用激活的 PCA 初始化</td><td>需先跑 calibration</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">5.6</span>lora_dropout</h2>
+
+<p>对 LoRA 的 input 做 dropout，防止过拟合。默认 0.0，SFT 数据少时设 0.05–0.1。位置：</p>
+
+<p>$$h = W_0 x + (\alpha/r) B A\,\text{Dropout}(x)$$</p>
+
+<p>注意 dropout 在 input 上而非 output——这样不会破坏 B 零初始化的对称性。</p>
+
+<h2 class="section"><span class="secnum">5.7</span>bias 怎么处理</h2>
+
+<p><code>LoraConfig.bias</code> 三档：</p>
+
+<ul>
+  <li><code>"none"</code>（默认）：bias 全冻结；</li>
+  <li><code>"all"</code>：所有 bias 都训；</li>
+  <li><code>"lora_only"</code>：只有 LoRA layer 自己的 bias 训。</li>
+</ul>
+
+<p>通常 <code>"none"</code> 够用；调不上时可尝试 <code>"all"</code>。</p>
+
+<h2 class="section"><span class="secnum">5.8</span>DoRA：把 magnitude 和 direction 分开</h2>
+
+<p>DoRA（Weight-Decomposed LoRA）把 $W = m \cdot \hat W$ 拆成方向 $\hat W$（单位列向量）和模长 $m$。LoRA 只更新方向：</p>
+
+<p>$$W' = m \cdot \frac{W_0 + (\alpha/r) BA}{\lVert W_0 + (\alpha/r) BA \rVert_c}$$</p>
+
+<p>启用：<code>LoraConfig(use_dora=True, ...)</code>。比 LoRA 多约 0.01% 参数（每列一个 m），但效果常比 LoRA 强 1-2%。代价：训练慢 30%。</p>
+
+<p>实现：<code>src/peft/tuners/lora/dora.py</code>。</p>
+
+<h2 class="section"><span class="secnum">5.9</span>训练时机：什么时候用什么变体</h2>
+
+<table>
+  <thead><tr><th>场景</th><th>推荐 LoRA 变体</th></tr></thead>
+  <tbody>
+    <tr><td>第一次跑、想稳</td>                 <td>原版 LoRA（r=16, alpha=32）</td></tr>
+    <tr><td>已稳，追加 1-2% 效果</td>           <td>DoRA</td></tr>
+    <tr><td>r 需要 ≥ 64</td>                    <td>rsLoRA</td></tr>
+    <tr><td>QLoRA 长跑（数千 step）</td>        <td>LoftQ 初始化</td></tr>
+    <tr><td>想快速收敛</td>                     <td>PiSSA 初始化</td></tr>
+    <tr><td>有 calibration 数据</td>            <td>EVA 初始化</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">5.10</span>对照其他低秩方法</h2>
+
+<p>LoRA 是基线，PEFT 还内置了一堆"分解方式不同"的变体（具体细节看后续章节）：</p>
+
+<table>
+  <thead><tr><th>方法</th><th>分解</th><th>路径</th></tr></thead>
+  <tbody>
+    <tr><td>LoRA</td>     <td>$\Delta W = BA$（rank-r）</td>                       <td>tuners/lora/</td></tr>
+    <tr><td>LoHa</td>     <td>$\Delta W = (B_1 A_1) \odot (B_2 A_2)$（Hadamard）</td>  <td>tuners/loha/</td></tr>
+    <tr><td>LoKr</td>     <td>$\Delta W = B \otimes A$（Kronecker）</td>           <td>tuners/lokr/</td></tr>
+    <tr><td>OFT</td>      <td>$W' = R W_0$，$R$ 是正交矩阵（保结构）</td>           <td>tuners/oft/</td></tr>
+    <tr><td>BOFT</td>     <td>OFT 的 butterfly 分解版（更省参数）</td>            <td>tuners/boft/</td></tr>
+    <tr><td>HRA</td>      <td>Householder 反射</td>                              <td>tuners/hra/</td></tr>
+    <tr><td>VeRA</td>     <td>共享 A, B 矩阵，只学缩放 vector</td>                  <td>tuners/vera/</td></tr>
+    <tr><td>FourierFT</td><td>用 FFT 频域的稀疏系数表达 $\Delta W$</td>              <td>tuners/fourierft/</td></tr>
+  </tbody>
+</table>
+
+<p>实战中 95% 用 LoRA / DoRA / rsLoRA 就够了，其他变体多是论文实验。</p>
+
+<h2 class="section"><span class="secnum">5.11</span><code>init_lora_weights</code> 10 种选项详解</h2>
+
+<p>LoraConfig 的 <code>init_lora_weights</code> 字段（<code>tuners/lora/config.py:411–470</code>）不只是 True/False。完整可选值：</p>
+
+<table>
+  <thead><tr><th style="width:200px">取值</th><th>实现位置</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>True</code>（默认）</td>             <td>layer.py:225</td>     <td>Kaiming uniform A + 零 B；训练前等价于 base</td></tr>
+    <tr><td><code>False</code></td>                    <td>—</td>                 <td>随机 A 和 B；<strong>仅 debug</strong>，训练前 base 行为已坏</td></tr>
+    <tr><td><code>"gaussian"</code></td>                <td>—</td>                 <td>A ~ N(0, 1/r) + 零 B</td></tr>
+    <tr><td><code>"pissa"</code></td>                  <td>config.py:421 / layer.py:225</td><td>SVD-based init：A B 取 base 权重 top-r 奇异分量（2-4× 收敛）</td></tr>
+    <tr><td><code>"pissa_niter_[N]"</code></td>         <td>—</td>                  <td>fast-SVD PiSSA，<code>niter_4 / 8 / 16</code> 控制精度</td></tr>
+    <tr><td><code>"loftq"</code></td>                  <td>config.py:461 / layer.py:234</td><td>量化感知 init，4bit base 不掉精度（见 ch03.10）</td></tr>
+    <tr><td><code>"olora"</code></td>                   <td>layer.py:231</td>      <td>正交 LoRA：A 与 base 行向量正交</td></tr>
+    <tr><td><code>"eva"</code></td>                    <td>config.py:465 / layer.py:237</td><td>EVA：基于数据特征值的 init</td></tr>
+    <tr><td><code>"corda"</code></td>                  <td>config.py:298 / layer.py:228</td><td>Context-Oriented Decomposition：用 forward 激活的 SVD</td></tr>
+    <tr><td><code>"orthogonal"</code></td>             <td>layer.py:239</td>      <td>A、B 都初始化为正交矩阵</td></tr>
+  </tbody>
+</table>
+
+<p>"该选哪个？"实战经验：</p>
+
+<ul>
+  <li><strong>普通 SFT</strong>：True（默认 Kaiming）就行；</li>
+  <li><strong>追求快速收敛</strong>：pissa（需要给 base 模型权重做 SVD，启动慢但训练快）；</li>
+  <li><strong>4bit QLoRA</strong>：loftq（必备，否则精度掉）；</li>
+  <li><strong>有训练数据 calibration</strong>：corda（用 forward 激活算 init，比 pissa 更贴合任务）；</li>
+  <li><strong>研究复现</strong>：eva / olora / orthogonal 看论文。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">5.12</span><code>rank_pattern</code> / <code>alpha_pattern</code>：每层不同 rank</h2>
+
+<p>不是所有层都需要 r=16。<code>LoraConfig</code> 提供两个 dict 字段（<code>config.py:441–446</code>）实现层级异构 adapter：</p>
+
+<pre><code>cfg = LoraConfig(
+    r=8,
+    lora_alpha=16,
+    target_modules="all-linear",
+    rank_pattern={                       # ★ 正则匹配层名 → 自定义 r
+        ".*q_proj": 32,                  # query 用大 rank
+        ".*v_proj": 32,                  # value 用大 rank
+        ".*\.mlp\..*": 4,                # MLP 用小 rank（参数量大，rank 小省内存）
+    },
+    alpha_pattern={                       # ★ 同样可以差异化 alpha
+        ".*q_proj": 64,
+    },
+)</code></pre>
+
+<p>用途：</p>
+
+<ul>
+  <li>attention 投影对小 LoRA 更敏感，MLP 反过来 → 给 attention 高 rank、MLP 低 rank；</li>
+  <li>AdaLoRA 用同样字段的结果，只是它<strong>训练时动态调</strong>；</li>
+  <li>跟 <code>target_modules</code> 配合：先匹配 target，再用 pattern 覆盖具体 r/alpha。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">5.13</span><code>layers_to_transform</code> + <code>layers_pattern</code></h2>
+
+<p>"我只想动后 N 层" → <code>LoraConfig.layers_to_transform</code>：</p>
+
+<pre><code>cfg = LoraConfig(
+    r=16,
+    target_modules="all-linear",
+    layers_to_transform=[28, 29, 30, 31],    # ★ 只在第 28-31 层加 LoRA
+    layers_pattern=None,                       # 自动检测 layer 命名规律
+)</code></pre>
+
+<p>"模型里怎么判断'第 i 层'？" → <code>layers_pattern</code> 是 layer 命名的正则（如 <code>model\.layers\.(\d+)</code>），不填则自动检测。这个字段配合 <code>freeze_trainable_layers</code> 风格的 freeze 微调用很方便（见 LLaMA-Factory ch06.13）。</p>
+
+<h2 class="section"><span class="secnum">5.14</span>这章你需要带走的</h2>
+
+<ul>
+  <li>r 是容量旋钮，alpha 是 update 强度旋钮，默认 $\alpha = 2r$；</li>
+  <li>target_modules 用 <code>"all-linear"</code> 起步，扩词表时配 <code>modules_to_save</code>；</li>
+  <li>大 r（≥ 32）开 <code>use_rslora=True</code>；</li>
+  <li>想刷 1-2% 效果开 <code>use_dora=True</code>（慢 30%）；</li>
+  <li>QLoRA 长跑用 <code>init_lora_weights="loftq"</code>；</li>
+  <li>40+ LoRA 变体本质都是"换 $\Delta W$ 的分解方式"。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch04.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">三大抽象</div>
+  </a>
+  <a class="next" href="ch06.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">QLoRA 深挖</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

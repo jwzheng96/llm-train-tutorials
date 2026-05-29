@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Unsloth · 中文 Tutorial 入门书</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Unsloth</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与硬件支持矩阵</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：Colab 跑 Llama-3 8B</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：FastLanguageModel 与 patcher</a></li>
+      <li><a data-num="05" href="ch05.html">加速原理：Triton kernel 与 fused LoRA</a></li>
+      <li><a data-num="06" href="ch06.html">显存优化</a></li>
+      <li><a data-num="07" href="ch07.html">长上下文</a></li>
+      <li><a data-num="08" href="ch08.html">与 TRL / LLaMA-Factory 集成</a></li>
+      <li><a data-num="09" href="ch09.html">多 GPU：Unsloth Pro / 社区方案</a></li>
+      <li><a data-num="10" href="ch10.html">实战：4090 训中文对话模型</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误</a></li>
+      <li><a data-num="12" href="ch12.html">模型导出与 GGUF</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：Triton kernel</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  Unsloth
+</div>
+
+<div class="hero">
+  <h1>Unsloth</h1>
+  <p class="tagline">中文 Tutorial 入门书 · 单卡 2-5× 加速 + 80% 显存优化</p>
+  <div class="author">
+    📌 <code>unslothai/unsloth</code> · <code>main</code> · commit <code>1cf145c070ea</code> (2026-05-26) · v2026.5 ·
+    详见 <a href="../../VERSIONS.html">版本基线表</a>
+  </div>
+</div>
+
+<p class="lead">
+  Unsloth 用手写 Triton kernel 把 LoRA / QLoRA 微调做到单卡<strong>2-5× 加速 + 30-70% 显存下降</strong>。
+  它不是独立训练框架，而是 HuggingFace + PEFT + TRL 生态的"加速插件"——
+  把 model 用 <code>FastLanguageModel</code> 起来，剩下的代码不变。
+</p>
+
+<blockquote>
+  <p><strong>面向</strong>：单卡（4090/3090/A100）想微调 7B-70B 模型的开发者；好奇"为什么 LoRA 还能再快两倍"的人。</p>
+  <p><strong>前置</strong>：PyTorch；最好理解 LoRA 的低秩矩阵原理。</p>
+</blockquote>
+
+<h2 class="section"><span class="secnum">·</span>完整目录</h2>
+
+<table>
+  <thead>
+    <tr><th style="width:78px">章节</th><th>标题</th><th style="width:90px">状态</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>序</td>      <td>单卡微调的春天</td><td>✅</td></tr>
+    <tr><td>第 1 章</td> <td><a href="ch01.html">项目背景与定位</a></td><td>✅</td></tr>
+    <tr><td>第 2 章</td> <td><a href="ch02.html">安装与硬件支持矩阵</a></td><td>✅</td></tr>
+    <tr><td>第 3 章</td> <td><a href="ch03.html">快速上手：Colab 跑 Llama-3 8B</a></td><td>✅</td></tr>
+    <tr><td>第 4 章</td> <td><a href="ch04.html">核心概念：FastLanguageModel 与 patcher</a></td><td>✅</td></tr>
+    <tr><td>第 5 章</td> <td><a href="ch05.html">加速原理：Triton kernel 与 fused LoRA</a></td><td>✅</td></tr>
+    <tr><td>第 6 章</td> <td><a href="ch06.html">显存优化：4bit / gradient checkpointing 增强版</a></td><td>✅</td></tr>
+    <tr><td>第 7 章</td> <td><a href="ch07.html">长上下文：RoPE scaling + 长序列优化</a></td><td>✅</td></tr>
+    <tr><td>第 8 章</td> <td><a href="ch08.html">与 TRL / LLaMA-Factory / Axolotl 集成</a></td><td>✅</td></tr>
+    <tr><td>第 9 章</td> <td><a href="ch09.html">多 GPU：Unsloth Pro / 社区方案</a></td><td>✅</td></tr>
+    <tr><td>第 10 章</td><td><a href="ch10.html">实战：4090 上训 Llama-3 8B 中文对话模型</a></td><td>✅</td></tr>
+    <tr><td>第 11 章</td><td><a href="ch11.html">常见错误：动态编译失败、kernel 兼容性</a></td><td>✅</td></tr>
+    <tr><td>第 12 章</td><td><a href="ch12.html">模型导出：merge / GGUF / 推理服务</a></td><td>✅</td></tr>
+    <tr><td>第 13 章</td><td><a href="ch13.html">源码导读：Triton kernel 文件结构</a></td><td>✅</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">·</span>怎么读这本书</h2>
+
+<ul>
+  <li><strong>顺序读</strong>：第 1-4 章理解 Unsloth 是什么以及怎么用，第 5-7 章理解技术细节，第 8-12 章实战 / 集成 / 部署。</li>
+  <li><strong>实战派</strong>：直接看第 3 章 30 行 demo，第 10 章给完整 4090 训中文对话模型案例。</li>
+  <li><strong>研究者</strong>：第 5 章（Triton kernel）和第 13 章（源码导读）是核心，配合 Triton 官方 tutorial 一起读。</li>
+</ul>
+
+<div class="callout tip">
+  <span class="label">配套源码</span>
+  <p><code>../../repos/unsloth/</code> 已克隆好（commit <code>1cf145c070ea</code>），书中所有源码引用都基于该 commit 精确成立。</p>
+</div>
+
+</main>
+</div>
+</body>
+</html>

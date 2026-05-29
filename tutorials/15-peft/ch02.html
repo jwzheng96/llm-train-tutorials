@@ -1,0 +1,318 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 2 章 · 安装与最小例子 · PEFT</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">PEFT</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li class="current"><a data-num="02" href="ch02.html">安装与最小 LoRA 例子</a></li>
+      <li><a data-num="03" href="ch03.html">QLoRA 4bit 最小例子</a></li>
+      <li><a data-num="04" href="ch04.html">三大抽象</a></li>
+      <li><a data-num="05" href="ch05.html">LoRA 深挖</a></li>
+      <li><a data-num="06" href="ch06.html">QLoRA</a></li>
+      <li><a data-num="07" href="ch07.html">AdaLoRA / DoRA</a></li>
+      <li><a data-num="08" href="ch08.html">IA³ 与其他低成本方法</a></li>
+      <li><a data-num="09" href="ch09.html">Prompt / Prefix / P-Tuning</a></li>
+      <li><a data-num="10" href="ch10.html">多 adapter 高级用法</a></li>
+      <li><a data-num="11" href="ch11.html">调试与踩坑</a></li>
+      <li><a data-num="12" href="ch12.html">写一个新的 PEFT 方法</a></li>
+      <li><a data-num="13" href="ch13.html">源码走读路线图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">PEFT</a>
+  <span class="sep">›</span>
+  第 2 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 02</div>
+  <h1>安装与最小 LoRA 例子</h1>
+  <div class="meta">
+    <span>📌 commit <code>a106ff4c7061</code></span>
+    <span>10 行代码把 LoRA 跑通</span>
+  </div>
+</div>
+
+<p class="lead">
+  PEFT 没有自家的 CUDA 扩展，全靠 PyTorch + transformers。装起来非常简单，
+  本章给最小可跑的 LoRA 训练脚本，并讲清楚每一行在做什么。
+</p>
+
+<h2 class="section"><span class="secnum">2.1</span>安装</h2>
+
+<p>三条路径，按场景选：</p>
+
+<table>
+  <thead><tr><th style="width:140px">场景</th><th>命令</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td>稳定版</td>          <td><code>pip install peft</code></td>                     <td>大多数情况首选</td></tr>
+    <tr><td>跟最新</td>          <td><code>pip install git+https://github.com/huggingface/peft</code></td><td>装 main 分支</td></tr>
+    <tr><td>开发/读源码</td>     <td><code>git clone … &amp;&amp; pip install -e .</code></td><td>本仓 commit <code>a106ff4c7061</code></td></tr>
+  </tbody>
+</table>
+
+<h3>依赖矩阵（看 <code>pyproject.toml</code>）</h3>
+
+<table>
+  <thead><tr><th>包</th><th>版本约束</th><th>角色</th></tr></thead>
+  <tbody>
+    <tr><td>torch</td>              <td>&gt;= 1.13</td>     <td>底座，建议 ≥ 2.1</td></tr>
+    <tr><td>transformers</td>        <td>&gt;= 4.41</td>     <td>模型源</td></tr>
+    <tr><td>accelerate</td>          <td>&gt;= 0.21</td>     <td>多卡/低显存</td></tr>
+    <tr><td>safetensors</td>         <td>&gt;= 0.4</td>      <td>adapter 落盘</td></tr>
+    <tr><td>huggingface_hub</td>     <td>&gt;= 0.25</td>     <td>push/pull adapter</td></tr>
+    <tr><td>bitsandbytes</td>        <td>&gt;= 0.43</td>     <td>QLoRA 才需要</td></tr>
+    <tr><td>peft 本身</td>           <td>0.18.0+</td>        <td>当前 main 已含 40+ tuner</td></tr>
+  </tbody>
+</table>
+
+<h3>验证装好了</h3>
+
+<pre><code>python -c "import peft; print(peft.__version__); from peft import LoraConfig; print('ok')"</code></pre>
+
+<h2 class="section"><span class="secnum">2.2</span>最小 10 行 LoRA</h2>
+
+<p>下面是能在单卡跑起来的最小可复现脚本（约 10 行核心代码）。先看代码、再逐行讲解：</p>
+
+<pre><code>from peft import LoraConfig, get_peft_model, TaskType
+from transformers import AutoModelForCausalLM, AutoTokenizer, TrainingArguments, Trainer
+from datasets import load_dataset
+
+# 1. 加载 base 模型
+model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen2.5-0.5B", torch_dtype="bfloat16")
+tok   = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-0.5B")
+
+# 2. 配 LoRA
+peft_cfg = LoraConfig(
+    task_type=TaskType.CAUSAL_LM,
+    r=8, lora_alpha=16,
+    target_modules=["q_proj", "v_proj"],
+    lora_dropout=0.05,
+)
+model = get_peft_model(model, peft_cfg)
+model.print_trainable_parameters()        # → trainable: ~0.1%
+
+# 3. 数据（极简：把 wikitext 当原始语料）
+ds = load_dataset("wikitext", "wikitext-2-raw-v1", split="train[:500]")
+def tk(x): return tok(x["text"], truncation=True, max_length=512)
+ds = ds.map(tk, remove_columns=ds.column_names)
+
+# 4. 训
+args = TrainingArguments(output_dir="./lora_out", per_device_train_batch_size=2,
+                         num_train_epochs=1, save_strategy="epoch", bf16=True)
+Trainer(model=model, args=args, train_dataset=ds,
+        data_collator=lambda d: tok.pad(d, return_tensors="pt")).train()
+
+# 5. 保存
+model.save_pretrained("./lora_out/final")</code></pre>
+
+<p>跑完 <code>./lora_out/final/</code> 下产物：</p>
+
+<pre><code>adapter_config.json       # LoRA 配置
+adapter_model.safetensors  # 只有 LoRA 部分，约 5 MB
+README.md</code></pre>
+
+<p>注意 base 模型权重<strong>没有</strong>被复制保存，只保存了 5MB 的 adapter——这就是 PEFT 的核心价值。</p>
+
+<h2 class="section"><span class="secnum">2.3</span>逐行解读</h2>
+
+<h3><code>get_peft_model(model, cfg)</code></h3>
+
+<p>这是 PEFT 唯一的"主入口"。它做四件事（看 <code>src/peft/mapping_func.py</code>）：</p>
+
+<ol>
+  <li>根据 <code>cfg.peft_type</code> 找到对应的 tuner 类（LoraConfig → LoraModel）；</li>
+  <li>遍历 <code>model.named_modules()</code>，对 name 命中 <code>target_modules</code> 的 nn.Linear，在外面包一层 <code>LoraLayer</code>；</li>
+  <li>把 <code>requires_grad=False</code> 应用到所有原始参数；</li>
+  <li>返回一个 <code>PeftModel</code>（PyTorch nn.Module 的子类）。</li>
+</ol>
+
+<h3>target_modules 是怎么匹配的</h3>
+
+<p>看 <code>src/peft/tuners/tuners_utils.py::BaseTuner._check_target_module_exists</code>：</p>
+
+<ul>
+  <li>如果 <code>target_modules</code> 是 list：用 <strong>endswith</strong> 匹配（如 <code>"q_proj"</code> 匹配 <code>model.layers.0.self_attn.q_proj</code>）；</li>
+  <li>如果是 str：当成 regex 用 <code>re.fullmatch</code>；</li>
+  <li>如果是 <code>"all-linear"</code>：匹配所有 <code>nn.Linear</code>（除了 <code>lm_head</code>）。</li>
+</ul>
+
+<p>调试技巧：</p>
+
+<pre><code>for name, m in model.named_modules():
+    if isinstance(m, torch.nn.Linear):
+        print(name)
+# 看输出再决定 target_modules</code></pre>
+
+<h3>LoRA 公式回顾</h3>
+
+<p>每个被替换的 Linear 从原版 $y = Wx$ 变成：</p>
+
+<p>$$y = W x + \frac{\alpha}{r}\, BA\, x$$</p>
+
+<p>$W \in \mathbb{R}^{d\times d}$ 冻结，$B \in \mathbb{R}^{d\times r}$ 初始化为 0，$A \in \mathbb{R}^{r\times d}$ 高斯初始化。可学参数量 = $2dr$，远小于 $d^2$。</p>
+
+<h2 class="section"><span class="secnum">2.4</span>加载 adapter 推理</h2>
+
+<pre><code>from peft import PeftModel
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+base = AutoModelForCausalLM.from_pretrained("Qwen/Qwen2.5-0.5B", torch_dtype="bfloat16")
+model = PeftModel.from_pretrained(base, "./lora_out/final")
+model.eval()
+
+tok = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-0.5B")
+out = model.generate(**tok("Once upon a time", return_tensors="pt").to(model.device),
+                     max_new_tokens=30)
+print(tok.decode(out[0]))</code></pre>
+
+<p>加载只需要一行 <code>PeftModel.from_pretrained</code>：它会自动从 <code>adapter_config.json</code> 读 LoRA 配置 + 把 <code>adapter_model.safetensors</code> 挂到 base 上。</p>
+
+<h2 class="section"><span class="secnum">2.5</span>合并 LoRA 回 base（merge_and_unload）</h2>
+
+<p>训练时为了反向需要 LoRA 分开；推理时把它合回 base 一次省去 LoRA forward，速度快 20%：</p>
+
+<pre><code>merged = model.merge_and_unload()    # 返回 base 模型（已加进 BA）
+merged.save_pretrained("./merged_model")
+# 接下来用 transformers 直接加载，无需 PEFT 依赖</code></pre>
+
+<p>实现见 <code>src/peft/tuners/lora/layer.py::LoraLayer.merge</code>，原理就是 $W' = W + \frac{\alpha}{r}BA$。</p>
+
+<h2 class="section"><span class="secnum">2.6</span>常见问题</h2>
+
+<table>
+  <thead><tr><th style="width:240px">问题</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td><code>ValueError: Target modules q_proj not found</code></td>
+        <td>模型层名不一样，先 print 一遍 named_modules</td></tr>
+    <tr><td>trainable% = 0</td>
+        <td><code>print_trainable_parameters</code> 看是否所有 LoRA 都没匹配上</td></tr>
+    <tr><td>loss 一直不降</td>
+        <td>lora_alpha 与 r 比例失衡；常见 alpha = 2r 起步</td></tr>
+    <tr><td>save 后加载 missing keys</td>
+        <td>用 <code>PeftModel.from_pretrained</code> 而非 <code>load_state_dict</code></td></tr>
+    <tr><td>merge 后效果变差</td>
+        <td>quantized 模型不能直接 merge，需要先 dequantize</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">2.7</span><code>PeftModelForXxx</code>：6 个任务子类</h2>
+
+<p>2.x 的最简代码用的是基类 <code>PeftModel</code>，实际生产代码<strong>都用任务特化子类</strong>。它们都在 <code>src/peft/peft_model.py</code>，每个针对 HF 的一类 head：</p>
+
+<table>
+  <thead><tr><th style="width:280px">子类</th><th>task_type</th><th>负责什么</th></tr></thead>
+  <tbody>
+    <tr><td><code>PeftModelForCausalLM</code></td>            <td>CAUSAL_LM</td>           <td>包 forward + generate，含 CrossEntropyLoss（line 1711–1826）</td></tr>
+    <tr><td><code>PeftModelForSeq2SeqLM</code></td>           <td>SEQ_2_SEQ_LM</td>        <td>encoder-decoder，含可选 encoder-only LoRA dispatch（line 1827–2015）</td></tr>
+    <tr><td><code>PeftModelForSequenceClassification</code></td><td>SEQ_CLS</td>            <td>自动把 classifier 加入 <code>modules_to_save</code>（line 1761–1765）</td></tr>
+    <tr><td><code>PeftModelForTokenClassification</code></td>  <td>TOKEN_CLS</td>           <td>NER / POS</td></tr>
+    <tr><td><code>PeftModelForFeatureExtraction</code></td>    <td>FEATURE_EXTRACTION</td>   <td>embedding 模型</td></tr>
+    <tr><td><code>PeftModelForQuestionAnswering</code></td>    <td>QUESTION_ANS</td>        <td>QA span head</td></tr>
+  </tbody>
+</table>
+
+<p>实战写法：</p>
+
+<pre><code>from peft import LoraConfig, TaskType, get_peft_model
+
+cfg = LoraConfig(
+    r=16,
+    task_type=TaskType.CAUSAL_LM,   # ★ 这一行决定挑哪个 PeftModelForXxx
+    target_modules="all-linear",
+)
+peft_model = get_peft_model(base, cfg)   # 返回的是 PeftModelForCausalLM</code></pre>
+
+<p>不写 <code>task_type</code> 也能跑（默认 <code>None</code> 走基类 <code>PeftModel</code>），但<strong>分类任务必须写</strong>——否则 <code>classifier.weight</code> 不会被保存到 adapter，加载回来是冷启动。</p>
+
+<h2 class="section"><span class="secnum">2.8</span><code>AutoPeftModelForXxx</code>：自动加载</h2>
+
+<p>不知道 base 模型的人加载 adapter 时最方便。<code>src/peft/auto.py</code> 提供 <code>AutoPeftModelForXxx</code> 类，跟 <code>transformers.AutoModelForXxx</code> 一一对应：</p>
+
+<pre><code>from peft import AutoPeftModelForCausalLM
+
+# 自动：读 adapter_config.json → 找 base_model_name_or_path
+#       → 加载 base → 套 adapter
+model = AutoPeftModelForCausalLM.from_pretrained("saves/qwen3-4b/lora/sft")</code></pre>
+
+<p>三个 Auto 类的差异：</p>
+
+<table>
+  <thead><tr><th style="width:240px">Auto 类</th><th>路由</th></tr></thead>
+  <tbody>
+    <tr><td><code>AutoPeftModel</code></td>                     <td>不知道 task type，按 base 自动猜（基本是 CausalLM）</td></tr>
+    <tr><td><code>AutoPeftModelForCausalLM</code></td>          <td>强制 CAUSAL_LM</td></tr>
+    <tr><td><code>AutoPeftModelForSeq2SeqLM</code></td>         <td>强制 SEQ_2_SEQ_LM</td></tr>
+    <tr><td><code>AutoPeftModelForSequenceClassification</code></td><td>分类</td></tr>
+    <tr><td>...</td>                                            <td>同样有 token / QA / feature 各一</td></tr>
+  </tbody>
+</table>
+
+<p>"为什么不直接用 AutoPeftModel？" → 因为它会去猜，<strong>分类 head 这种 base 模型本身没有的，要靠 task_type 明确告诉</strong>。生产代码强烈建议用具体的 <code>AutoPeftModelForXxx</code>。</p>
+
+<h2 class="section"><span class="secnum">2.9</span>公共 API 边界（<code>src/peft/__init__.py</code>）</h2>
+
+<p>第一次读 PEFT 代码的入口就是 <code>__init__.py</code>。重要导出（不到 100 行）：</p>
+
+<table>
+  <thead><tr><th style="width:260px">公共符号</th><th>位置</th></tr></thead>
+  <tbody>
+    <tr><td><code>get_peft_model / PeftModel</code></td>           <td><code>peft_model.py</code></td></tr>
+    <tr><td><code>LoraConfig / AdaLoraConfig / IA3Config / ...</code> 30+ 个</td>  <td><code>tuners/&lt;name&gt;/config.py</code></td></tr>
+    <tr><td><code>PeftType / TaskType</code> enum</td>             <td><code>utils/peft_types.py</code></td></tr>
+    <tr><td><code>AutoPeftModelForXxx</code></td>                   <td><code>auto.py</code></td></tr>
+    <tr><td><code>PeftMixedModel</code></td>                        <td><code>mixed_model.py</code></td></tr>
+    <tr><td><code>prepare_model_for_kbit_training</code></td>      <td><code>utils/other.py</code>，给 QLoRA 做 cast / requires_grad 处理</td></tr>
+    <tr><td><code>get_peft_model_state_dict / set_peft_model_state_dict</code></td><td><code>utils/save_and_load.py</code></td></tr>
+    <tr><td><code>create_loraplus_optimizer</code></td>             <td><code>optimizers/loraplus.py</code></td></tr>
+  </tbody>
+</table>
+
+<p>"我要做 X，PEFT 有现成 API 吗？" → 先 grep <code>src/peft/__init__.py</code>，有就是公共 API，没有就要进 <code>tuners/</code> 子目录找。</p>
+
+<h2 class="section"><span class="secnum">2.10</span>这章你需要带走的</h2>
+
+<ul>
+  <li>装 PEFT = <code>pip install peft</code>，没有 C++ 扩展，问题最少；</li>
+  <li>核心 API 就两个：<code>get_peft_model</code>（套上 LoRA） + <code>PeftModel.from_pretrained</code>（加载）；</li>
+  <li><code>target_modules</code> 用 endswith 匹配，<code>"all-linear"</code> 是简便选项；</li>
+  <li>LoRA 公式：$y = Wx + (\alpha/r)BAx$，B 零初始化保证训练前等价于 base；</li>
+  <li>推理性能关键操作：<code>merge_and_unload</code>，把 LoRA 焊回 base 模型。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch01.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">项目背景与定位</div>
+  </a>
+  <a class="next" href="ch03.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">QLoRA 4bit 最小例子</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

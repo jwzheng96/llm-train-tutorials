@@ -1,0 +1,457 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 10 章 · 自定义 Reward · OpenRLHF</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">OpenRLHF</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：单机 PPO demo</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：四个角色</a></li>
+      <li><a data-num="05" href="ch05.html">Ray 在 OpenRLHF 里做什么</a></li>
+      <li><a data-num="06" href="ch06.html">vLLM rollout 采样后端</a></li>
+      <li><a data-num="07" href="ch07.html">DeepSpeed 训练后端</a></li>
+      <li><a data-num="08" href="ch08.html">三种部署模式</a></li>
+      <li><a data-num="09" href="ch09.html">算法：PPO / GRPO / RLOO / REINFORCE++</a></li>
+      <li class="current"><a data-num="10" href="ch10.html">自定义 Reward 与数据</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与排查</a></li>
+      <li><a data-num="12" href="ch12.html">案例：70B PPO 全流程</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">OpenRLHF</a>
+  <span class="sep">›</span>
+  第 10 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 10</div>
+  <h1>自定义 Reward 函数与数据</h1>
+  <div class="meta">
+    <span>📌 commit <code>6c6056daa522</code></span>
+    <span>规则 reward / Agent 函数 / 多轮 VLM</span>
+  </div>
+</div>
+
+<p class="lead">
+  RLHF 训练的"灵魂"是 reward。OpenRLHF 把 reward 抽象得很灵活——可以是 RM 模型、可以是 Python 函数、
+  可以是远端 HTTP 服务、甚至可以是一个"Agent function"和环境交互。本章教你怎么写自定义 reward + 数据格式，
+  以及 v0.10 新加的"agent / VLM"功能。
+</p>
+
+<h2 class="section"><span class="secnum">10.1</span>四种 reward 来源</h2>
+
+<table>
+  <thead><tr><th>来源</th><th>flag</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr>
+      <td>RM 模型</td>
+      <td><code>--reward.model_name_or_path &lt;path&gt;</code></td>
+      <td>对话偏好对齐</td>
+    </tr>
+    <tr>
+      <td>本地 Python 函数</td>
+      <td><code>--reward.remote_url /path/to/file.py</code></td>
+      <td>规则 reward（数学、代码）</td>
+    </tr>
+    <tr>
+      <td>Remote HTTP</td>
+      <td><code>--reward.remote_url http://server:8000/score</code></td>
+      <td>外部 judge（GPT-4 评分等）</td>
+    </tr>
+    <tr>
+      <td>Agent 函数</td>
+      <td><code>--train.agent_func_path /path/to/agent.py</code></td>
+      <td>带环境交互的复杂任务</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">10.2</span>写一个本地规则 reward</h2>
+
+<p>仓库自带 <code>examples/python/reward_func.py</code> 是最小例子：</p>
+
+<pre><code>import torch
+
+def reward_func(queries, prompts, labels, **kwargs):
+    """
+    Args:
+        queries (List[str]):  prompt + response 的完整文本
+        prompts (List[str]):  仅 prompt
+        labels (List[str]):   ground truth（数据里 label_key 字段）
+    Returns:
+        dict: 包含 rewards / scores / extra_logs 三个 key
+    """
+    reward = torch.randint(0, 2, (len(queries),)).float()
+
+    return {
+        "rewards": reward,                       # 用于 advantage 计算
+        "scores": reward,                        # 用于 dynamic filtering（0-1 之间）
+        "extra_logs": {"dummy_scores": reward},  # 写到 wandb
+    }</code></pre>
+
+<p>三个 key 的含义：</p>
+
+<table>
+  <thead><tr><th>key</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>rewards</code></td>     <td>真正参与 advantage 计算的 reward；可以是任意 float</td></tr>
+    <tr><td><code>scores</code></td>      <td>用于 dynamic filtering（决定哪些组要丢）；通常 = rewards，但归一到 [0, 1]</td></tr>
+    <tr><td><code>extra_logs</code></td>  <td>不参与训练，只是写日志方便监控</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">10.3</span>数学题 reward 函数（实战范本）</h2>
+
+<p><code>examples/python/math_reward_func.py</code>：</p>
+
+<pre><code>from openrlhf.utils import extract_boxed_answer, grade_answer
+
+def reward_func(queries, prompts, labels, **kwargs) -&gt; dict:
+    rewards = []
+
+    for query, prompt, label in zip(queries, prompts, labels):
+        # 抠出 response 部分
+        if isinstance(prompt, str) and prompt in query:
+            response = query[len(prompt):]
+        else:
+            response = query
+
+        # 抠 \boxed{} 内的答案
+        pred_answer = extract_boxed_answer(response)
+        # 用 math_verify 库判断对错
+        is_correct = grade_answer(pred_answer, label)
+        rewards.append(1.0 if is_correct else 0.0)
+
+    rewards_tensor = torch.tensor(rewards, dtype=torch.float)
+    accuracy = rewards_tensor.mean()
+
+    return {
+        "rewards": rewards_tensor,
+        "scores": rewards_tensor,
+        "extra_logs": {"math_accuracy": accuracy},
+    }</code></pre>
+
+<p>这种"答案对就 +1，错就 0"是 R1 风格训练的标准模板。</p>
+
+<h2 class="section"><span class="secnum">10.4</span>多 reward 加权组合</h2>
+
+<p>常见诉求：</p>
+
+<p>$r = w_1 \cdot r_\text{correct} + w_2 \cdot r_\text{format} + w_3 \cdot r_\text{length}$</p>
+
+<pre><code>def reward_func(queries, prompts, labels, **kwargs):
+    rewards = []
+    correct_log, format_log, length_log = [], [], []
+
+    for query, prompt, label in zip(queries, prompts, labels):
+        response = query[len(prompt):]
+        pred = extract_boxed_answer(response)
+
+        r_correct = 1.0 if grade_answer(pred, label) else 0.0
+        r_format = 0.1 if has_proper_format(response) else -0.1
+        r_length = -0.001 * max(0, len(response) - 2048)
+
+        rewards.append(r_correct + r_format + r_length)
+        correct_log.append(r_correct)
+        format_log.append(r_format)
+        length_log.append(r_length)
+
+    return {
+        "rewards": torch.tensor(rewards),
+        "scores": torch.tensor(correct_log),       # filtering 只看正确性
+        "extra_logs": {
+            "r_correct": torch.tensor(correct_log).mean(),
+            "r_format":  torch.tensor(format_log).mean(),
+            "r_length":  torch.tensor(length_log).mean(),
+        },
+    }</code></pre>
+
+<h2 class="section"><span class="secnum">10.5</span>数据格式</h2>
+
+<p>OpenRLHF 用 HuggingFace datasets / parquet / jsonl 都行。关键是 <code>--data.input_key</code> 和
+<code>--data.label_key</code> 指向哪个字段。</p>
+
+<h3>偏好对齐（PPO + RM）的 prompt 数据</h3>
+
+<pre><code>// 一条样本
+{
+  "context_messages": [
+    {"role": "user", "content": "请解释什么是相对论"}
+  ]
+}</code></pre>
+
+<pre><code># 启动时
+--data.input_key context_messages \
+--data.apply_chat_template               # 自动拼模板</code></pre>
+
+<h3>数学题数据（GRPO + 规则 reward）</h3>
+
+<pre><code>// 一条样本
+{
+  "prompt": "求方程 x² + 2x - 3 = 0 的解",
+  "label": "x=1 或 x=-3"
+}</code></pre>
+
+<pre><code># 启动时
+--data.input_key prompt \
+--data.label_key label \
+--data.apply_chat_template</code></pre>
+
+<h3>偏好对（RM 训练用）</h3>
+
+<pre><code>// 一条样本
+{
+  "prompt": "...",
+  "chosen": "...",     // 被偏好的回复
+  "rejected": "..."    // 被拒绝的回复
+}</code></pre>
+
+<pre><code># 用 train_rm 训练 RM
+python -m openrlhf.cli.train_rm \
+  --pretrain &lt;SFT 模型&gt; \
+  --dataset &lt;偏好数据&gt; \
+  --apply_chat_template \
+  --max_len 4096 \
+  --save_path ./rm_output</code></pre>
+
+<h2 class="section"><span class="secnum">10.6</span>Remote URL reward</h2>
+
+<p>把 reward 计算放外部服务，训练时调 HTTP：</p>
+
+<h3>启动远端 RM 服务</h3>
+
+<pre><code>python -m openrlhf.cli.serve_rm \
+  --reward_pretrain &lt;RM 模型&gt; \
+  --port 8000 \
+  --max_len 4096</code></pre>
+
+<h3>训练时连过去</h3>
+
+<pre><code>--reward.remote_url http://reward-server:8000/score</code></pre>
+
+<p>用途：</p>
+<ul>
+  <li>把 RM 部署到独立机器，省训练机器显存；</li>
+  <li>多 trainer 共享一个 RM；</li>
+  <li>用 GPT-4 / Claude 当 judge，写一个 HTTP wrapper。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">10.7</span>Agent 函数：环境交互式 RL</h2>
+
+<p>v0.10 引入。每次"调 reward" 都让模型与某个环境进行<strong>多步交互</strong>，最后给一个 reward。
+仓库自带 <code>examples/python/agent_func.py</code> 是范本。</p>
+
+<h3>典型 agent_func 签名</h3>
+
+<pre><code>async def step(observation, action, **kwargs):
+    """
+    每一步交互。
+    Args:
+        observation: 当前环境状态（字符串 / 图像）
+        action:      模型刚生成的 action（string）
+    Returns:
+        next_observation: 下一步环境给模型看的内容
+        reward:           当前步 reward（可以是 0，最后一步给总分）
+        done:             bool
+        info:             extra logs
+    """
+    # 例如：在数学题环境里
+    if is_final_answer(action):
+        is_correct = grade(action, ground_truth)
+        return None, 1.0 if is_correct else 0.0, True, {}
+    else:
+        # 多轮思考链
+        return f"&lt;refine&gt;{action}&lt;/refine&gt;", 0.0, False, {}</code></pre>
+
+<h3>启用方式</h3>
+
+<pre><code>--train.agent_func_path examples/python/agent_func.py \
+--rollout.max_new_tokens 32000 \
+--algo.advantage_estimator group_norm \
+--rollout.n_samples_per_prompt 8</code></pre>
+
+<p>OpenRLHF 把 agent_func 装到 vLLM 周围，每个 prompt 对应一个 agent rollout，中间多轮交互、最后一步反馈 reward。
+适合：</p>
+
+<ul>
+  <li>多轮工具调用（function calling）；</li>
+  <li>多轮反思 / 自我纠错；</li>
+  <li>代码执行环境（写代码 → 跑测试 → 修改）。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">10.8</span>多轮 VLM Agent</h2>
+
+<p>v0.10 进一步扩展到 VLM（视觉语言）。<code>examples/python/vlm_multiturn_agent.py</code>：每次交互 observation 可以是
+新的图像（如截图、相机帧），action 是模型生成的文本指令。</p>
+
+<p>使用脚本：</p>
+
+<pre><code>bash examples/scripts/train_vlm_math_hybrid_engine.sh</code></pre>
+
+<p>这是<strong>当前最前沿的 RLHF 形态</strong>——把 LLM Agent 引入"图像 → 推理 → 行动"完整闭环。</p>
+
+<h2 class="section"><span class="secnum">10.9</span>dataset 配置常用 flag</h2>
+
+<table>
+  <thead><tr><th>flag</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>--data.prompt_dataset</code></td>          <td>HF dataset 名或本地路径</td></tr>
+    <tr><td><code>--data.input_key</code></td>               <td>prompt 字段名</td></tr>
+    <tr><td><code>--data.label_key</code></td>               <td>ground truth 字段名</td></tr>
+    <tr><td><code>--data.apply_chat_template</code></td>     <td>用 tokenizer 的 chat template 拼</td></tr>
+    <tr><td><code>--data.max_len</code></td>                 <td>样本最大 token 数</td></tr>
+    <tr><td><code>--data.max_samples</code></td>             <td>取前 N 条（debug 用）</td></tr>
+    <tr><td><code>--data.prompt_split</code></td>            <td>HF dataset 的 split (默认 train)</td></tr>
+    <tr><td><code>--data.eval_dataset</code></td>            <td>验证集</td></tr>
+    <tr><td><code>--data.tokenizer_chat_template</code></td>  <td>覆盖默认 chat template</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">10.10</span>常用公开数据集</h2>
+
+<table>
+  <thead><tr><th>数据集</th><th>用途</th><th>HF ID</th></tr></thead>
+  <tbody>
+    <tr><td>prompt-collection</td>     <td>偏好对齐 prompts</td>     <td><code>OpenRLHF/prompt-collection-v0.1</code></td></tr>
+    <tr><td>preference-700k</td>       <td>RM 训练数据</td>          <td><code>OpenRLHF/preference_dataset_mixture2_and_safe_pku</code></td></tr>
+    <tr><td>RM-700k-pretrained</td>    <td>已训好的 RM</td>          <td><code>OpenRLHF/Llama-3-8b-rm-700k</code></td></tr>
+    <tr><td>SFT-mixture</td>           <td>已 SFT 好的模型</td>        <td><code>OpenRLHF/Llama-3-8b-sft-mixture</code></td></tr>
+    <tr><td>DAPO-Math-17K</td>          <td>数学题（GRPO 用）</td>      <td><code>zhuzilin/dapo-math-17k</code></td></tr>
+    <tr><td>OpenR1-Math</td>            <td>R1 风格数学题</td>          <td><code>open-r1/OpenR1-Math-220k</code></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">10.11</span>reward 调试的 3 个技巧</h2>
+
+<ol>
+  <li><strong>用 max_samples=8 dry run</strong>：先确认 reward_func 能正常返回，shape 对，类型对。</li>
+  <li><strong>把 extra_logs 打满</strong>：所有中间 reward 信号都写到 wandb，方便排查 reward hacking。</li>
+  <li><strong>跑一次 SFT 模型的 baseline</strong>：用 SFT 模型直接采样、过 reward_func，看分数分布。如果都 0 或都 1 说明数据 / 函数有问题。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">10.12</span>reward hacking 的早期信号</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>多半原因</th></tr></thead>
+  <tbody>
+    <tr><td>reward 飙升但 sample 质量降</td>           <td>reward function 有 bug 被钻漏洞</td></tr>
+    <tr><td>response 越来越长</td>                     <td>没有 length penalty</td></tr>
+    <tr><td>response 越来越短</td>                     <td>format reward 过强</td></tr>
+    <tr><td>response 中出现重复 pattern</td>          <td>reward 对某种结构有 spurious 偏好</td></tr>
+    <tr><td>训完模型不会答简单问题</td>                 <td>reward 数据 distribution 偏窄</td></tr>
+  </tbody>
+</table>
+
+<p>遇到这些现象，第一时间<strong>降低 lr + 升 KL coef</strong>，把 policy 拉回锚定。</p>
+
+<h2 class="section"><span class="secnum">10.13</span>Agent 接口源码锚（<code>openrlhf/utils/agent.py</code>）</h2>
+
+<p>ch06.14 提到了 <code>AgentExecutor</code>。"我要写一个多轮 agent" 时实际改的是这两个基类：</p>
+
+<table>
+  <thead><tr><th style="width:240px">基类</th><th>方法</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td rowspan="2"><code>AgentInstanceBase</code></td>     <td><code>reset(prompt, **kw) → observation</code></td>     <td>每条 prompt 开始时初始化 instance 状态</td></tr>
+    <tr>                                                        <td><code>step(action) → (observation, reward, done, info)</code></td><td>每步生成的 action 输入环境，返回反馈</td></tr>
+    <tr><td><code>AgentExecutorBase</code></td>                 <td><code>execute(prompt) → trajectory</code></td>          <td>编排"生成→step→生成"循环（一般用现成的 MultiTurnAgentExecutor 就够）</td></tr>
+  </tbody>
+</table>
+
+<p>典型 instance 实现（参考 <code>examples/python/agent_func.py</code>）：</p>
+
+<pre><code>class MathAgentInstance(AgentInstanceBase):
+    def reset(self, prompt, **kw):
+        self.problem = prompt
+        return {"prompt": prompt}
+
+    def step(self, action):
+        # action 是模型刚生成的 token / 字符串
+        # 返回工具调用结果作为下一轮 observation
+        if "&lt;tool_call&gt;" in action:
+            code = extract_code(action)
+            result = sandbox.run(code)
+            return {"prompt": result}, 0.0, False, {}
+        else:
+            answer_correct = check_answer(self.problem, action)
+            return {}, float(answer_correct), True, {"correct": answer_correct}</code></pre>
+
+<p>启用：<code>--reward.remote_url examples/python/agent_func.py --train.agent_async_enable</code>。OpenRLHF 自动给每条 prompt 起一个 instance，跑完整条 trajectory 后才进 RL。</p>
+
+<h2 class="section"><span class="secnum">10.14</span>VLM 多轮 agent（2026-04 新）</h2>
+
+<p>2026-04 之后 OpenRLHF 把 agent 框架扩到了 VLM。看 <code>vlm_multiturn_agent.py</code> 与默认文本 agent 的差异：</p>
+
+<table>
+  <thead><tr><th style="width:280px">能力</th><th>实现</th></tr></thead>
+  <tbody>
+    <tr><td>step 返回的 observation 含图像</td>      <td><code>{"prompt": "...", "images": [PIL.Image]}</code></td></tr>
+    <tr><td>多轮图像累积</td>                       <td><code>accumulate_mm_inputs()</code> 合并历次图像张量</td></tr>
+    <tr><td>screenshot 反馈</td>                    <td>用户 step 内调浏览器自动化 / GUI 截图作为下一轮 obs</td></tr>
+    <tr><td>VLM forward 路径</td>                    <td>Actor 自动检测 <code>images</code> 字段走 VLM forward</td></tr>
+  </tbody>
+</table>
+
+<p>用法：<code>--vlm_enable --reward.remote_url examples/python/vlm_multiturn_agent.py</code>。典型场景：网页 agent / GUI agent / 视觉推理。</p>
+
+<h2 class="section"><span class="secnum">10.15</span>Remote HTTP reward server 模式</h2>
+
+<p>"reward 在另一台机器上跑"这个需求很常见（外部沙箱 / 大型 RM）。OpenRLHF 通过 <code>--reward.remote_url http://...</code> 支持：</p>
+
+<table>
+  <thead><tr><th style="width:280px">特性</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td>协议</td>          <td>HTTP POST JSON，body 含 <code>queries / prompts / labels</code></td></tr>
+    <tr><td>响应</td>          <td>JSON <code>{"rewards": [...], "extra_logs": {...}}</code></td></tr>
+    <tr><td>批量</td>          <td>OpenRLHF 一次发 batch_size 个样本，server 一次性返回</td></tr>
+    <tr><td>超时</td>          <td><code>--reward.remote_timeout 600</code>（秒）</td></tr>
+    <tr><td>典型 server</td>    <td><code>openrlhf serve_rm</code> 起的 vLLM-based RM server</td></tr>
+  </tbody>
+</table>
+
+<p>"为什么不直接 RPC？" → HTTP 跨语言、跨集群最方便。reward server 可以是 Python / Rust / Go，OpenRLHF 端只看 JSON。</p>
+
+<h2 class="section"><span class="secnum">10.16</span>这章你需要带走的</h2>
+
+<ul>
+  <li>OpenRLHF reward 来源四种：RM 模型 / 本地函数 / Remote HTTP / Agent 函数；</li>
+  <li>函数签名固定：<code>reward_func(queries, prompts, labels, **kw) -&gt; {rewards, scores, extra_logs}</code>；</li>
+  <li>多 reward 加权组合在函数内做；</li>
+  <li>v0.10 新增的 Agent / VLM 模式让 RLHF 能做多轮交互；</li>
+  <li>调试 reward 必走 dry run + baseline + extra_logs 三连。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch09.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">算法：PPO / GRPO / RLOO / REINFORCE++</div>
+  </a>
+  <a class="next" href="ch11.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">常见错误与排查</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

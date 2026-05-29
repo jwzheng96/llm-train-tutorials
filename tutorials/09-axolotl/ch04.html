@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 4 章 · 配置文件结构 · Axolotl</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Axolotl</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装：Docker / Modal / 本地</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 QLoRA</a></li>
+    <li class="current"><a data-num="04" href="ch04.html">配置文件结构</a></li>
+    <li><a data-num="05" href="ch05.html">数据集格式与 type</a></li>
+    <li><a data-num="06" href="ch06.html">训练算法</a></li>
+    <li><a data-num="07" href="ch07.html">PEFT 与量化</a></li>
+    <li><a data-num="08" href="ch08.html">DeepSpeed / FSDP</a></li>
+    <li><a data-num="09" href="ch09.html">自定义 prompt 模板</a></li>
+    <li><a data-num="10" href="ch10.html">实战 Hermes 风格对话</a></li>
+    <li><a data-num="11" href="ch11.html">常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">导出与 Inference</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">Axolotl</a><span class="sep">›</span>第 4 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 04</div>
+  <h1>配置文件结构：YAML 字段全解</h1>
+  <div class="meta"><span>📌 commit <code>ab1a0d8</code></span><span>100+ 字段按 10 组归类</span></div>
+</div>
+
+<p class="lead">Axolotl 的核心就是 YAML，但字段数量爆炸。本章按功能分组讲透。</p>
+
+<h2 class="section"><span class="secnum">4.1</span>十组字段总览</h2>
+
+<table>
+  <thead><tr><th>组</th><th>典型字段</th></tr></thead>
+  <tbody>
+    <tr><td>模型</td><td>base_model / tokenizer_type / model_type</td></tr>
+    <tr><td>量化</td><td>load_in_4bit / load_in_8bit / bnb_4bit_*</td></tr>
+    <tr><td>PEFT</td><td>adapter / lora_r / lora_alpha / lora_target_modules</td></tr>
+    <tr><td>数据</td><td>datasets / val_set_size / dataset_prepared_path</td></tr>
+    <tr><td>序列</td><td>sequence_len / sample_packing / pad_to_sequence_len</td></tr>
+    <tr><td>训练</td><td>micro_batch_size / num_epochs / learning_rate / optimizer</td></tr>
+    <tr><td>分布式</td><td>deepspeed / fsdp / fsdp_config</td></tr>
+    <tr><td>性能</td><td>flash_attention / xformers_attention / gradient_checkpointing</td></tr>
+    <tr><td>RLHF</td><td>rl / dpo_beta / dpo_use_weighting</td></tr>
+    <tr><td>日志</td><td>output_dir / logging_steps / save_steps / wandb_*</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">4.2</span>模型组</h2>
+
+<pre><code>base_model: meta-llama/Meta-Llama-3-8B   # HF ID 或本地
+tokenizer_type: AutoTokenizer            # AutoTokenizer / LlamaTokenizer / ...
+trust_remote_code: false                  # 跑 InternLM/ChatGLM 等要 true
+model_type: AutoModelForCausalLM
+chat_template: llama3                     # llama3 / chatml / mistral / qwen / ...</code></pre>
+
+<h2 class="section"><span class="secnum">4.3</span>量化组</h2>
+
+<pre><code>load_in_4bit: true
+bnb_4bit_quant_type: nf4
+bnb_4bit_compute_dtype: bfloat16
+bnb_4bit_use_double_quant: true
+
+# 或
+load_in_8bit: true</code></pre>
+
+<h2 class="section"><span class="secnum">4.4</span>PEFT 组</h2>
+
+<pre><code>adapter: qlora                         # lora / qlora / "" 全参
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.05
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_proj
+  - up_proj
+  - down_proj
+lora_modules_to_save:                  # 这些层全参训
+  - embed_tokens
+  - lm_head
+lora_fan_in_fan_out: false
+peft_use_dora: false
+peft_use_rslora: false</code></pre>
+
+<h2 class="section"><span class="secnum">4.5</span>数据组</h2>
+
+<pre><code>datasets:
+  - path: tatsu-lab/alpaca
+    type: alpaca
+  - path: ./local.jsonl
+    type: chat_template
+    chat_template: llama3
+    field_messages: messages
+  - path: HuggingFaceH4/no_robots
+    type: sharegpt
+    split: train
+
+dataset_prepared_path: ./prepared       # tokenize 后缓存路径
+val_set_size: 0.02
+shuffle_merged_datasets: true</code></pre>
+
+<h2 class="section"><span class="secnum">4.6</span>序列组</h2>
+
+<pre><code>sequence_len: 4096
+sample_packing: true                    # 打包，省 padding
+pad_to_sequence_len: true               # 固定长度（packing 时建议）
+eval_sample_packing: false              # eval 时关掉</code></pre>
+
+<h2 class="section"><span class="secnum">4.7</span>训练组</h2>
+
+<pre><code>micro_batch_size: 2
+gradient_accumulation_steps: 8
+num_epochs: 2
+learning_rate: 2e-4
+optimizer: adamw_bnb_8bit
+lr_scheduler: cosine
+warmup_ratio: 0.03
+weight_decay: 0.0
+max_grad_norm: 1.0
+bf16: auto                              # auto / true / false
+fp16: false
+tf32: true                              # A100 上 GEMM 加速</code></pre>
+
+<h2 class="section"><span class="secnum">4.8</span>性能组</h2>
+
+<pre><code>flash_attention: true
+xformers_attention: false               # 二选一
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false                  # 推荐 false
+torch_compile: false                    # 跑稳了再开</code></pre>
+
+<h2 class="section"><span class="secnum">4.9</span>分布式组</h2>
+
+<pre><code>deepspeed: deepspeed_configs/zero2.json   # 路径或 inline
+# 或
+fsdp:
+  - full_shard
+  - auto_wrap
+fsdp_config:
+  fsdp_offload_params: false
+  fsdp_state_dict_type: SHARDED_STATE_DICT
+  fsdp_transformer_layer_cls_to_wrap: LlamaDecoderLayer</code></pre>
+
+<h2 class="section"><span class="secnum">4.10</span>RLHF 组</h2>
+
+<pre><code>rl: dpo                                  # dpo / kto / ipo / orpo / simpo / grpo
+dpo_beta: 0.1
+dpo_use_weighting: false
+rl_beta: 0.1                              # 通用 beta（trl 风格）</code></pre>
+
+<h2 class="section"><span class="secnum">4.11</span>日志 / 检查点组</h2>
+
+<pre><code>output_dir: ./out
+logging_steps: 10
+save_steps: 200
+save_total_limit: 3
+evaluation_strategy: steps
+eval_steps: 200
+wandb_project: my-axolotl
+wandb_name: llama3-qlora-v1
+wandb_log_model: checkpoint              # 把 ckpt 也传 wandb</code></pre>
+
+<h2 class="section"><span class="secnum">4.12</span><code>AxolotlInputConfig</code>：Pydantic schema 是契约</h2>
+
+<p>v2026 之后所有 YAML 字段都被 <code>src/axolotl/utils/schemas/config.py</code> 的 <strong><code>AxolotlInputConfig</code></strong>（Pydantic BaseModel）严格校验。schema 模块按 mixin 拆分：</p>
+
+<table>
+  <thead><tr><th style="width:240px">schema 模块</th><th>位置</th><th>覆盖字段</th></tr></thead>
+  <tbody>
+    <tr><td><code>config.py</code></td>          <td><code>schemas/config.py</code></td>          <td>主入口 + 各 mixin 组合</td></tr>
+    <tr><td><code>datasets.py</code></td>         <td><code>schemas/datasets.py</code></td>        <td>SFTDataset / DPODataset / KTODataset / StepwiseSupervisedDataset / SyntheticDataset 5 个类型联合</td></tr>
+    <tr><td><code>enums.py</code></td>            <td><code>schemas/enums.py</code></td>           <td>RLType / ChatTemplate / CustomOptimizers / TrainingMode 等</td></tr>
+    <tr><td><code>model.py</code></td>            <td><code>schemas/model.py</code></td>          <td>base_model / tokenizer / attention 实现 / dtype</td></tr>
+    <tr><td><code>training.py</code></td>          <td><code>schemas/training.py</code></td>       <td>训练超参</td></tr>
+    <tr><td><code>peft.py</code></td>              <td><code>schemas/peft.py</code></td>           <td>LoRA / QLoRA / DoRA 字段</td></tr>
+    <tr><td><code>trl.py</code></td>              <td><code>schemas/trl.py</code></td>             <td>RLHF 配置（继承 TRL config）</td></tr>
+    <tr><td><code>quantization.py</code></td>      <td><code>schemas/quantization.py</code></td>   <td>QAT / PTQ 字段</td></tr>
+    <tr><td><code>multimodal.py</code></td>        <td><code>schemas/multimodal.py</code></td>     <td>vision / audio processor 字段</td></tr>
+    <tr><td><code>validation.py</code></td>        <td><code>schemas/validation.py</code></td>     <td>跨字段 ValidationMixin（torch 版本检查、flex_attn 兼容等）</td></tr>
+  </tbody>
+</table>
+
+<p>看 schema 比 grep yaml 字段更准——<strong>"我的 YAML 报 pydantic.ValidationError，怎么查？"</strong>：</p>
+
+<ol>
+  <li>报错里 <code>loc: [datasets, 0, type]</code> 这种路径，定位到 schemas/datasets.py 对应字段；</li>
+  <li>或运行 <code>axolotl config-schema --field datasets</code> 直接 dump 该字段的合法形态；</li>
+  <li>跨字段 validator 在 <code>config.py:1402+</code>（model_validator 装饰器）。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">4.13</span><code>rl</code> 字段决定整套 schema 走哪条路</h2>
+
+<p>YAML 顶层 <code>rl</code> 字段是<strong>整份 config 的总开关</strong>，影响：</p>
+
+<table>
+  <thead><tr><th style="width:140px"><code>rl</code> 值</th><th>用的 Builder</th><th>dataset schema</th><th>额外字段</th></tr></thead>
+  <tbody>
+    <tr><td>不写 / null</td>      <td><code>HFCausalTrainerBuilder</code></td>     <td><code>SFTDataset</code></td>          <td>—</td></tr>
+    <tr><td><code>dpo</code></td>  <td><code>HFRLTrainerBuilder → AxolotlDPOTrainer</code></td>     <td><code>DPODataset</code>（要 <code>field_chosen / field_rejected</code>）</td><td><code>dpo_beta / dpo_use_weighting</code></td></tr>
+    <tr><td><code>ipo</code></td>  <td>同上但 loss 变形</td>                                      <td><code>DPODataset</code></td>          <td>—</td></tr>
+    <tr><td><code>kto</code></td>  <td><code>AxolotlKTOTrainer</code></td>                       <td><code>KTODataset</code>（要 <code>field_label</code>）</td>     <td><code>kto_desirable_weight / kto_undesirable_weight</code></td></tr>
+    <tr><td><code>orpo</code></td> <td><code>AxolotlORPOTrainer</code></td>                      <td><code>SFTDataset</code>（用 ORPO prompt strategy）</td>          <td><code>orpo_alpha</code></td></tr>
+    <tr><td><code>simpo</code></td><td><code>AxolotlCPOTrainer</code></td>                       <td><code>SFTDataset</code></td>          <td><code>simpo_gamma</code></td></tr>
+    <tr><td><code>grpo</code> / <code>gdpo</code></td><td><code>AxolotlGRPOTrainer</code> / <code>AxolotlAsyncGRPOTrainer</code></td><td><code>SFTDataset</code>（在线生成）</td><td><code>reward_funcs / num_generations / max_completion_length</code></td></tr>
+    <tr><td><code>ebft</code></td>  <td><code>EBFTStrategy</code></td>                          <td><code>SFTDataset</code></td>          <td>能量基特征对齐参数</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">4.14</span>派生字段：YAML 不写但运行时被算出来</h2>
+
+<table>
+  <thead><tr><th style="width:280px">YAML 你写</th><th>运行时派生</th></tr></thead>
+  <tbody>
+    <tr><td><code>load_in_4bit: true</code></td>                       <td>自动选 BNB Linear4bit + 强制 <code>adapter: qlora</code>（如果 adapter 没写）</td></tr>
+    <tr><td><code>sample_packing: true</code></td>                    <td>选 multipack collator + 启用 flash-attn 兼容</td></tr>
+    <tr><td><code>rl: dpo + 没传 dpo_beta</code></td>                  <td><code>dpo_beta=0.1</code> 默认</td></tr>
+    <tr><td><code>chat_template: llama3</code></td>                   <td>tokenizer 自动 patch chat_template Jinja，<code>train_on_inputs=False</code></td></tr>
+    <tr><td><code>flash_attention: true + sample_packing: true</code></td><td>启用 multipack flash-attn patch（不开 sample_packing 时仅普通 fa2）</td></tr>
+    <tr><td><code>adapter: qlora</code></td>                          <td><code>load_in_4bit=true</code> 强制；prepare_model_for_kbit_training 自动调</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">4.15</span>这章你需要带走的</h2>
+<ul>
+  <li>Axolotl YAML 字段按 <strong>10 组</strong>归类；</li>
+  <li>核心 12 字段足以覆盖大多数场景；</li>
+  <li>不确定时跑一次后看 <code>./out/config.yml</code> 看默认值；</li>
+  <li>RLHF 也是同一份 YAML 加一个 <code>rl: dpo</code>。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch03.html"><div class="direction">← 上一章</div><div class="title">快速上手 QLoRA</div></a>
+  <a class="next" href="ch05.html"><div class="direction">下一章 →</div><div class="title">数据集格式与 type</div></a>
+</div>
+</main></div></body></html>

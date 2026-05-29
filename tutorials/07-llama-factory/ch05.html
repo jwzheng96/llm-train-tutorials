@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 5 章 · 配置系统 · LLaMA-Factory</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">LLaMA-Factory</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">环境准备与安装</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：跑通你的第一次 LoRA SFT</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：6 类 args / template / …</a></li>
+      <li class="current"><a data-num="05" href="ch05.html">配置系统：YAML 全字段拆解</a></li>
+      <li><a data-num="06" href="ch06.html">SFT：全参 / LoRA / QLoRA / 长上下文</a></li>
+      <li><a data-num="07" href="ch07.html">DPO / ORPO / SimPO：偏好对齐</a></li>
+      <li><a data-num="08" href="ch08.html">PPO 与 GRPO：RLHF 全流程</a></li>
+      <li><a data-num="09" href="ch09.html">多模态：LLaVA / Qwen2-VL / Qwen…</a></li>
+      <li><a data-num="10" href="ch10.html">加速集成：DeepSpeed / FSDP / Uns…</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与调试</a></li>
+      <li><a data-num="12" href="ch12.html">模型导出：merge、量化、推理服务</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：Trainer 继承链与文件地图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">LLaMA-Factory</a>
+  <span class="sep">›</span>
+  第 5 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 05</div>
+  <h1>配置系统：YAML 全字段拆解</h1>
+  <div class="meta"><span>📌 本章字段名与默认值来自 src/llamafactory/hparams/ · commit 01398eb18dd4 。 框架还在快速迭代， 不识别的字段先去 grep -rn &lt;字段名&gt; src/llamafactory/hparams/ 。</span></div>
+</div>
+
+<p>第 4 章解释了 LLaMA-Factory 把所有参数切成 <strong>6 类 dataclass</strong> 的设计。本章按这 6 类的顺序，把 YAML 里能写的字段过一遍。你不需要现在就记住每一个，只需要知道<strong>"这个字段写错了应该去哪个文件里找说明"</strong>。</p>
+
+<h2>5.1 YAML / CLI 解析的总入口</h2>
+
+<p>所有训练 YAML 都会经过 <code>src/llamafactory/hparams/parser.py</code> 中的 <code>get_train_args()</code>。它做三件事：</p>
+
+<ol>
+  <li>把 YAML / CLI / 环境变量合并成一个扁平的 dict；</li>
+  <li>调用 HuggingFace <code>HfArgumentParser</code> 分别填充 6 个 dataclass；</li>
+  <li>跑各类 <code>__post_init__()</code> 做合法性校验（比如 <code>quantization_bit</code> 必须配 <code>quantization_method</code>）。</li>
+</ol>
+
+<p>看到 <code>ValueError: ... must be set when ...</code> 这类报错，几乎都是 <code>__post_init__()</code> 抛的，直接 grep 报错文案就能定位到代码位置。</p>
+
+<h2>5.2 ModelArguments：模型相关</h2>
+
+<table>
+  <thead><tr><th style="width:220px">字段</th><th style="width:110px">默认</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>model_name_or_path</code></td>          <td>必填</td>     <td>HF / ModelScope 仓库 ID 或本地路径</td></tr>
+    <tr><td><code>adapter_name_or_path</code></td>        <td><code>null</code></td><td>已有 LoRA adapter 的路径，可多个用逗号</td></tr>
+    <tr><td><code>cache_dir</code></td>                   <td><code>null</code></td><td>HF 缓存目录覆盖</td></tr>
+    <tr><td><code>trust_remote_code</code></td>           <td><code>false</code></td><td>是否信任模型仓库里的自定义代码</td></tr>
+    <tr><td><code>use_fast_tokenizer</code></td>          <td><code>true</code></td>  <td>用 Rust 实现的 fast tokenizer</td></tr>
+    <tr><td><code>resize_vocab</code></td>                <td><code>false</code></td><td>SFT 时若数据有新 special token，自动 resize embedding</td></tr>
+    <tr><td><code>split_special_tokens</code></td>        <td><code>false</code></td><td>tokenize 时拆 special token</td></tr>
+    <tr><td><code>flash_attn</code></td>                  <td><code>"auto"</code></td><td><code>auto / disabled / fa2 / sdpa</code></td></tr>
+    <tr><td><code>moe_aux_loss_coef</code></td>           <td><code>null</code></td><td>MoE 的辅助负载均衡 loss 权重</td></tr>
+    <tr><td><code>quantization_method</code></td>         <td><code>bnb</code></td>  <td>on-the-fly 量化方法：<code>bnb / hqq / eetq</code></td></tr>
+    <tr><td><code>quantization_bit</code></td>            <td><code>null</code></td><td>4 / 8，决定是 QLoRA / int8-LoRA</td></tr>
+    <tr><td><code>quantization_type</code></td>           <td><code>nf4</code></td>  <td><code>fp4 / nf4</code>，bnb int4 时</td></tr>
+    <tr><td><code>double_quantization</code></td>         <td><code>true</code></td> <td>bnb int4 的二次量化</td></tr>
+    <tr><td><code>image_max_pixels</code></td>            <td><code>768*768</code></td><td>多模态时单图最大像素</td></tr>
+    <tr><td><code>video_max_pixels</code></td>            <td><code>128*128</code></td><td>多模态时单帧最大像素</td></tr>
+  </tbody>
+</table>
+
+<p>量化字段之间的相互约束（来自 <code>QuantizationArguments.__post_init__</code>）：</p>
+
+<ul>
+  <li><code>quantization_bit ∈ {4,8}</code> 且 <code>quantization_method = bnb</code> → 需要 <code>bitsandbytes &gt;= 0.43</code>；</li>
+  <li><code>quantization_method = hqq</code> 需要装 <code>hqq</code>；</li>
+  <li>导出 <code>export_quantization_bit</code> 必须配 <code>export_quantization_dataset</code>（不然量化校准数据无来源）。</li>
+</ul>
+
+<h2>5.3 DataArguments：数据相关</h2>
+
+<table>
+  <thead><tr><th style="width:220px">字段</th><th style="width:110px">默认</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>dataset</code></td>                    <td>必填</td>     <td>逗号分隔多个 dataset 注册名</td></tr>
+    <tr><td><code>eval_dataset</code></td>               <td><code>null</code></td><td>验证集，留空则从 train 里切</td></tr>
+    <tr><td><code>dataset_dir</code></td>                <td><code>data</code></td>  <td><code>dataset_info.json</code> 所在目录</td></tr>
+    <tr><td><code>template</code></td>                   <td>必填</td>     <td>对话模板，必须和基座匹配</td></tr>
+    <tr><td><code>cutoff_len</code></td>                 <td>1024</td>    <td>样本最大 token 数，超出截断</td></tr>
+    <tr><td><code>max_samples</code></td>                <td><code>null</code></td><td>每个 dataset 取前 N 条，常用于 debug</td></tr>
+    <tr><td><code>preprocessing_num_workers</code></td>  <td><code>null</code></td><td>tokenize 并行进程数</td></tr>
+    <tr><td><code>dataloader_num_workers</code></td>     <td>0</td>       <td>训练时 DataLoader worker；Windows 必须设 0</td></tr>
+    <tr><td><code>packing</code></td>                    <td><code>null</code></td><td>开启样本拼接、效率明显提高</td></tr>
+    <tr><td><code>neat_packing</code></td>               <td><code>false</code></td><td>带 attention mask 的 packing，需要 FlashAttention 2</td></tr>
+    <tr><td><code>train_on_prompt</code></td>            <td><code>false</code></td><td>是否对 prompt 部分计 loss（默认只对 response 计）</td></tr>
+    <tr><td><code>mask_history</code></td>               <td><code>false</code></td><td>多轮对话只学最后一轮</td></tr>
+    <tr><td><code>val_size</code></td>                   <td>0</td>       <td>从训练集切多少做验证（0 表示不切）</td></tr>
+  </tbody>
+</table>
+
+<h2>5.4 FinetuningArguments：选算法 + 算法参数</h2>
+
+<p>这是 LLaMA-Factory 最大的 dataclass，分成 <strong>FreezeArgs / LoraArgs / RLHFArgs / Galore... + 顶层 FinetuningArgs</strong> 五块。下面按用得最多的字段挑：</p>
+
+<h3>顶层选择</h3>
+<table>
+  <thead><tr><th style="width:220px">字段</th><th style="width:140px">取值</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>stage</code></td>              <td><code>pt / sft / rm / ppo / dpo / kto</code></td><td>训练阶段（第 4 章已讲）</td></tr>
+    <tr><td><code>finetuning_type</code></td>    <td><code>full / lora / freeze</code></td><td>动模型的范围</td></tr>
+    <tr><td><code>do_train</code></td>           <td><code>true / false</code></td><td>训练开关</td></tr>
+    <tr><td><code>use_galore</code></td>         <td><code>false</code></td><td>开启 GaLore 梯度低秩近似</td></tr>
+    <tr><td><code>use_apollo</code></td>         <td><code>false</code></td><td>开启 APOLLO 低秩优化器</td></tr>
+    <tr><td><code>use_badam</code></td>          <td><code>false</code></td><td>BAdam 块坐标</td></tr>
+    <tr><td><code>use_swanlab</code></td>        <td><code>false</code></td><td>开启 SwanLab 跟踪</td></tr>
+  </tbody>
+</table>
+
+<h3>LoRA / QLoRA 段（finetuning_type=lora 才生效）</h3>
+<table>
+  <thead><tr><th style="width:220px">字段</th><th style="width:110px">默认</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>lora_rank</code></td>              <td>8</td>     <td>低秩维度 $r$</td></tr>
+    <tr><td><code>lora_alpha</code></td>             <td><code>2*lora_rank</code></td><td>缩放系数 $\alpha$</td></tr>
+    <tr><td><code>lora_dropout</code></td>           <td>0.0</td>   <td>LoRA dropout</td></tr>
+    <tr><td><code>lora_target</code></td>            <td><code>"all"</code></td><td>目标 Linear 名字，多个用逗号；<code>all</code> = 全部 Linear</td></tr>
+    <tr><td><code>additional_target</code></td>      <td><code>null</code></td><td>额外要训的模块（如 lm_head、embed_tokens）</td></tr>
+    <tr><td><code>loraplus_lr_ratio</code></td>      <td><code>null</code></td><td>开 LoRA+ 时，$B$ 矩阵的 LR 倍数</td></tr>
+    <tr><td><code>use_rslora</code></td>             <td><code>false</code></td><td>Rank-Stabilized LoRA</td></tr>
+    <tr><td><code>use_dora</code></td>               <td><code>false</code></td><td>DoRA（解耦方向 + 模长）</td></tr>
+    <tr><td><code>pissa_init</code></td>             <td><code>false</code></td><td>PiSSA 初始化</td></tr>
+    <tr><td><code>pissa_iter</code></td>             <td>16</td>    <td>PiSSA SVD 迭代次数</td></tr>
+    <tr><td><code>create_new_adapter</code></td>     <td><code>false</code></td><td>继续训时是否新建 adapter，避免覆盖</td></tr>
+  </tbody>
+</table>
+
+<h3>RLHF 段（stage ∈ {dpo,kto,orpo,ppo,rm} 才生效）</h3>
+<table>
+  <thead><tr><th style="width:220px">字段</th><th style="width:110px">默认</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>pref_beta</code></td>            <td>0.1</td>        <td>DPO 系正则系数 $\beta$</td></tr>
+    <tr><td><code>pref_loss</code></td>            <td><code>sigmoid</code></td><td><code>sigmoid (DPO) / orpo / simpo / hinge / ipo / kto_pair</code></td></tr>
+    <tr><td><code>pref_ftx</code></td>             <td>0.0</td>        <td>DPO 时再叠加一项 SFT loss 的权重</td></tr>
+    <tr><td><code>reward_model</code></td>         <td><code>null</code></td><td>PPO 时奖励模型路径</td></tr>
+    <tr><td><code>reward_model_type</code></td>    <td><code>lora</code></td>  <td><code>lora / full / api</code></td></tr>
+    <tr><td><code>ppo_buffer_size</code></td>      <td>1</td>          <td>PPO mini-batch 缓冲</td></tr>
+    <tr><td><code>ppo_epochs</code></td>           <td>4</td>          <td>每批 PPO 更新轮数</td></tr>
+    <tr><td><code>ppo_score_norm</code></td>       <td><code>false</code></td><td>是否对 reward 做归一化</td></tr>
+    <tr><td><code>ppo_target</code></td>           <td>6.0</td>        <td>自适应 KL 控制器的目标</td></tr>
+  </tbody>
+</table>
+
+<h2>5.5 TrainingArguments：训练循环</h2>
+
+<p>这一类直接继承自 <code>transformers.TrainingArguments</code>，能用的字段非常多，只列工程上几乎每次都要写的几个：</p>
+
+<table>
+  <thead><tr><th style="width:280px">字段</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>output_dir</code></td>                   <td>checkpoint / 日志保存目录</td></tr>
+    <tr><td><code>per_device_train_batch_size</code></td>  <td>单卡 micro batch</td></tr>
+    <tr><td><code>gradient_accumulation_steps</code></td>  <td>梯度累积，等价"虚拟扩大 batch"</td></tr>
+    <tr><td><code>learning_rate</code></td>                <td>LoRA 推荐 <code>1e-4</code>～<code>2e-4</code>；全参 <code>1e-5</code></td></tr>
+    <tr><td><code>num_train_epochs</code></td>             <td>训练轮次；和 <code>max_steps</code> 二选一</td></tr>
+    <tr><td><code>lr_scheduler_type</code></td>            <td><code>cosine / linear / constant / ...</code></td></tr>
+    <tr><td><code>warmup_ratio</code></td>                 <td>warmup 占总步数比例</td></tr>
+    <tr><td><code>bf16</code> / <code>fp16</code></td>     <td>混合精度选项</td></tr>
+    <tr><td><code>gradient_checkpointing</code></td>       <td>用时间换显存</td></tr>
+    <tr><td><code>logging_steps</code></td>                <td>多少步打印一次</td></tr>
+    <tr><td><code>save_steps</code></td>                   <td>多少步保存一次</td></tr>
+    <tr><td><code>save_total_limit</code></td>             <td>最多保留几份 checkpoint</td></tr>
+    <tr><td><code>ddp_timeout</code></td>                  <td>DDP 通信超时，长样本时调大</td></tr>
+    <tr><td><code>resume_from_checkpoint</code></td>       <td>断点续训路径</td></tr>
+    <tr><td><code>report_to</code></td>                    <td><code>none / wandb / tensorboard / swanlab / mlflow</code></td></tr>
+  </tbody>
+</table>
+
+<h2>5.6 GeneratingArguments：推理 / chat / api 共用</h2>
+
+<p>训练 YAML 通常不写这些；它们出现在 <code>llamafactory-cli chat</code> / <code>api</code> / <code>predict</code> 时。</p>
+
+<table>
+  <thead><tr><th style="width:220px">字段</th><th style="width:110px">默认</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>do_sample</code></td>     <td><code>true</code></td>  <td>开 sampling</td></tr>
+    <tr><td><code>temperature</code></td>   <td>0.95</td>                <td>采样温度</td></tr>
+    <tr><td><code>top_p</code></td>         <td>0.7</td>                 <td>nucleus 采样阈值</td></tr>
+    <tr><td><code>top_k</code></td>         <td>50</td>                  <td>top-k 截断</td></tr>
+    <tr><td><code>num_beams</code></td>     <td>1</td>                   <td>beam search 数</td></tr>
+    <tr><td><code>max_new_tokens</code></td><td>512</td>                 <td>生成最大新 token 数</td></tr>
+    <tr><td><code>repetition_penalty</code></td><td>1.0</td>             <td>重复惩罚</td></tr>
+    <tr><td><code>length_penalty</code></td><td>1.0</td>                 <td>长度惩罚（仅 beam）</td></tr>
+    <tr><td><code>default_system</code></td><td><code>null</code></td>   <td>覆盖模板自带的 system prompt</td></tr>
+  </tbody>
+</table>
+
+<h2>5.7 EvaluationArguments：评测</h2>
+
+<table>
+  <thead><tr><th style="width:220px">字段</th><th style="width:110px">默认</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>task</code></td>     <td>必填</td>                       <td><code>mmlu_test / ceval_validation / cmmlu_test ...</code></td></tr>
+    <tr><td><code>task_dir</code></td> <td><code>evaluation</code></td>   <td>放评测数据的目录</td></tr>
+    <tr><td><code>lang</code></td>     <td><code>en</code></td>            <td><code>en / zh</code></td></tr>
+    <tr><td><code>n_shot</code></td>   <td>5</td>                          <td>few-shot 数</td></tr>
+    <tr><td><code>save_dir</code></td> <td><code>null</code></td>          <td>结果保存目录</td></tr>
+  </tbody>
+</table>
+
+<h2>5.8 把一份 YAML 翻译给"非工程"同事</h2>
+
+<p>第 3 章那份默认 SFT YAML，可以这样口语化解读：</p>
+
+<table>
+  <thead><tr><th style="width:250px">YAML 行</th><th>翻译</th></tr></thead>
+  <tbody>
+    <tr><td><code>model_name_or_path: Qwen/Qwen3-4B-Instruct-2507</code></td><td>"从 Qwen3-4B-Instruct 这个基座开始"</td></tr>
+    <tr><td><code>stage: sft, finetuning_type: lora</code></td><td>"做监督微调，只动 LoRA 层"</td></tr>
+    <tr><td><code>lora_rank: 8, lora_target: all</code></td><td>"LoRA 秩=8，给所有 Linear 都加旁路"</td></tr>
+    <tr><td><code>dataset: identity,alpaca_en_demo</code></td><td>"喂这两个数据集，拼接后训"</td></tr>
+    <tr><td><code>template: qwen3_nothink</code></td><td>"按 Qwen3 的对话格式包裹（关掉 think 模式）"</td></tr>
+    <tr><td><code>cutoff_len: 2048</code></td><td>"每条样本最长 2048 token"</td></tr>
+    <tr><td><code>per_device_train_batch_size: 1, gradient_accumulation_steps: 8</code></td><td>"单卡 micro=1，累 8 次才反传一次"</td></tr>
+    <tr><td><code>learning_rate: 1.0e-4, lr_scheduler_type: cosine, warmup_ratio: 0.1</code></td><td>"用 1e-4 学习率，cosine schedule，前 10% 步 warmup"</td></tr>
+    <tr><td><code>num_train_epochs: 3.0, bf16: true</code></td><td>"训 3 轮，用 bfloat16 混精"</td></tr>
+  </tbody>
+</table>
+
+<p>掌握这一层"YAML → 自然语言"的翻译能力，<strong>你看任何别人公开的 LLaMA-Factory 配置都不会再迷糊</strong>。</p>
+
+<h2>5.10 派生字段：YAML 不写但运行时存在</h2>
+
+<p>ch04.10 已经讲过这个概念——这里给和具体 YAML 字段对应的"运行时实际值"对照表，写 config 时配对着看：</p>
+
+<table>
+  <thead><tr><th style="width:240px">YAML 你写</th><th>派生 / 自动调整</th><th>什么时候坑你</th></tr></thead>
+  <tbody>
+    <tr><td><code>bf16: true</code></td>                            <td><code>model_args.compute_dtype = torch.bfloat16</code>；自动决定 BNB <code>bnb_4bit_compute_dtype</code></td><td>同时写 <code>fp16: true</code> 会冲突</td></tr>
+    <tr><td><code>cutoff_len: 4096</code></td>                       <td><code>model_args.model_max_length = 4096</code>；触发 RoPE 检查</td><td>超过模型原生 max_position_embeddings 时要配 <code>rope_scaling</code></td></tr>
+    <tr><td><code>neat_packing: true</code></td>                     <td>自动 <code>packing: true</code>；<code>cutoff_len -= 1</code>；<code>block_diag_attn: true</code>；要求 FlashAttention-2</td><td>没装 fa2 时启动报错</td></tr>
+    <tr><td><code>lora_rank: 16</code></td>                          <td><code>lora_alpha = 32</code>（如未显式给）</td><td>—</td></tr>
+    <tr><td><code>stage: pt</code></td>                              <td>自动 <code>packing: true</code>（预训练默认拼）</td><td>—</td></tr>
+    <tr><td><code>stage: dpo, pref_loss: simpo</code></td>            <td><code>use_ref_model = False</code>（SimPO 不需要 ref）</td><td>同时配 <code>ref_model</code> 时会被无视，浪费显存</td></tr>
+    <tr><td><code>stage: dpo, pref_loss: sigmoid</code></td>          <td><code>use_ref_model = True</code></td><td>没配 <code>ref_model</code> 时框架会自动用 base 模型当 ref</td></tr>
+    <tr><td><code>quantization_bit: 4</code></td>                    <td>BNB 时 <code>bnb_4bit_quant_storage = compute_dtype</code>（FSDP+QLoRA 必须这个值）</td><td>—</td></tr>
+    <tr><td><code>deepspeed: examples/.../ds_z3_config.json</code></td><td><code>low_cpu_mem_usage = False</code>；<code>device_map = None</code></td><td>ZeRO-3 与 <code>quantization_bit</code> 冲突（除 MXFP4/FP8 外）</td></tr>
+  </tbody>
+</table>
+
+<h2>5.11 OFT / OFTv2 字段（2025-08 新增）</h2>
+
+<p>OFT（Orthogonal Fine-Tuning）是 LoRA 之外的新 PEFT 路径，仓库通过 <code>FinetuningArguments → OFTArguments</code> mixin 提供。启用：<code>finetuning_type: oft</code>。</p>
+
+<table>
+  <thead><tr><th style="width:200px">字段</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>oft_rank</code></td>             <td>OFT 旋转矩阵秩</td></tr>
+    <tr><td><code>oft_block_size</code></td>        <td>分块大小（OFTv2 关键参数）</td></tr>
+    <tr><td><code>module_dropout</code></td>        <td>OFT 专用 dropout（不是 lora_dropout）</td></tr>
+    <tr><td><code>oft_target</code></td>             <td>目标模块，写法同 <code>lora_target</code></td></tr>
+  </tbody>
+</table>
+
+<p>OFT 和 LoRA 互斥（同 <code>finetuning_type</code> 只能选一种）；但都通过同一个 <code>init_adapter()</code> 入口走 PEFT 库。ch06.10 会展开实际差异。</p>
+
+<h2>5.12 新优化器字段：APOLLO / Muon</h2>
+
+<p>2025-01 (APOLLO) 与 2025-04 (Muon) 引入两个新优化器，都通过 <code>FinetuningArguments</code> 启用。</p>
+
+<table>
+  <thead><tr><th style="width:240px">字段</th><th>含义</th><th>典型值</th></tr></thead>
+  <tbody>
+    <tr><td><code>use_apollo</code></td>                <td>启用 APOLLO（Hessian-aware 低秩优化器）</td><td><code>false</code></td></tr>
+    <tr><td><code>apollo_target</code></td>             <td>目标模块（all / 列表）</td><td><code>all</code></td></tr>
+    <tr><td><code>apollo_rank</code></td>               <td>低秩维度</td><td>256</td></tr>
+    <tr><td><code>apollo_proj</code></td>               <td>投影方向（同 galore_proj_type）</td><td>—</td></tr>
+    <tr><td><code>apollo_update_interval</code></td>    <td>投影更新间隔</td><td>200</td></tr>
+    <tr><td><code>apollo_layerwise</code></td>           <td>每层独立 optimizer 字典；要求 <code>gradient_accumulation_steps=1</code></td><td><code>false</code></td></tr>
+    <tr><td><code>optim: muon</code></td>                 <td>启用 Muon（写在 <code>TrainingArguments.optim</code> 字段）</td><td>—</td></tr>
+  </tbody>
+</table>
+
+<p>Muon 是 newton-schulz 风格的二阶优化器，不通过 use_* flag，而是直接 <code>optim: muon</code>（同 <code>adamw_torch / adamw_bnb_8bit / adafactor</code> 一类）。配置最简洁。</p>
+
+<h2>5.13 DeepSpeed / FSDP 字段对接</h2>
+
+<p>LLaMA-Factory 自己不维护 ZeRO 实现，这些走 HF Trainer：</p>
+
+<table>
+  <thead><tr><th style="width:200px">字段</th><th>对应行为</th></tr></thead>
+  <tbody>
+    <tr><td><code>deepspeed</code></td>                <td>指向 ds_config.json 路径；HF Trainer 自动接管</td></tr>
+    <tr><td><code>fsdp</code></td>                     <td>HF Trainer 的 FSDP 字符串配置（"full_shard auto_wrap" 等）</td></tr>
+    <tr><td><code>fsdp_config</code></td>              <td>更细的 FSDP 设置（min_num_params / state_dict_type 等）</td></tr>
+    <tr><td><code>use_hyper_parallel</code></td>       <td>启用 HyperParallel FSDP2 路径（新版）</td></tr>
+    <tr><td><code>use_mca</code></td>                  <td>启用 Megatron-core 后端（2025-10 接入）</td></tr>
+  </tbody>
+</table>
+
+<p>本书 ch10 完整对比这几种加速后端的取舍。</p>
+
+<h2>5.14 字段查不到怎么办</h2>
+
+<ol>
+  <li><code>grep -rn '"&lt;字段名&gt;"' src/llamafactory/hparams/</code> —— 看它在哪个 dataclass；</li>
+  <li>找不到 → 看是不是 HF <code>TrainingArguments</code> 自带的，去 <code>transformers</code> 仓库找；</li>
+  <li>再找不到 → 可能是新版才加的，<code>git log -p src/llamafactory/hparams/</code> 看历史；</li>
+  <li>都不是 → YAML 拼写错了，会被忽略，<strong>不会报错</strong>。这是新手最容易踩的坑。</li>
+</ol>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch04.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">核心概念：6 类 args / template / stage / data registry</div>
+  </a>
+  <a class="next" href="ch06.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">SFT：全参 / LoRA / QLoRA / 长上下文</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

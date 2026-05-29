@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>verl · 中文 Tutorial 入门书</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">verl</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：单机 GRPO 例子</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：Controller / WorkerGro…</a></li>
+      <li><a data-num="05" href="ch05.html">HybridFlow 架构详解</a></li>
+      <li><a data-num="06" href="ch06.html">训练后端：FSDP / Megatron 两条路</a></li>
+      <li><a data-num="07" href="ch07.html">采样后端：vLLM / SGLang / Tensor…</a></li>
+      <li><a data-num="08" href="ch08.html">配置系统：Hydra YAML</a></li>
+      <li><a data-num="09" href="ch09.html">算法：PPO / GRPO / DAPO 及变体</a></li>
+      <li><a data-num="10" href="ch10.html">自定义算法与 reward</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与性能调优</a></li>
+      <li><a data-num="12" href="ch12.html">案例：长思考链 GRPO（R1 风格）</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：调用栈与文件地图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  verl
+</div>
+
+<div class="hero">
+  <h1>verl</h1>
+  <p class="tagline">中文 Tutorial 入门书</p>
+</div>
+
+<div class="chapter-meta">
+  <strong>📌 版本基线：</strong> <code>verl-project/verl</code> · <code>main</code> · commit <code>9c38b8bb1876</code> (2026-05-26) · 详见 <a href="../../VERSIONS.html">版本基线表</a>。
+  <br><strong>仓库变更</strong>：原 <code>volcengine/verl</code> 已迁移到 <code>verl-project/verl</code>，旧 URL 可经重定向访问。
+</div>
+
+<blockquote>
+  <p><strong>面向</strong>：想用国产框架做"千亿模型 RLHF"的工程师；研究混合 actor-learner 架构（HybridFlow 论文）的同学。</p>
+  <p><strong>前置</strong>：理解 PPO/GRPO；用过 Ray；最好读过 verl 的 HybridFlow 论文。</p>
+</blockquote>
+
+<h2>本书的目标</h2>
+<ul>
+  <li>看懂 HybridFlow 论文里"controller + worker"的实现到底是怎么落到代码里的；</li>
+  <li>在多机多卡上训 Qwen / Llama 大模型的 GRPO / PPO；</li>
+  <li>自定义新的训练算法 / reward / 采样后端。</li>
+</ul>
+
+<h2>目录</h2>
+<table class="toc-table">
+  <thead><tr><th style="width:78px">章节</th><th>标题</th><th style="width:90px">状态</th></tr></thead>
+  <tbody>
+    <tr><td>序</td>      <td>HybridFlow 究竟解决了什么</td><td>✅</td></tr>
+    <tr><td>第 1 章</td> <td><a href="ch01.html">项目背景与定位</a></td><td>✅</td></tr>
+    <tr><td>第 2 章</td> <td><a href="ch02.html">安装与依赖</a></td><td>✅</td></tr>
+    <tr><td>第 3 章</td> <td><a href="ch03.html">快速上手：单机 GRPO 例子</a></td><td>✅</td></tr>
+    <tr><td>第 4 章</td> <td><a href="ch04.html">核心概念：Controller / WorkerGroup / ResourcePool</a></td><td>✅</td></tr>
+    <tr><td>第 5 章</td> <td><a href="ch05.html">HybridFlow 架构详解</a></td><td>✅</td></tr>
+    <tr><td>第 6 章</td> <td><a href="ch06.html">训练后端：FSDP / Megatron 两条路</a></td><td>✅</td></tr>
+    <tr><td>第 7 章</td> <td><a href="ch07.html">采样后端：vLLM / SGLang / TensorRT-LLM</a></td><td>✅</td></tr>
+    <tr><td>第 8 章</td> <td><a href="ch08.html">配置系统：Hydra YAML</a></td><td>✅</td></tr>
+    <tr><td>第 9 章</td> <td><a href="ch09.html">算法：PPO / GRPO / DAPO 及变体</a></td><td>✅</td></tr>
+    <tr><td>第 10 章</td><td><a href="ch10.html">自定义算法与 reward</a></td><td>✅</td></tr>
+    <tr><td>第 11 章</td><td><a href="ch11.html">常见错误与性能调优</a></td><td>✅</td></tr>
+    <tr><td>第 12 章</td><td><a href="ch12.html">案例：长思考链 GRPO（R1 风格）</a></td><td>✅</td></tr>
+    <tr><td>第 13 章</td><td><a href="ch13.html">源码导读：调用栈与文件地图</a></td><td>✅</td></tr>
+  </tbody>
+</table>
+
+<div class="chapter-meta">📁 配套源码：<code>../../repos/verl/</code> &nbsp;·&nbsp; 🔗 上一级：<a href="../../index.html">总目录</a></div>
+
+</main>
+</div>
+</body>
+</html>

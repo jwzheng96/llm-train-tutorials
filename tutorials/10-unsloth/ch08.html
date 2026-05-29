@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 8 章 · 与 TRL / LLaMA-Factory 集成 · Unsloth</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Unsloth</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与硬件支持矩阵</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：Colab 跑 Llama-3 8B</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：FastLanguageModel 与 patcher</a></li>
+      <li><a data-num="05" href="ch05.html">加速原理：Triton kernel 与 fused LoRA</a></li>
+      <li><a data-num="06" href="ch06.html">显存优化</a></li>
+      <li><a data-num="07" href="ch07.html">长上下文</a></li>
+      <li class="current"><a data-num="08" href="ch08.html">与 TRL / LLaMA-Factory 集成</a></li>
+      <li><a data-num="09" href="ch09.html">多 GPU：Unsloth Pro / 社区方案</a></li>
+      <li><a data-num="10" href="ch10.html">实战：4090 训中文对话模型</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误</a></li>
+      <li><a data-num="12" href="ch12.html">模型导出与 GGUF</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：Triton kernel</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">Unsloth</a>
+  <span class="sep">›</span>
+  第 8 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 08</div>
+  <h1>与 TRL / LLaMA-Factory / Axolotl 集成</h1>
+  <div class="meta">
+    <span>📌 commit <code>1cf145c070ea</code></span>
+    <span>Unsloth 是加速插件，不是替代品</span>
+  </div>
+</div>
+
+<p class="lead">
+  Unsloth 的设计哲学是<strong>"加速插件"</strong>而非"独立训练框架"。本章教你怎么把 Unsloth 接到
+  TRL（SFTTrainer/DPOTrainer/GRPOTrainer）、LLaMA-Factory、Axolotl 这些上层框架里。
+  共同的诀窍只有一句：<strong>把 model 用 FastLanguageModel 起就行</strong>。
+</p>
+
+<h2 class="section"><span class="secnum">8.1</span>集成关系图</h2>
+
+<table>
+  <thead><tr><th>上层框架</th><th>Unsloth 怎么接</th><th>预期收益</th></tr></thead>
+  <tbody>
+    <tr><td>TRL SFTTrainer</td>          <td><code>model = FastLanguageModel.from_pretrained(...)</code> + <code>SFTTrainer(model=model, ...)</code></td><td>2-5× 加速 + 省 30% 显存</td></tr>
+    <tr><td>TRL DPOTrainer</td>          <td>调 <code>PatchDPOTrainer()</code> + 用 FastLanguageModel</td><td>同上</td></tr>
+    <tr><td>TRL GRPOTrainer</td>         <td>调 <code>PatchFastRL("GRPO", FastLanguageModel)</code></td><td>同上</td></tr>
+    <tr><td>LLaMA-Factory</td>           <td>YAML 加 <code>use_unsloth: true</code></td><td>同上</td></tr>
+    <tr><td>Axolotl</td>                 <td>YAML 加 <code>adapter: lora</code> + <code>plugins: [unsloth]</code></td><td>同上</td></tr>
+    <tr><td>HuggingFace Trainer</td>      <td>直接用，无需额外配置</td><td>同上</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">8.2</span>TRL SFTTrainer（最常用）</h2>
+
+<p>第 3 章已经演示过。完整模板：</p>
+
+<pre><code>from unsloth import FastLanguageModel
+from trl import SFTTrainer
+from transformers import TrainingArguments
+
+# 1. Unsloth 加载模型
+model, tokenizer = FastLanguageModel.from_pretrained(
+    "unsloth/llama-3-8b-bnb-4bit",
+    max_seq_length=2048, dtype=None, load_in_4bit=True,
+)
+model = FastLanguageModel.get_peft_model(
+    model, r=16, target_modules=["q_proj","k_proj","v_proj","o_proj",
+                                  "gate_proj","up_proj","down_proj"],
+    lora_alpha=16, use_gradient_checkpointing="unsloth",
+)
+
+# 2. 普通 TRL SFTTrainer
+trainer = SFTTrainer(
+    model=model,
+    tokenizer=tokenizer,
+    train_dataset=dataset,
+    args=TrainingArguments(...),
+)
+trainer.train()</code></pre>
+
+<p>TRL 的所有功能（callbacks / packing / instruction template）<strong>原样可用</strong>。</p>
+
+<h2 class="section"><span class="secnum">8.3</span>TRL DPOTrainer（偏好对齐）</h2>
+
+<p>DPO 需要"训练 actor + reference 模型"两份。Unsloth 通过 <code>PatchDPOTrainer</code> 让 DPOTrainer 也走 fast kernel：</p>
+
+<pre><code>from unsloth import FastLanguageModel, PatchDPOTrainer
+from trl import DPOTrainer, DPOConfig
+
+# ★ 必须在 import DPOTrainer 之前调
+PatchDPOTrainer()
+
+model, tokenizer = FastLanguageModel.from_pretrained(...)
+model = FastLanguageModel.get_peft_model(model, ...)
+
+dpo_trainer = DPOTrainer(
+    model=model,
+    ref_model=None,        # ★ Unsloth 自动创建 ref（用 LoRA disable 实现）
+    tokenizer=tokenizer,
+    train_dataset=pref_dataset,
+    args=DPOConfig(
+        beta=0.1,
+        per_device_train_batch_size=2,
+        gradient_accumulation_steps=4,
+        learning_rate=5e-6,
+        ...
+    ),
+)
+dpo_trainer.train()</code></pre>
+
+<p>关键点：</p>
+<ul>
+  <li><strong>不需要单独加载 ref model</strong>。Unsloth 通过 "LoRA disable / enable" 切换 actor 和 ref，<strong>显存只用一份模型</strong>；</li>
+  <li>这是 Unsloth DPO 比纯 TRL 还省一半显存的原因；</li>
+  <li>支持 IPO / KTO / ORPO / SimPO 等 DPO 系算法（DPOConfig 选 <code>loss_type</code>）。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">8.4</span>TRL GRPOTrainer（推理 RL）</h2>
+
+<p>v2026 新增。能在单卡训 R1 风格的 GRPO 模型：</p>
+
+<pre><code>from unsloth import FastLanguageModel, PatchFastRL
+from trl import GRPOTrainer, GRPOConfig
+
+# ★ 在 import GRPOTrainer 之前
+PatchFastRL("GRPO", FastLanguageModel)
+
+model, tokenizer = FastLanguageModel.from_pretrained(
+    "unsloth/Qwen3-4B-bnb-4bit",
+    max_seq_length=8192,
+    fast_inference=True,         # ★ 用 vLLM 加速 rollout
+    max_lora_rank=64,
+)
+model = FastLanguageModel.get_peft_model(model, r=32, ...)
+
+def reward_func(completions, **kwargs):
+    return [1.0 if check_correct(c) else 0.0 for c in completions]
+
+grpo_config = GRPOConfig(
+    use_vllm=True,                          # ★
+    learning_rate=5e-6,
+    num_generations=4,                       # 每 prompt 采 4 个
+    max_prompt_length=512,
+    max_completion_length=2048,
+)
+
+trainer = GRPOTrainer(
+    model=model,
+    processing_class=tokenizer,
+    reward_funcs=[reward_func],
+    args=grpo_config,
+    train_dataset=dataset,
+)
+trainer.train()</code></pre>
+
+<p>Unsloth 在 v2026 把 vLLM 也集成进来，<strong>单 GPU 上一边训一边采样</strong>，实现真正的 single-GPU GRPO。</p>
+
+<h2 class="section"><span class="secnum">8.5</span>LLaMA-Factory 集成</h2>
+
+<p>LLaMA-Factory v0.7+ 原生支持 Unsloth。YAML 加一行：</p>
+
+<pre><code>### model
+model_name_or_path: unsloth/llama-3-8b-bnb-4bit
+trust_remote_code: true
+
+### method
+stage: sft
+do_train: true
+finetuning_type: lora
+lora_rank: 16
+lora_target: all
+
+### unsloth
+use_unsloth: true                # ★ 关键开关
+
+### dataset / output / train ... 后面都和普通 LLaMA-Factory 一样</code></pre>
+
+<p>LLaMA-Factory 检测到 <code>use_unsloth: true</code> 后，会用 <code>FastLanguageModel</code> 替代 HF AutoModel 加载，
+其他训练逻辑不变。详见 <a href="../07-llama-factory/ch10.html">LLaMA-Factory ch10</a>。</p>
+
+<h2 class="section"><span class="secnum">8.6</span>Axolotl 集成</h2>
+
+<p>Axolotl v0.4+ 通过 plugin 支持 Unsloth：</p>
+
+<pre><code>base_model: unsloth/llama-3-8b-bnb-4bit
+adapter: lora
+
+plugins:
+  - axolotl.integrations.spectrum.SpectrumPlugin
+  - axolotl.integrations.unsloth.UnslothPlugin    # ★
+
+lora_r: 16
+lora_alpha: 16
+lora_target_modules:
+  - q_proj
+  - k_proj
+  ...
+
+unsloth_lora_qkv: true
+unsloth_lora_o: true
+unsloth_lora_mlp: true
+unsloth_cross_entropy_loss: true
+unsloth_rms_norm: true
+unsloth_rope: true</code></pre>
+
+<p>每个 unsloth_* 字段对应 patch 的某一项是否开启，可以细粒度控制（debug 时有用）。</p>
+
+<h2 class="section"><span class="secnum">8.7</span>HuggingFace Trainer 集成</h2>
+
+<p>不用 TRL，直接 HF Trainer 也行：</p>
+
+<pre><code>from unsloth import FastLanguageModel
+from transformers import Trainer, TrainingArguments
+
+model, tokenizer = FastLanguageModel.from_pretrained(...)
+model = FastLanguageModel.get_peft_model(model, ...)
+
+trainer = Trainer(
+    model=model,
+    tokenizer=tokenizer,
+    train_dataset=tokenized_dataset,         # 自己 tokenize 好
+    args=TrainingArguments(...),
+)
+trainer.train()</code></pre>
+
+<p>这条路要自己 tokenize 数据（TRL SFTTrainer 帮你做这事），其他完全等价。</p>
+
+<h2 class="section"><span class="secnum">8.8</span>continue pre-training</h2>
+
+<p>除了 SFT，Unsloth 也支持 continue pre-training（CPT）。需要单独的 <code>UnslothTrainer</code>：</p>
+
+<pre><code>from unsloth import FastLanguageModel, is_bfloat16_supported
+from unsloth import UnslothTrainer, UnslothTrainingArguments
+
+model, tokenizer = FastLanguageModel.from_pretrained(...)
+model = FastLanguageModel.get_peft_model(model, ...)
+
+trainer = UnslothTrainer(
+    model=model,
+    tokenizer=tokenizer,
+    train_dataset=long_text_dataset,
+    dataset_text_field="text",
+    max_seq_length=2048,
+    args=UnslothTrainingArguments(
+        per_device_train_batch_size=2,
+        gradient_accumulation_steps=8,
+        warmup_ratio=0.1,
+        num_train_epochs=1,
+        learning_rate=5e-5,
+        embedding_learning_rate=1e-5,      # ★ embedding 单独学习率
+        bf16=is_bfloat16_supported(),
+        optim="adamw_8bit",
+        ...
+    ),
+)
+trainer.train()</code></pre>
+
+<p>关键差异：<code>embedding_learning_rate</code> 用更小的 LR（因为预训练阶段 embedding 不应该变太多）。</p>
+
+<h2 class="section"><span class="secnum">8.9</span>vision / VLM 集成（FastVisionModel）</h2>
+
+<p>v2025+ 支持 Llama-3.2-Vision、Qwen2-VL、Pixtral、Gemma-3-Vision 等：</p>
+
+<pre><code>from unsloth import FastVisionModel
+from trl import SFTTrainer
+
+model, processor = FastVisionModel.from_pretrained(
+    "unsloth/Llama-3.2-11B-Vision-Instruct",
+    load_in_4bit=True,
+    use_gradient_checkpointing="unsloth",
+)
+model = FastVisionModel.get_peft_model(
+    model,
+    finetune_vision_layers=True,         # ★ 是否训 visual encoder
+    finetune_language_layers=True,
+    finetune_attention_modules=True,
+    finetune_mlp_modules=True,
+    r=16, lora_alpha=16,
+)
+
+trainer = SFTTrainer(
+    model=model,
+    tokenizer=processor.tokenizer,
+    data_collator=UnslothVisionDataCollator(model, processor),
+    train_dataset=vision_dataset,        # 含 image + text
+    args=...,
+)
+trainer.train()</code></pre>
+
+<h2 class="section"><span class="secnum">8.10</span>切换不同上层框架的小贴士</h2>
+
+<table>
+  <thead><tr><th>诉求</th><th>推荐</th></tr></thead>
+  <tbody>
+    <tr><td>30 行最快上手</td>              <td>TRL SFTTrainer + Unsloth</td></tr>
+    <tr><td>WebUI 拖拉拽</td>               <td>LLaMA-Factory + use_unsloth</td></tr>
+    <tr><td>英文社区 yaml 文化</td>          <td>Axolotl + unsloth plugin</td></tr>
+    <tr><td>偏好对齐 DPO</td>                <td>TRL DPOTrainer + PatchDPOTrainer</td></tr>
+    <tr><td>R1 风格 GRPO</td>                <td>TRL GRPOTrainer + PatchFastRL（v2026）</td></tr>
+    <tr><td>VLM 微调</td>                    <td>FastVisionModel + TRL SFTTrainer</td></tr>
+    <tr><td>continue pre-training</td>        <td>UnslothTrainer + embedding_learning_rate</td></tr>
+    <tr><td>极致自定义</td>                  <td>HF Trainer 直接接 FastLanguageModel</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">8.11</span>调试集成时的"自检步骤"</h2>
+
+<p>当你怀疑 Unsloth 没接上时（速度没变快 / 显存没省），检查：</p>
+
+<ol>
+  <li>启动 log 是否打印 <code>Unsloth 2026.5.x: Fast Llama patching</code>；</li>
+  <li>是否有 <code>RMSNorm = TRITON</code>、<code>LoRA = TRITON</code> 等字样；</li>
+  <li>用 <code>nvidia-smi</code> 看 GPU 利用率，应该 95%+；</li>
+  <li>对照基准（HF + PEFT）跑同样配置，时间应该快 2-5×；</li>
+  <li>如果没 patch 生效，<code>UNSLOTH_DEBUG=1</code> 看哪一步 fallback 了。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">8.12</span>这章带走的</h2>
+
+<ul>
+  <li>Unsloth 是<strong>加速插件</strong>，不是独立训练框架；</li>
+  <li>"接 Unsloth" = "把 model 用 FastLanguageModel 起"；</li>
+  <li>TRL（SFT/DPO/GRPO）/ LLaMA-Factory / Axolotl 都原生支持；</li>
+  <li>DPO 时不用单独 ref model，Unsloth 用 LoRA enable/disable 切换；</li>
+  <li>v2026 加 GRPO + vLLM 集成，单 GPU 训 R1 成为可能；</li>
+  <li>不确定有没有 patch 生效时，看启动 log 里的 <code>= TRITON</code> 标记。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch07.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">长上下文</div>
+  </a>
+  <a class="next" href="ch09.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">多 GPU：Unsloth Pro / 社区方案</div>
+  </a>
+</div>
+
+</main>
+</div>
+</body>
+</html>

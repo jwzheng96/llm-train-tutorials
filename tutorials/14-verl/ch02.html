@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 2 章 · 安装与依赖 · verl</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">verl</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li class="current"><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：单机 GRPO 例子</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：Controller / WorkerGro…</a></li>
+      <li><a data-num="05" href="ch05.html">HybridFlow 架构详解</a></li>
+      <li><a data-num="06" href="ch06.html">训练后端：FSDP / Megatron 两条路</a></li>
+      <li><a data-num="07" href="ch07.html">采样后端：vLLM / SGLang / Tensor…</a></li>
+      <li><a data-num="08" href="ch08.html">配置系统：Hydra YAML</a></li>
+      <li><a data-num="09" href="ch09.html">算法：PPO / GRPO / DAPO 及变体</a></li>
+      <li><a data-num="10" href="ch10.html">自定义算法与 reward</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与性能调优</a></li>
+      <li><a data-num="12" href="ch12.html">案例：长思考链 GRPO（R1 风格）</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：调用栈与文件地图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">verl</a>
+  <span class="sep">›</span>
+  第 2 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 02</div>
+  <h1>安装与依赖</h1>
+  <div class="meta"><span>📌 本章基于 verl-project/verl · main · commit 9c38b8bb1876 (2026-05-26)。 仓库已从 volcengine/verl 迁移到 verl-project/verl ，旧 URL 走重定向。</span></div>
+</div>
+
+<h2>2.1 装之前要先承认的事</h2>
+
+<p>verl 不是装一个 pip 包就完事的"应用层框架"，它本质上是<strong>一组 Ray Actor 编排 + 训练后端 + 采样后端</strong>的集成器。这件事带来两个后果：</p>
+
+<ul>
+  <li>必须有一个能跑的 <strong>Ray 集群</strong>（单机也可以）；</li>
+  <li>必须先装好 <strong>训练后端</strong>（FSDP-based PyTorch 或 Megatron-Core）和 <strong>采样后端</strong>（vLLM / SGLang）。</li>
+</ul>
+
+<p>仓库的依赖矩阵很复杂，<code>docker/</code> 目录下针对不同组合都有现成 Dockerfile：</p>
+
+<pre><code>docker/
+├── Dockerfile.stable.sglang
+├── Dockerfile.stable.trtllm
+├── Dockerfile.stable.vllm
+├── verl0.4-cu124-torch2.6-fa2.7.4
+├── verl0.5-cu126-torch2.7-fa2.7.4
+├── verl0.5-cu126-torch2.7.1-fa2.8.0
+├── verl0.5-preview-cu128-torch2.7.1-fa2.8.0
+├── verl0.6-cu128-torch2.8.0-fa2.7.4
+├── verl0.6.1-experimental
+├── ascend/         # 昇腾 NPU
+├── aws/            # AWS 优化版
+└── rocm/           # AMD ROCm</code></pre>
+
+<p>对新手强烈建议<strong>直接拉对应 Docker 镜像</strong>，不要自己装。</p>
+
+<h2>2.2 硬性依赖（来自 <code>requirements.txt</code>）</h2>
+
+<table>
+  <thead><tr><th style="width:200px">依赖</th><th>作用</th><th>注意事项</th></tr></thead>
+  <tbody>
+    <tr><td><code>ray[default]</code></td>       <td>分布式编排</td>          <td>≥ 2.40，建议最新</td></tr>
+    <tr><td><code>hydra-core</code></td>          <td>配置系统</td>            <td>第 8 章会讲</td></tr>
+    <tr><td><code>tensordict</code></td>          <td>张量字典容器</td>        <td><code>&gt;=0.8.0,&lt;=0.10.0,!=0.9.0</code> 锁版本严格</td></tr>
+    <tr><td><code>transformers</code></td>        <td>HF 模型加载</td>         <td>跟着 vLLM 版本走</td></tr>
+    <tr><td><code>accelerate</code> + <code>peft</code></td><td>FSDP 路径用到</td><td>—</td></tr>
+    <tr><td><code>liger-kernel</code></td>        <td>fused 算子加速</td>      <td>可选但推荐</td></tr>
+    <tr><td><code>torchdata</code></td>           <td>数据 pipeline</td>        <td>—</td></tr>
+    <tr><td><code>vllm</code></td>                <td>采样后端默认</td>         <td>requirements 里被注释掉，实际单装</td></tr>
+    <tr><td><code>numpy&lt;2.0.0</code></td>      <td>—</td>                   <td>vLLM / Ray 兼容性</td></tr>
+    <tr><td><code>TransferQueue</code></td>       <td>异步数据队列</td>         <td>verl 自家轻量库</td></tr>
+    <tr><td><code>math_verify</code></td>         <td>数学题 reward 验证</td>   <td>R1 风格训练用</td></tr>
+  </tbody>
+</table>
+
+<h2>2.3 推荐安装路线</h2>
+
+<h3>路线 A：Docker 镜像（最省心）</h3>
+
+<pre><code># 拉最新稳定版 vLLM 后端
+docker pull verlai/verl:app-verl0.6-cu128-torch2.8.0-fa2.7.4
+
+# 启动容器（共享主机 IPC / GPU / 网络）
+docker run --gpus all -it --rm --ipc=host --net=host \
+  -v $(pwd):/workspace \
+  verlai/verl:app-verl0.6-cu128-torch2.8.0-fa2.7.4 bash
+
+# 进容器后克隆代码（如果镜像没自带）
+cd /workspace
+git clone https://github.com/verl-project/verl.git
+cd verl
+pip install -e .</code></pre>
+
+<div class="callout tip">
+  <span class="label">小提示</span>
+  Docker tag 命名 = <code>app-&lt;verl 版本&gt;-cu&lt;CUDA&gt;-torch&lt;X.Y&gt;-fa&lt;flash-attn&gt;</code>。
+  你拿到的硬件一旦定下来（CUDA 版 / FA 版），<strong>挑对应那一行的 tag</strong>就能避免一大半装机问题。
+</div>
+
+<h3>路线 B：源码 + venv</h3>
+
+<pre><code># 1. 装 PyTorch（CUDA 12.4 / 12.6 / 12.8 三选一）
+pip install torch==2.7.1 torchvision --index-url https://download.pytorch.org/whl/cu126
+
+# 2. 装 FlashAttention
+pip install flash-attn==2.8.0 --no-build-isolation
+
+# 3. 克隆 verl 并装
+git clone https://github.com/verl-project/verl.git
+cd verl
+git submodule update --init --recursive recipe       # ★ recipe 是独立子仓
+pip install -e .
+
+# 4. 装采样后端（任选其一）
+pip install vllm==0.8.4                              # vLLM
+# 或
+pip install "sglang[all]"                            # SGLang
+
+# 5. 训练后端如要走 Megatron 路径
+pip install megatron-core                            # 详见第 6 章</code></pre>
+
+<h3>路线 C：从本地已克隆 repo 装</h3>
+
+<p>本项目已克隆 verl 到 <code>repos/verl/</code>（commit <code>9c38b8bb1876</code>）：</p>
+
+<pre><code>cd /Users/zjw/Documents/LLM/train/repos/verl
+git submodule update --init --recursive recipe
+pip install -e .</code></pre>
+
+<h2>2.4 NPU / ROCm / AWS 特殊镜像</h2>
+
+<table>
+  <thead><tr><th style="width:200px">场景</th><th>镜像 / 文件</th></tr></thead>
+  <tbody>
+    <tr><td>华为昇腾 NPU</td>     <td><code>docker/ascend/</code> + <code>requirements-npu.txt</code></td></tr>
+    <tr><td>AMD ROCm GPU</td>     <td><code>docker/rocm/</code></td></tr>
+    <tr><td>AWS Trainium</td>     <td><code>docker/aws/</code></td></tr>
+    <tr><td>SGLang 后端</td>      <td><code>docker/Dockerfile.stable.sglang</code></td></tr>
+    <tr><td>TensorRT-LLM 后端</td><td><code>docker/Dockerfile.stable.trtllm</code></td></tr>
+  </tbody>
+</table>
+
+<h2>2.5 recipe 子仓库</h2>
+
+<p>README 提到 <code>recipe/</code> 已经被拆成<strong>独立仓库 + git submodule</strong>。这意味着：</p>
+
+<ul>
+  <li>clone verl 后必须 <code>git submodule update --init --recursive recipe</code> 才能拿到 recipe；</li>
+  <li>recipe 里有大量"业界 R1/DAPO/RLHF 训练 recipe"参考。新手通常先从这看起。</li>
+</ul>
+
+<h2>2.6 验证安装</h2>
+
+<pre><code># 1. import 不报错
+python -c "import verl; print(verl.__version__)"
+
+# 2. Ray 能起来
+python -c "import ray; ray.init(); print(ray.available_resources())"
+
+# 3. 训练入口能识别
+python -m verl.trainer.main_ppo --help | head -20
+
+# 4. vLLM 后端能 import
+python -c "import vllm; print(vllm.__version__)"
+
+# 5. 跑 unit test（约 5 分钟）
+pytest tests/test_protocol.py -x</code></pre>
+
+<h2>2.7 启动期 / 第一次跑训练前的最小自检</h2>
+
+<table>
+  <thead><tr><th style="width:50px">序</th><th>检查</th><th>命令 / 思路</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td>Ray 单机能启动</td>                        <td><code>ray start --head</code> 看 dashboard</td></tr>
+    <tr><td>2</td><td>NCCL 多卡通信通</td>                       <td><code>torchrun --nproc_per_node=2 -m verl.tests.nccl_check</code></td></tr>
+    <tr><td>3</td><td>vLLM 单卡能 generate</td>                   <td><code>python -c "from vllm import LLM; LLM('Qwen/Qwen3-0.6B').generate(['hello'])"</code></td></tr>
+    <tr><td>4</td><td>HF 模型能下来</td>                          <td><code>huggingface-cli download Qwen/Qwen3-4B-Instruct-2507</code></td></tr>
+    <tr><td>5</td><td>磁盘充足</td>                               <td>训练产生大量 rollout 数据，每条 trajectory 可能几 MB</td></tr>
+    <tr><td>6</td><td>共享文件系统就绪（多机）</td>                 <td>所有节点都能访问同路径</td></tr>
+  </tbody>
+</table>
+
+<h2>2.8 装不上的常见原因</h2>
+
+<table>
+  <thead><tr><th style="width:300px">报错 / 现象</th><th>原因</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td><code>ImportError: tensordict version mismatch</code></td><td>tensordict 版本不在锁定范围</td><td>装 <code>tensordict==0.8.3</code> 等中间稳定版</td></tr>
+    <tr><td>vLLM import 报 CUDA 版本错</td>                          <td>PyTorch / CUDA / vLLM 不匹配</td><td>用 docker 镜像；或换 PyTorch wheel</td></tr>
+    <tr><td>Ray dashboard 起不来</td>                                <td>缺 <code>ray[default]</code></td><td><code>pip install -U "ray[default]"</code></td></tr>
+    <tr><td><code>flash-attn</code> 编译 OOM</td>                    <td>没限并行</td>                    <td><code>MAX_JOBS=4 pip install flash-attn --no-build-isolation</code></td></tr>
+    <tr><td><code>recipe</code> 目录为空</td>                         <td>submodule 没拉</td>              <td><code>git submodule update --init --recursive recipe</code></td></tr>
+    <tr><td>Megatron 安装失败</td>                                   <td>nvcc / arch list 没设</td>       <td><code>export TORCH_CUDA_ARCH_LIST="8.0;9.0"</code></td></tr>
+  </tbody>
+</table>
+
+<h2>2.9 真实 import 体检脚本</h2>
+
+<p><code>ds_report</code> 那种"一键体检"verl 没有等价物，但下面这串 import 检测可以代替。把它存成 <code>check_verl_env.py</code>：</p>
+
+<pre><code>import importlib, sys
+
+CORE = [
+    ("verl",                  None,  "✗ 核心包没装"),
+    ("ray",                  "2.40", "✗ ray[default] 缺；分布式起不来"),
+    ("hydra",                 None,  "✗ Hydra 没装；配置系统不可用"),
+    ("tensordict",            None,  "✗ tensordict 缺；DataProto 用不了"),
+    ("torch",                 "2.6", "✗ torch 缺或太老"),
+    ("transformers",          None,  "✗ HF 模型加载缺"),
+]
+ROLLOUT = [
+    ("vllm",                  None,  "○ vLLM 后端未装"),
+    ("sglang",                None,  "○ SGLang 后端未装"),
+    ("tensorrt_llm",          None,  "○ TRT-LLM 后端未装"),
+]
+TRAIN = [
+    ("torch.distributed.fsdp", None, "○ FSDP 不可用（torch 太老）"),
+    ("megatron.core",          None, "○ Megatron-Core 未装；用不了 megatron 路径"),
+    ("liger_kernel",           None, "○ liger_kernel 未装；fused 算子缺"),
+    ("flash_attn",             None, "○ flash-attn 未装；Attention 慢"),
+]
+
+def chk(group, items):
+    print(f"\n== {group} ==")
+    for mod, ver, msg in items:
+        try:
+            m = importlib.import_module(mod)
+            v = getattr(m, "__version__", "?")
+            print(f"  {mod:<28} [OK] {v}")
+        except Exception as e:
+            print(f"  {mod:<28} {msg}   ({e.__class__.__name__})")
+
+chk("Core (必须 OK)", CORE)
+chk("Rollout 后端（至少一个）", ROLLOUT)
+chk("训练后端 / 加速", TRAIN)
+</code></pre>
+
+<p>运行 <code>python check_verl_env.py</code>，关注：</p>
+
+<ul>
+  <li><strong>Core 段必须全 OK</strong>，缺一个都跑不起来；</li>
+  <li>Rollout 段至少一个 OK，<code>vllm</code> 是最常见选择；</li>
+  <li><code>flash_attn</code> 不装训练也能跑，但 attention 慢 2-4×，强烈建议装。</li>
+</ul>
+
+<h2>2.10 关键环境变量速查</h2>
+
+<p>verl 启动期会去读一组环境变量。第一次跑训练前先扫一眼这张表，省得后面跟着 hang / OOM 撞墙：</p>
+
+<table>
+  <thead><tr><th style="width:280px">变量</th><th>含义</th><th>典型值</th></tr></thead>
+  <tbody>
+    <tr><td><code>RAY_DEDUP_LOGS</code></td>              <td>多 worker 重复日志去重</td>          <td>0（调试时关掉）</td></tr>
+    <tr><td><code>VLLM_LOGGING_LEVEL</code></td>          <td>vLLM 日志级别</td>                   <td>WARN（trainer/constants_ppo.py:30 默认）</td></tr>
+    <tr><td><code>VLLM_ALLOW_RUNTIME_LORA_UPDATING</code></td><td>允许运行时切换 LoRA 权重</td>      <td>true（PEFT 路径必开）</td></tr>
+    <tr><td><code>VLLM_DISABLE_COMPILE_CACHE</code></td>   <td>vLLM 编译 cache 关掉</td>            <td>1（绕开 vllm issue#31199）</td></tr>
+    <tr><td><code>CUDA_DEVICE_MAX_CONNECTIONS</code></td>  <td>NCCL 内核启动并发数</td>             <td>1</td></tr>
+    <tr><td><code>TORCH_NCCL_AVOID_RECORD_STREAMS</code></td><td>避免 NCCL stream 记录卡内存</td>    <td>1（runtime_env.yaml 默认）</td></tr>
+    <tr><td><code>VERL_AUTO_PADDING</code></td>            <td>DataProto 自动 padding</td>          <td>true（短样本批不齐时用）</td></tr>
+    <tr><td><code>VERL_DATAPROTO_SERIALIZATION_METHOD</code></td><td>跨 worker 序列化方式</td>      <td>numpy / torch</td></tr>
+    <tr><td><code>TRANSFER_QUEUE_ENABLE</code></td>        <td>启用 TransferQueue 异步管道</td>     <td>1</td></tr>
+    <tr><td><code>HCCL_*</code></td>                        <td>华为 NPU NCCL 等价</td>             <td>跑 NPU 时设</td></tr>
+  </tbody>
+</table>
+
+<p>这些变量被 <code>verl/trainer/constants_ppo.py</code> 里 <code>PPO_RAY_RUNTIME_ENV</code> 注入到所有 Ray worker 里——本地 shell 设了的会优先（<code>get_ppo_ray_runtime_env()</code> line 50 起会跳过已存在的）。
+
+<div class="chapter-foot">
+  <a class="prev" href="ch01.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">项目背景与定位</div>
+  </a>
+  <a class="next" href="ch03.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">快速上手：单机 GRPO 例子</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

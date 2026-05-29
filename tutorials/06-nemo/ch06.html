@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 6 章 · 数据准备 · NeMo</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">NeMo</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装：Docker 是首选</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手</a></li>
+    <li><a data-num="04" href="ch04.html">NeMo Megatron 与 Megatron-Core</a></li>
+    <li><a data-num="05" href="ch05.html">Hydra 配置系统</a></li>
+    <li class="current"><a data-num="06" href="ch06.html">数据准备</a></li>
+    <li><a data-num="07" href="ch07.html">PEFT in NeMo</a></li>
+    <li><a data-num="08" href="ch08.html">NeMo Aligner</a></li>
+    <li><a data-num="09" href="ch09.html">多模态</a></li>
+    <li><a data-num="10" href="ch10.html">TensorRT-LLM 集成</a></li>
+    <li><a data-num="11" href="ch11.html">调试与调优</a></li>
+    <li><a data-num="12" href="ch12.html">Checkpoint 转换</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">NeMo</a><span class="sep">›</span>第 6 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 06</div>
+  <h1>数据准备：NeMo data preprocessing 流程</h1>
+  <div class="meta"><span>📌 commit <code>2ea3e0f</code></span><span>从 jsonl 到 .bin/.idx 索引数据</span></div>
+</div>
+
+<p class="lead">NeMo 预训练用的是 Megatron 风格的 indexed dataset（<code>.bin</code> + <code>.idx</code>），SFT/PEFT 用 HF 风格 jsonl。本章把两条路都走一遍。</p>
+
+<h2 class="section"><span class="secnum">6.1</span>indexed dataset 格式</h2>
+
+<p>Megatron 风格的 <code>.bin + .idx</code> 是<strong>预 tokenize + memory-mapped</strong> 的格式：</p>
+<ul>
+  <li><code>xxx.bin</code>：所有 token id 按 uint32 顺序紧密排列；</li>
+  <li><code>xxx.idx</code>：每条文档的起止 offset、长度、类型信息。</li>
+</ul>
+
+<p>优势：</p>
+<ol>
+  <li>训练时只做随机 seek，不 tokenize（已经预处理过）；</li>
+  <li>mmap 让多卡共享同一份 OS page cache；</li>
+  <li>支持 TB 级语料而不爆内存。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">6.2</span>从 jsonl 生成 indexed dataset</h2>
+
+<pre><code># 原始 jsonl，每行 {"text": "...."}
+python -m nemo.collections.nlp.data.language_modeling.megatron.preprocess_data_for_megatron \
+    --input ./raw/pile_chunk_001.jsonl \
+    --output-prefix ./bin/pile_chunk_001 \
+    --tokenizer-library sentencepiece \
+    --tokenizer-model ./tokenizer/llama_tokenizer.model \
+    --append-eod \
+    --workers 32 \
+    --chunk-size 100000</code></pre>
+
+<p>跑完 <code>./bin/</code> 下生成 <code>pile_chunk_001_text_document.bin</code> 和 <code>.idx</code> 两个文件。</p>
+
+<h2 class="section"><span class="secnum">6.3</span>多语料混合 (blending)</h2>
+
+<p>训练时按权重混合多个 bin：</p>
+
+<pre><code>data:
+  data_prefix:
+    - 0.6
+    - /data/web/web_text_document
+    - 0.3
+    - /data/code/code_text_document
+    - 0.1
+    - /data/math/math_text_document
+  splits_string: 998,1,1     # 99.8% train / 0.1% valid / 0.1% test</code></pre>
+
+<p>实现：<code>nemo.collections.nlp.data.language_modeling.megatron.gpt_dataset::GPTDataset</code>。
+权重决定<strong>采样概率</strong>，不是<strong>数据比例</strong>——同一文档可能被多次采到。</p>
+
+<h2 class="section"><span class="secnum">6.4</span>SFT 数据：jsonl 直接喂</h2>
+
+<p>SFT 不用 indexed format，直接 jsonl：</p>
+
+<pre><code>{"input": "请翻译: hello", "output": "你好"}
+{"input": "天空为什么蓝？", "output": "..."}</code></pre>
+
+<p>配置：</p>
+
+<pre><code>data:
+  file_names: ./sft.jsonl
+  prompt_template: "&lt;|user|&gt;\n{input}\n&lt;|assistant|&gt;\n{output}"
+  max_seq_length: 4096
+  micro_batch_size: 4</code></pre>
+
+<h2 class="section"><span class="secnum">6.5</span>chat 格式</h2>
+
+<p>多轮对话 NeMo 用 <code>messages</code> 列（兼容 HF）：</p>
+
+<pre><code>{"messages": [
+  {"role": "system", "content": "..."},
+  {"role": "user", "content": "..."},
+  {"role": "assistant", "content": "..."}
+]}</code></pre>
+
+<p>chat template 在 tokenizer 配置或 model recipe 里指定，跟 HF 一致。</p>
+
+<h2 class="section"><span class="secnum">6.6</span>常用预处理工具</h2>
+
+<table>
+  <thead><tr><th>工具</th><th>脚本</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td>preprocess_data_for_megatron</td><td><code>nemo/collections/nlp/data/language_modeling/megatron/preprocess_data_for_megatron.py</code></td><td>jsonl → bin/idx</td></tr>
+    <tr><td>get_tokenizer</td><td><code>nemo/collections/common/tokenizers/</code></td><td>SentencePiece / HF / TikToken 统一封装</td></tr>
+    <tr><td>NeMo Curator</td><td>独立子项目</td><td>大规模数据清洗（去重 / 过滤 / 分类）</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">6.7</span>NeMo Curator：数据清洗工具</h2>
+
+<p>预训练数据需要的清洗（去重、过滤、分类、PII 删除）量大且重复。NeMo Curator 提供 GPU 加速的工具集：</p>
+
+<ul>
+  <li><strong>FuzzyDeduplication</strong>：MinHash + LSH 去重，能在 8 卡 1 小时清 1TB；</li>
+  <li><strong>QualityClassifier</strong>：基于 fastText 的质量过滤；</li>
+  <li><strong>LanguageIdentifier</strong>：fastText 语言识别；</li>
+  <li><strong>PIIRedaction</strong>：删除邮箱/电话等 PII。</li>
+</ul>
+
+<p>独立仓库 <code>NVIDIA/NeMo-Curator</code>，跟 NeMo 主仓配合使用。</p>
+
+<h2 class="section"><span class="secnum">6.8</span>常见错误</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>preprocess 巨慢</td><td><code>--workers 32</code></td></tr>
+    <tr><td>bin 文件读不出来</td><td>tokenizer 跟训练时不一致；保存 tokenizer 一起</td></tr>
+    <tr><td>train loss 突然飙升</td><td>data_prefix 比例失衡；某个语料 token 总数不够</td></tr>
+    <tr><td>shuffle 慢</td><td>NeMo 用 deterministic shuffle，第一次会建索引</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">6.9</span>这章你需要带走的</h2>
+<ul>
+  <li>预训练用 indexed (.bin/.idx)，SFT 用 jsonl；</li>
+  <li>indexed 是 mmap + 预 tokenize 格式，TB 级语料友好；</li>
+  <li>多语料混合用 <code>data_prefix: [weight, path, weight, path]</code> 列表；</li>
+  <li>预处理慢就开 <code>--workers 32</code>；</li>
+  <li>大规模数据清洗用 NeMo Curator。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch05.html"><div class="direction">← 上一章</div><div class="title">Hydra 配置系统</div></a>
+  <a class="next" href="ch07.html"><div class="direction">下一章 →</div><div class="title">PEFT in NeMo</div></a>
+</div>
+</main></div></body></html>

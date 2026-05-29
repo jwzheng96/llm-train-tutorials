@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 6 章 · DPO 与变体 · TRL</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">TRL</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 SFTTrainer</a></li>
+    <li><a data-num="04" href="ch04.html">三模型角色</a></li>
+    <li><a data-num="05" href="ch05.html">SFTTrainer 全字段</a></li>
+    <li class="current"><a data-num="06" href="ch06.html">DPO 与变体</a></li>
+    <li><a data-num="07" href="ch07.html">GRPOTrainer</a></li>
+    <li><a data-num="08" href="ch08.html">PPOTrainer</a></li>
+    <li><a data-num="09" href="ch09.html">RewardTrainer</a></li>
+    <li><a data-num="10" href="ch10.html">vLLM 集成</a></li>
+    <li><a data-num="11" href="ch11.html">调试与踩坑</a></li>
+    <li><a data-num="12" href="ch12.html">完整实战链路</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">TRL</a><span class="sep">›</span>第 6 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 06</div>
+  <h1>DPO 与变体：IPO / KTO / SimPO / ORPO / CPO</h1>
+  <div class="meta"><span>📌 commit <code>8221a9f</code></span><span>"去 RL"的对齐家族</span></div>
+</div>
+
+<p class="lead">DPO 是 2023 年最重要的对齐论文之一：把 PPO 的 RL 训练替换成离线偏好学习。本章拆解 DPO 数学，然后给出 TRL 里实现的 6 个变体的差异。</p>
+
+<h2 class="section"><span class="secnum">6.1</span>DPO 的公式（关键一推）</h2>
+
+<p>PPO 的目标可以写成 $\max_\pi R(x,y) - \beta\mathrm{KL}(\pi\|\pi_\text{ref})$，闭式解是：</p>
+
+<p>$$\pi^*(y|x) = \frac{1}{Z(x)}\,\pi_\text{ref}(y|x)\,\exp\!\big(R(x,y)/\beta\big)$$</p>
+
+<p>反过来 $R(x,y) = \beta\log\frac{\pi^*(y|x)}{\pi_\text{ref}(y|x)} + \beta\log Z(x)$。
+$Z(x)$ 在 Bradley-Terry pairwise 中被消掉，得到 DPO loss：</p>
+
+<p>$$\mathcal{L}_\text{DPO} = -\mathbb{E}_{(x,y_w,y_l)}\Big[\log\sigma\Big(\beta\log\tfrac{\pi(y_w|x)}{\pi_\text{ref}(y_w|x)} - \beta\log\tfrac{\pi(y_l|x)}{\pi_\text{ref}(y_l|x)}\Big)\Big]$$</p>
+
+<p>关键洞察：<strong>RM 被消掉了</strong>，直接用偏好对学。</p>
+
+<h2 class="section"><span class="secnum">6.2</span>用 DPOTrainer</h2>
+
+<pre><code>from trl import DPOConfig, DPOTrainer
+from datasets import load_dataset
+
+ds = load_dataset("trl-lib/ultrafeedback_binarized", split="train[:1000]")
+# 每条 = {"chosen": [...], "rejected": [...], "prompt": "..."}
+
+cfg = DPOConfig(
+    output_dir="./dpo_out",
+    per_device_train_batch_size=2,
+    gradient_accumulation_steps=4,
+    num_train_epochs=1,
+    learning_rate=5e-7,         # ★ DPO 用极小 lr
+    beta=0.1,
+    max_length=2048,
+    bf16=True,
+)
+trainer = DPOTrainer(
+    model=sft_model,
+    ref_model=None,             # 用 LoRA 时自动构造
+    args=cfg,
+    train_dataset=ds,
+    processing_class=tok,
+)
+trainer.train()</code></pre>
+
+<h2 class="section"><span class="secnum">6.3</span>6 个变体一图表</h2>
+
+<table>
+  <thead><tr><th>算法</th><th>loss 核心</th><th>需要 ref</th><th>论文</th></tr></thead>
+  <tbody>
+    <tr><td>DPO</td><td>$-\log\sigma(\beta\Delta_\text{logratio})$</td><td>✅</td><td>Rafailov 2023</td></tr>
+    <tr><td>IPO</td><td>$(\Delta_\text{logratio} - 1/(2\beta))^2$（square loss 不饱和）</td><td>✅</td><td>Azar 2024</td></tr>
+    <tr><td>KTO</td><td>逐样本的 prospect theory loss，不需要 pair</td><td>✅</td><td>Ethayarajh 2024</td></tr>
+    <tr><td>SimPO</td><td>$-\log\sigma(\beta(\bar{\log\pi}(y_w)-\bar{\log\pi}(y_l))-\gamma)$，平均 log-prob</td><td>❌</td><td>Meng 2024</td></tr>
+    <tr><td>ORPO</td><td>SFT loss + $\lambda\cdot$odds ratio penalty，单阶段</td><td>❌</td><td>Hong 2024</td></tr>
+    <tr><td>CPO</td><td>SFT + $\lambda\cdot$对比 loss，单阶段</td><td>❌</td><td>Xu 2024</td></tr>
+  </tbody>
+</table>
+
+<h3>关键差异点</h3>
+
+<ul>
+  <li><strong>IPO</strong>：DPO 在偏好已经清晰时容易"过自信"导致崩；IPO 用 square loss 避免；</li>
+  <li><strong>KTO</strong>：不需要 (chosen, rejected) pair，单条样本带 "thumbs up/down" 标签也能用；</li>
+  <li><strong>SimPO / ORPO / CPO</strong>：不需要 reference 模型，显存 ÷ 2；</li>
+  <li><strong>ORPO / CPO</strong>：可以直接从 base 模型跑（跳过 SFT 阶段）。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">6.4</span>DPOConfig 关键字段</h2>
+
+<table>
+  <thead><tr><th>字段</th><th>含义</th><th>建议</th></tr></thead>
+  <tbody>
+    <tr><td><code>beta</code></td><td>KL 强度</td><td>0.01-0.5；0.1 常用</td></tr>
+    <tr><td><code>loss_type</code></td><td>"sigmoid" / "hinge" / "ipo" / "kto_pair" / "simpo" / ...</td><td>试一试</td></tr>
+    <tr><td><code>reference_free</code></td><td>把 ref 视为 uniform</td><td>极端用法</td></tr>
+    <tr><td><code>label_smoothing</code></td><td>conservative DPO (cDPO)</td><td>偏好数据有噪用 0.1</td></tr>
+    <tr><td><code>rpo_alpha</code></td><td>RPO regularization（NLL 项权重）</td><td>0.1-1.0 可试</td></tr>
+    <tr><td><code>sync_ref_model</code></td><td>训练中同步 ref 到 policy</td><td>online DPO 才用</td></tr>
+    <tr><td><code>max_length</code></td><td>截断</td><td>2048-4096</td></tr>
+    <tr><td><code>max_prompt_length</code></td><td>prompt 截断</td><td>1024 常用</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">6.5</span>什么时候选什么</h2>
+
+<table>
+  <thead><tr><th>需求</th><th>选</th></tr></thead>
+  <tbody>
+    <tr><td>第一次尝试，要稳</td><td>DPO（beta=0.1）</td></tr>
+    <tr><td>偏好数据噪声大</td><td>cDPO（DPO + label_smoothing=0.1）或 IPO</td></tr>
+    <tr><td>只有 thumbs up/down 单标签</td><td>KTO</td></tr>
+    <tr><td>显存极紧</td><td>SimPO / ORPO（不要 ref）</td></tr>
+    <tr><td>想跳过 SFT</td><td>ORPO 或 CPO</td></tr>
+    <tr><td>需要在线采样（rollout）</td><td>GRPO（下一章）或 online DPO</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">6.6</span>实现位置</h2>
+
+<pre><code>trl/trainer/
+├── dpo_trainer.py    + dpo_config.py         (DPO / IPO / cDPO 都在这)
+├── kto_trainer.py    + kto_config.py
+├── orpo_trainer.py   + orpo_config.py
+├── cpo_trainer.py    + cpo_config.py
+└── ...
+trl/trainer/utils.py        compute_loss 的实现细节</code></pre>
+
+<h2 class="section"><span class="secnum">6.7</span>常见踩坑</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>原因</th></tr></thead>
+  <tbody>
+    <tr><td>DPO loss 一直在 ln(2) 附近不降</td><td>ref / policy 是同一个，没拉开差距；检查 LoRA 配置</td></tr>
+    <tr><td>训完后乱码 / 重复</td><td>beta 太小（&lt; 0.01），policy 偏离过多</td></tr>
+    <tr><td>训完打榜变差</td><td>偏好数据质量差；或 lr 太大（DPO 应 ≤ 1e-6 全参 / 5e-6 LoRA）</td></tr>
+    <tr><td>OOM</td><td>4 份模型 + log-prob 缓存；先开 LoRA + ref_model=None</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">6.8</span><code>DPOConfig.loss_type</code> 全枚举（15 种）</h2>
+
+<p>TRL 的 <code>DPOTrainer</code> 通过 <strong>同一个 trainer + 不同 loss_type</strong> 实现整个 "DPO 家族"。这是它替代为每个论文写独立 trainer 的核心抽象。来源 <code>trl/trainer/dpo_config.py:211–219</code>。</p>
+
+<table>
+  <thead><tr><th style="width:160px">loss_type</th><th>核心公式</th><th>需要 ref</th><th>论文</th></tr></thead>
+  <tbody>
+    <tr><td><code>"sigmoid"</code>（默认）</td>      <td>$-\log\sigma(\beta\Delta)$</td>                                    <td>✅</td>           <td>2305.18290 经典 DPO</td></tr>
+    <tr><td><code>"hinge"</code></td>                  <td>$\max(0, 1 - \beta\Delta)$</td>                                  <td>✅</td>           <td>SLiC</td></tr>
+    <tr><td><code>"ipo"</code></td>                    <td>$(\Delta - 1/(2\beta))^2$</td>                                   <td>✅</td>           <td>2310.12036 IPO（长度归一化）</td></tr>
+    <tr><td><code>"exo_pair"</code></td>               <td>$KL(\sigma(\beta\Delta) \;\|\; [1-\epsilon, \epsilon])$</td>      <td>✅</td>           <td>2402.00856 EXO</td></tr>
+    <tr><td><code>"nca_pair"</code></td>                <td>Noise Contrastive Alignment 形式</td>                           <td>✅</td>           <td>NCA 系</td></tr>
+    <tr><td><code>"robust"</code></td>                  <td>label-flip 鲁棒 DPO</td>                                          <td>✅</td>           <td>处理偏好噪声</td></tr>
+    <tr><td><code>"bco_pair"</code></td>                <td>Binary Classification Objective 的 pair 版</td>                  <td>✅</td>           <td>BCO</td></tr>
+    <tr><td><code>"sppo_hard"</code></td>               <td>SPPO 硬概率 margin</td>                                           <td>✅</td>           <td>2405.00675</td></tr>
+    <tr><td><code>"aot"</code></td>                     <td>Advantage-based Optimal Transport（排序版）</td>                  <td>✅</td>           <td>AOT</td></tr>
+    <tr><td><code>"aot_unpaired"</code></td>            <td>AOT 不需要成对</td>                                                 <td>✅</td>           <td>AOT</td></tr>
+    <tr><td><code>"apo_zero"</code></td>                <td>$\Delta_\text{chosen}$ 优于默认时的 APO 分支</td>                  <td>✅</td>           <td>2408.06266</td></tr>
+    <tr><td><code>"apo_down"</code></td>                <td>$\Delta_\text{chosen}$ 不如默认时的 APO 分支</td>                  <td>✅</td>           <td>2408.06266</td></tr>
+    <tr><td><code>"discopop"</code></td>                <td>调制 loss，含 <code>discopop_tau</code> 字段</td>                  <td>✅</td>           <td>2406.08414 DiscoPOP</td></tr>
+    <tr><td><code>"sft"</code></td>                     <td>只对 chosen 做 SFT loss</td>                                       <td>—</td>            <td>multi-loss 锚定项</td></tr>
+    <tr><td><code>"sigmoid_norm"</code></td>            <td>sigmoid + 长度归一</td>                                            <td>✅</td>           <td>长度敏感场景</td></tr>
+  </tbody>
+</table>
+
+<p>核心 dispatch 在 <code>dpo_trainer.py:1160–1459</code> 的 <code>_compute_loss</code>，按 loss_type 走 switch。</p>
+
+<h2 class="section"><span class="secnum">6.9</span><code>loss_type</code> 可以是 list：multi-loss DPO</h2>
+
+<p>v1 让 <code>loss_type</code> 接受 list，配合 <code>loss_weights</code> 同时算多种 loss 加权求和：</p>
+
+<pre><code>cfg = DPOConfig(
+    output_dir="./out",
+    beta=0.1,
+    loss_type=["sigmoid", "sft"],         # ★ 两个 loss 同时优化
+    loss_weights=[1.0, 0.1],              # sigmoid 主、sft 辅
+    ...
+)</code></pre>
+
+<p>典型用法：<code>"sigmoid"</code> + <code>"sft"</code> = MPO（Mixed Preference Optimization），既学偏好又锚定 chosen 的 SFT loss，训练更稳。</p>
+
+<h2 class="section"><span class="secnum">6.10</span><code>f_divergence_type</code> 4 种</h2>
+
+<p>DPO 的 KL 正则不一定非要是 reverse-KL。<code>DPOConfig.f_divergence_type</code>（dpo_config.py:237–242）有 4 种：</p>
+
+<table>
+  <thead><tr><th style="width:200px">f_divergence_type</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>"reverse_kl"</code>（默认）</td>     <td>$KL(\pi_\theta \;\|\; \pi_\text{ref})$，经典 DPO</td></tr>
+    <tr><td><code>"forward_kl"</code></td>            <td>$KL(\pi_\text{ref} \;\|\; \pi_\theta)$，更宽容</td></tr>
+    <tr><td><code>"js_divergence"</code></td>          <td>对称化版本，两边都不偏</td></tr>
+    <tr><td><code>"alpha_divergence"</code></td>       <td>带超参 $\alpha$ 的广义 f-divergence</td></tr>
+  </tbody>
+</table>
+
+<p>实战 reverse_kl 已经够用；选 forward_kl 会让 policy 更激进偏离 ref，配合小 beta 用。</p>
+
+<h2 class="section"><span class="secnum">6.11</span>v1 新功能：LD-DPO 长度差异化</h2>
+
+<p><code>DPOConfig.ld_alpha</code>（dpo_config.py:228–236）启用 LD-DPO（Length-Differentiated DPO）。原理：</p>
+
+<ul>
+  <li>chosen / rejected 长度不同时 sigmoid loss 会有 length bias；</li>
+  <li><code>ld_alpha ∈ [0, 1]</code> 给短回复加权、长回复降权，对抗 length hacking；</li>
+  <li>默认 0（关闭）；开启典型 <code>ld_alpha=0.5</code>。</li>
+</ul>
+
+<p>对长度偏置敏感的场景（用户评分通常偏向长回答），ld_alpha 比换 SimPO 更精细可调。</p>
+
+<h2 class="section"><span class="secnum">6.12</span>这章你需要带走的</h2>
+<ul>
+  <li>DPO = 把 PPO 闭式解反代得到的离线 loss，<strong>消掉了 RM</strong>；</li>
+  <li>6 个变体的差异主要在"loss 形状"和"要不要 ref"；</li>
+  <li>显存紧选 SimPO / ORPO；噪声大选 IPO / cDPO；只有单标签选 KTO；</li>
+  <li>DPO 的 lr 要<strong>极小</strong>（全参 1e-6、LoRA 5e-6），否则训坏。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch05.html"><div class="direction">← 上一章</div><div class="title">SFTTrainer 全字段</div></a>
+  <a class="next" href="ch07.html"><div class="direction">下一章 →</div><div class="title">GRPOTrainer</div></a>
+</div>
+</main></div></body></html>

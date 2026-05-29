@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 6 章 · TP/PP 原生实现 · TorchTitan</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">TorchTitan</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 Llama-3 8B</a></li>
+    <li><a data-num="04" href="ch04.html">DTensor / DeviceMesh / ParallelStyle</a></li>
+    <li><a data-num="05" href="ch05.html">FSDP2 vs FSDP1</a></li>
+    <li class="current"><a data-num="06" href="ch06.html">TP/PP 的 PyTorch 原生实现</a></li>
+    <li><a data-num="07" href="ch07.html">配置：toml + Arg</a></li>
+    <li><a data-num="08" href="ch08.html">train.py 拆解</a></li>
+    <li><a data-num="09" href="ch09.html">性能优化</a></li>
+    <li><a data-num="10" href="ch10.html">Checkpoint dcp/HF</a></li>
+    <li><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">自定义架构</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读 + 路线图</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">TorchTitan</a><span class="sep">›</span>第 6 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 06</div>
+  <h1>TP / PP 的 PyTorch 原生实现</h1>
+  <div class="meta"><span>📌 commit <code>af33f76</code></span><span>不用 Megatron / Apex，全 PyTorch</span></div>
+</div>
+
+<p class="lead">TorchTitan 不依赖任何外部分布式库（如 Megatron / ColossalAI），TP / PP / SP / CP 全靠 PyTorch 原生 API 实现。本章看每种的写法。</p>
+
+<h2 class="section"><span class="secnum">6.1</span>TP（Tensor Parallel）</h2>
+
+<p>用 <code>parallelize_module()</code> + ParallelStyle。看 TorchTitan 的 LlamaAttention TP plan：</p>
+
+<pre><code>from torch.distributed.tensor.parallel import (
+    ColwiseParallel, RowwiseParallel, parallelize_module
+)
+
+attn_plan = {
+    "wq": ColwiseParallel(),
+    "wk": ColwiseParallel(),
+    "wv": ColwiseParallel(),
+    "wo": RowwiseParallel(),
+}
+mlp_plan = {
+    "w1": ColwiseParallel(),
+    "w3": ColwiseParallel(),
+    "w2": RowwiseParallel(),
+}
+parallelize_module(layer.attention, mesh["tp"], attn_plan)
+parallelize_module(layer.feed_forward, mesh["tp"], mlp_plan)</code></pre>
+
+<p>跟 Megatron 思路完全一样：QKV 列切、O 行切；gate/up 列切、down 行切。区别是 PyTorch 内部直接用 DTensor 表示切完的 weight，不需要换 Linear 类。</p>
+
+<h2 class="section"><span class="secnum">6.2</span>SP（Sequence Parallel）</h2>
+
+<p>SP 是 TP 的扩展：把 layernorm / dropout / residual 沿 seq 维切（这些是 TP 内部仍然 replicate 的部分）。</p>
+
+<pre><code>from torch.distributed.tensor.parallel import SequenceParallel
+
+# 给 norm 加 SP
+parallelize_module(layer, mesh["tp"], {
+    "attention_norm": SequenceParallel(),
+    "ffn_norm": SequenceParallel(),
+    # attention/MLP plan 同上
+})</code></pre>
+
+<p>TorchTitan 的 SP 跟 Megatron 的 split_gather SP 一样思路。</p>
+
+<h2 class="section"><span class="secnum">6.3</span>PP（Pipeline Parallel）</h2>
+
+<p>用 <code>torch.distributed.pipelining</code>（2.5+ 稳定）。看简化：</p>
+
+<pre><code>from torch.distributed.pipelining import pipeline, ScheduleGPipe, Schedule1F1B
+
+# 1) 切 model
+def split_spec(model, mb):
+    # 这里说明每个 stage 应该有哪些 layer
+    return {
+        "layers.0": "stage_0",
+        "layers.8": "stage_1",
+        ...
+    }
+
+stages = pipeline(model, mb_args=(input_ids,), split_spec=split_spec)
+
+# 2) 选 schedule
+schedule = ScheduleGPipe(stages, n_microbatches=8)
+# 或 1F1B
+schedule = Schedule1F1B(stages, n_microbatches=8)
+
+# 3) 训
+loss = schedule.step(input_ids, target=labels)</code></pre>
+
+<p>TorchTitan 自家代码在 <code>torchtitan/distributed/pipeline.py</code>，按 layer 数自动均分。</p>
+
+<h2 class="section"><span class="secnum">6.4</span>CP（Context Parallel）—— 长上下文专用</h2>
+
+<p>CP 是 PyTorch 2.6+ 新加：把 attention 的 KV 沿 seq 维切（不切 head），用环状传 KV。等价于 Megatron 的 ring attention。</p>
+
+<pre><code>from torch.distributed.tensor.experimental import context_parallel
+
+with context_parallel(mesh["cp"], buffers=[input_ids, labels]):
+    out = model(input_ids)
+    loss = criterion(out, labels)
+loss.backward()</code></pre>
+
+<p>对应 toml：</p>
+
+<pre><code>[experimental]
+context_parallel_degree = 4</code></pre>
+
+<p>典型用法：训 32K-128K 上下文时启用，CP × TP × FSDP 联合用。</p>
+
+<h2 class="section"><span class="secnum">6.5</span>四种并行混搭：5D mesh</h2>
+
+<p>TorchTitan 默认 5 维 mesh：</p>
+
+<pre><code>(dp_replicate, dp_shard, cp, tp, pp)
+   ↑节点间    ↑节点内   ↑长上下文  ↑权重切  ↑层切
+
+举例：32 GPU 训 70B
+- pp = 2
+- tp = 4
+- cp = 1
+- dp_shard = 4
+- dp_replicate = 1
+- 32 = 1 × 4 × 1 × 4 × 2  ✓</code></pre>
+
+<p>TorchTitan 自动校验 <code>nproc</code> 是否等于各维乘积。</p>
+
+<h2 class="section"><span class="secnum">6.6</span>各方案选择</h2>
+
+<table>
+  <thead><tr><th>规模</th><th>推荐组合</th></tr></thead>
+  <tbody>
+    <tr><td>≤ 13B（单机 8 卡）</td><td>纯 FSDP2</td></tr>
+    <tr><td>30-70B（单机 8 卡）</td><td>FSDP2 + TP=2/4</td></tr>
+    <tr><td>70B+ 多机</td><td>FSDP2 (HSDP) + TP + PP</td></tr>
+    <tr><td>长上下文 32K+</td><td>+ CP</td></tr>
+    <tr><td>超长 128K+</td><td>+ CP + Ring Attention</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">6.7</span>跟 Megatron 性能对比</h2>
+
+<p>Llama-3 70B、64×H100、bf16、seqlen=8K：</p>
+
+<table>
+  <thead><tr><th>框架</th><th>MFU</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td>Megatron-LM</td><td>~52%</td><td>baseline</td></tr>
+    <tr><td>TorchTitan</td><td>~50%</td><td>稍慢，但代码量小</td></tr>
+    <tr><td>TorchTitan + Float8</td><td>~62%</td><td>开 fp8</td></tr>
+    <tr><td>TorchTitan + async TP</td><td>~64%</td><td>+ compute/comm overlap</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">6.8</span>这章你需要带走的</h2>
+<ul>
+  <li>TP 用 <code>parallelize_module</code> + Col/Row Parallel；</li>
+  <li>SP 用 <code>SequenceParallel</code> ParallelStyle；</li>
+  <li>PP 用 <code>torch.distributed.pipelining</code>；</li>
+  <li>CP 用 <code>context_parallel()</code> context manager；</li>
+  <li>5D mesh：<code>(dp_replicate, dp_shard, cp, tp, pp)</code>。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch05.html"><div class="direction">← 上一章</div><div class="title">FSDP2 vs FSDP1</div></a>
+  <a class="next" href="ch07.html"><div class="direction">下一章 →</div><div class="title">配置：toml + Arg</div></a>
+</div>
+</main></div></body></html>

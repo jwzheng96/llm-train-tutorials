@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 5 章 · 配置系统 · Megatron-LM</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Megatron-LM</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">环境准备与安装</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：跑通最小可见的训练循环</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：rank / parallel state …</a></li>
+      <li class="current"><a data-num="05" href="ch05.html">配置系统：arguments.py 全字段拆解</a></li>
+      <li><a data-num="06" href="ch06.html">数据流水线：indexed dataset 与 mmap</a></li>
+      <li><a data-num="07" href="ch07.html">张量并行 TP 与列并行 / 行并行的实现</a></li>
+      <li><a data-num="08" href="ch08.html">流水线并行 PP 与 interleaved sche…</a></li>
+      <li><a data-num="09" href="ch09.html">序列并行 SP / 上下文并行 CP</a></li>
+      <li><a data-num="10" href="ch10.html">性能优化：fused kernel / flash-a…</a></li>
+      <li><a data-num="11" href="ch11.html">OOM、NCCL hang、loss spike 排查…</a></li>
+      <li><a data-num="12" href="ch12.html">Checkpoint：Megatron ↔ Huggi…</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：从 pretrain_gpt.py 顺藤摸瓜</a></li>
+      <li><a data-num="A" href="appendix-a.html">论文与延伸阅读</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">Megatron-LM</a>
+  <span class="sep">›</span>
+  第 5 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 05</div>
+  <h1>配置系统：arguments.py 全字段拆解</h1>
+  <div class="meta"><span>📌 本章字段名与默认值基于 megatron/training/arguments.py · commit 432d76b2b8bf （v0.15.0）。 这是 Megatron-LM 1000+ 行的"argparse 总入口"，所有 CLI flag 都在这里注册。</span></div>
+</div>
+
+<p>Megatron 不像 LLaMA-Factory 用 YAML，也不像 DeepSpeed 用 JSON，它用<strong>纯命令行 argparse</strong>。一份 175B 训练脚本里轻松出现 60+ 个 flag。本章给你一份"凭印象查得到"的索引。</p>
+
+<h2>5.1 字段总入口在哪</h2>
+
+<table>
+  <thead><tr><th style="width:260px">文件</th><th>角色</th></tr></thead>
+  <tbody>
+    <tr><td><code>megatron/training/arguments.py</code></td>             <td>训练 / 微调主入口，1000+ 行</td></tr>
+    <tr><td><code>megatron/post_training/arguments.py</code></td>        <td>后训练（RL / SFT）专用</td></tr>
+    <tr><td><code>megatron/elastification/arguments.py</code></td>       <td>弹性扩缩容专用</td></tr>
+    <tr><td><code>megatron/core/transformer/transformer_config.py</code></td><td>Megatron-Core 的 <code>TransformerConfig</code> dataclass</td></tr>
+    <tr><td><code>megatron/core/model_parallel_config.py</code></td>      <td><code>ModelParallelConfig</code> dataclass</td></tr>
+  </tbody>
+</table>
+
+<p>训练脚本里所有 <code>--xxx-yyy</code> flag 都在第一个文件里通过 <code>add_argument()</code> 注册。<strong>找不到字段就 grep 它</strong>：</p>
+
+<pre><code>grep -n '"--&lt;flag&gt;"' megatron/training/arguments.py</code></pre>
+
+<h2>5.2 字段按"功能段"分类</h2>
+
+<p>Megatron 的 1000+ flag 被组织成 ~15 个 <code>add_xxx_args()</code> 函数，每个函数管一类：</p>
+
+<table>
+  <thead><tr><th style="width:280px">注册函数</th><th>管什么</th></tr></thead>
+  <tbody>
+    <tr><td><code>_add_network_size_args</code></td>           <td>模型结构尺寸</td></tr>
+    <tr><td><code>_add_regularization_args</code></td>          <td>weight decay / dropout</td></tr>
+    <tr><td><code>_add_training_args</code></td>                <td>batch / iter / dataloader</td></tr>
+    <tr><td><code>_add_initialization_args</code></td>          <td>权重初始化</td></tr>
+    <tr><td><code>_add_learning_rate_args</code></td>           <td>学习率与调度</td></tr>
+    <tr><td><code>_add_checkpointing_args</code></td>           <td>保存 / 恢复</td></tr>
+    <tr><td><code>_add_mixed_precision_args</code></td>         <td>fp16 / bf16 / fp8 / fp4</td></tr>
+    <tr><td><code>_add_distributed_args</code></td>             <td>TP / PP / CP / EP 与通信</td></tr>
+    <tr><td><code>_add_data_args</code></td>                    <td>数据集与 tokenizer</td></tr>
+    <tr><td><code>_add_validation_args</code></td>              <td>评估</td></tr>
+    <tr><td><code>_add_logging_args</code></td>                 <td>tensorboard / wandb</td></tr>
+    <tr><td><code>_add_inference_args</code></td>               <td>推理</td></tr>
+    <tr><td><code>_add_transformer_engine_args</code></td>      <td>TransformerEngine 集成</td></tr>
+    <tr><td><code>_add_retro_args</code></td>                   <td>Retro 检索增强（特殊）</td></tr>
+    <tr><td><code>_add_experimental_args</code></td>            <td>实验性功能</td></tr>
+  </tbody>
+</table>
+
+<h2>5.3 网络尺寸（最常改的一组）</h2>
+
+<table>
+  <thead><tr><th style="width:260px">flag</th><th>默认</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>--num-layers</code></td>                    <td>必填</td>         <td>Transformer 层数 $L$</td></tr>
+    <tr><td><code>--hidden-size</code></td>                   <td>必填</td>         <td>hidden dim $H$</td></tr>
+    <tr><td><code>--num-attention-heads</code></td>            <td>必填</td>         <td>attention head 数</td></tr>
+    <tr><td><code>--num-query-groups</code></td>               <td><code>None</code></td><td>GQA / MQA 时设；MQA 设 1</td></tr>
+    <tr><td><code>--kv-channels</code></td>                    <td><code>H/num_heads</code></td><td>head dim 单独设</td></tr>
+    <tr><td><code>--ffn-hidden-size</code></td>                <td><code>4*H</code></td><td>FFN 中间维</td></tr>
+    <tr><td><code>--seq-length</code></td>                     <td>必填</td>         <td>训练样本长度</td></tr>
+    <tr><td><code>--max-position-embeddings</code></td>        <td>必填</td>         <td>位置编码上限</td></tr>
+    <tr><td><code>--position-embedding-type</code></td>        <td><code>learned_absolute</code></td><td><code>rope / alibi / relative / learned</code></td></tr>
+    <tr><td><code>--rotary-base</code></td>                    <td>10000</td>       <td>RoPE base，长上下文常调到 1e6</td></tr>
+    <tr><td><code>--rotary-percent</code></td>                  <td>1.0</td>         <td>RoPE 维度占比</td></tr>
+    <tr><td><code>--normalization</code></td>                  <td><code>LayerNorm</code></td><td><code>LayerNorm / RMSNorm</code></td></tr>
+    <tr><td><code>--swiglu</code></td>                          <td>off</td>         <td>用 SwiGLU 激活</td></tr>
+    <tr><td><code>--untie-embeddings-and-output-weights</code></td><td>off</td>      <td>解耦 input/output embedding</td></tr>
+    <tr><td><code>--vocab-size</code></td>                     <td>—</td>             <td>由 tokenizer 自动推</td></tr>
+  </tbody>
+</table>
+
+<p>典型 Llama-2 7B 风格组合：</p>
+
+<pre><code>--num-layers 32 --hidden-size 4096 --num-attention-heads 32 \
+--num-query-groups 8 --kv-channels 128 --ffn-hidden-size 11008 \
+--seq-length 4096 --max-position-embeddings 4096 \
+--position-embedding-type rope --normalization RMSNorm --swiglu \
+--untie-embeddings-and-output-weights</code></pre>
+
+<h2>5.4 并行配置（核心）</h2>
+
+<table>
+  <thead><tr><th style="width:280px">flag</th><th>默认</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>--tensor-model-parallel-size</code></td>           <td>1</td>  <td>TP 度</td></tr>
+    <tr><td><code>--pipeline-model-parallel-size</code></td>         <td>1</td>  <td>PP 度</td></tr>
+    <tr><td><code>--virtual-pipeline-model-parallel-size</code></td> <td><code>None</code></td><td>interleaved PP（见第 8 章）</td></tr>
+    <tr><td><code>--context-parallel-size</code></td>                 <td>1</td>  <td>CP 度（见第 9 章）</td></tr>
+    <tr><td><code>--expert-model-parallel-size</code></td>            <td>1</td>  <td>EP 度（MoE）</td></tr>
+    <tr><td><code>--sequence-parallel</code></td>                     <td>off</td><td>SP（不是 CP！）见第 9 章</td></tr>
+    <tr><td><code>--num-layers-per-virtual-pipeline-stage</code></td><td>—</td>   <td>interleaved 时每个 vstage 多少层</td></tr>
+    <tr><td><code>--standalone-embedding-stage</code></td>            <td>off</td><td>embedding 单独占一个 stage</td></tr>
+    <tr><td><code>--distributed-backend</code></td>                   <td><code>nccl</code></td><td><code>nccl / gloo</code></td></tr>
+    <tr><td><code>--use-distributed-optimizer</code></td>             <td>off</td><td>ZeRO-1 等价物</td></tr>
+    <tr><td><code>--overlap-grad-reduce</code></td>                   <td>off</td><td>反向通信与计算重叠</td></tr>
+    <tr><td><code>--overlap-param-gather</code></td>                  <td>off</td><td>前向参数 gather 重叠</td></tr>
+  </tbody>
+</table>
+
+<p>关系仍然是：</p>
+<p>$W = \mathrm{TP} \times \mathrm{PP} \times \mathrm{DP} \times \mathrm{CP}$。</p>
+
+<h2>5.5 batch 与梯度累积</h2>
+
+<table>
+  <thead><tr><th style="width:260px">flag</th><th>默认</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>--micro-batch-size</code></td>          <td>必填</td>          <td>单卡 micro batch</td></tr>
+    <tr><td><code>--global-batch-size</code></td>          <td>必填</td>          <td>全局 batch</td></tr>
+    <tr><td><code>--rampup-batch-size</code></td>          <td><code>None</code></td><td>渐进式 ramp up batch（如 "16 16 5000000"）</td></tr>
+    <tr><td><code>--step-batch-size-schedule</code></td>   <td>—</td>            <td>按训过的 token 数切换 batch（175B 脚本用过）</td></tr>
+    <tr><td><code>--train-iters</code></td>                <td>—</td>            <td>训练步数；和 <code>--train-samples</code> 二选一</td></tr>
+    <tr><td><code>--train-samples</code></td>              <td>—</td>            <td>训练样本数</td></tr>
+  </tbody>
+</table>
+
+<p>必须满足：</p>
+<p>$B_\text{global} = b \cdot m \cdot d$，其中 $b$ = micro batch，$m$ = micro batch 数（自动算），$d$ = 数据并行度。</p>
+
+<h2>5.6 优化器与学习率</h2>
+
+<table>
+  <thead><tr><th style="width:260px">flag</th><th>默认</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>--optimizer</code></td>           <td><code>adam</code></td>    <td><code>adam / sgd</code></td></tr>
+    <tr><td><code>--adam-beta1</code></td>           <td>0.9</td>                  <td>—</td></tr>
+    <tr><td><code>--adam-beta2</code></td>           <td>0.999</td>                <td>大模型推荐 0.95</td></tr>
+    <tr><td><code>--adam-eps</code></td>             <td>1e-8</td>                 <td>—</td></tr>
+    <tr><td><code>--lr</code></td>                   <td>必填</td>                  <td>峰值学习率</td></tr>
+    <tr><td><code>--min-lr</code></td>               <td>0</td>                    <td>decay 后的下限</td></tr>
+    <tr><td><code>--lr-decay-style</code></td>        <td><code>linear</code></td> <td><code>linear / cosine / WSD / constant / inverse-square-root</code></td></tr>
+    <tr><td><code>--lr-warmup-iters</code></td>       <td>0</td>                   <td>warmup 步数</td></tr>
+    <tr><td><code>--lr-warmup-fraction</code></td>    <td>—</td>                   <td>warmup 占比（与 iters 二选一）</td></tr>
+    <tr><td><code>--lr-decay-iters</code></td>        <td>—</td>                   <td>decay 持续步数</td></tr>
+    <tr><td><code>--weight-decay</code></td>          <td>0.01</td>                <td>L2 系数</td></tr>
+    <tr><td><code>--clip-grad</code></td>             <td>1.0</td>                 <td>梯度裁剪</td></tr>
+    <tr><td><code>--init-method-std</code></td>       <td>0.02</td>                <td>权重初始化标准差</td></tr>
+  </tbody>
+</table>
+
+<h2>5.7 混合精度</h2>
+
+<table>
+  <thead><tr><th style="width:260px">flag</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>--fp16</code></td>              <td>fp16 训练（默认）</td></tr>
+    <tr><td><code>--bf16</code></td>              <td>bf16；A100/H100 推荐</td></tr>
+    <tr><td><code>--fp8</code></td>               <td>H100 fp8 训练，要 TransformerEngine</td></tr>
+    <tr><td><code>--fp8-format</code></td>         <td><code>e4m3 / hybrid / e5m2</code></td></tr>
+    <tr><td><code>--fp4-recipe</code></td>         <td>fp4 训练（Blackwell+）</td></tr>
+    <tr><td><code>--loss-scale</code></td>         <td>静态 loss scale，0 = 动态</td></tr>
+    <tr><td><code>--initial-loss-scale</code></td>  <td>动态 scale 初值</td></tr>
+    <tr><td><code>--accumulate-allreduce-grads-in-fp32</code></td><td>fp32 累积梯度</td></tr>
+  </tbody>
+</table>
+
+<h2>5.8 attention 与 transformer 后端</h2>
+
+<table>
+  <thead><tr><th style="width:260px">flag</th><th>默认</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>--attention-backend</code></td>      <td><code>auto</code></td><td><code>auto / flash / fused / unfused / local</code></td></tr>
+    <tr><td><code>--attention-softmax-in-fp32</code></td><td>off</td>           <td>softmax 用 fp32 计算</td></tr>
+    <tr><td><code>--attention-dropout</code></td>       <td>0.1</td>            <td>—</td></tr>
+    <tr><td><code>--hidden-dropout</code></td>          <td>0.1</td>            <td>—</td></tr>
+    <tr><td><code>--no-position-embedding</code></td>   <td>off</td>            <td>仅 RoPE 时关掉绝对位置</td></tr>
+    <tr><td><code>--use-flash-attn</code></td>          <td>off</td>            <td>显式启用 flash-attn（也可走 backend）</td></tr>
+    <tr><td><code>--transformer-impl</code></td>        <td><code>transformer_engine</code></td><td><code>local / transformer_engine</code></td></tr>
+  </tbody>
+</table>
+
+<h2>5.9 重算与显存</h2>
+
+<table>
+  <thead><tr><th style="width:300px">flag</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>--recompute-activations</code></td>          <td>把 attention 内激活重算（默认 selective）</td></tr>
+    <tr><td><code>--recompute-granularity</code></td>          <td><code>selective / full</code></td></tr>
+    <tr><td><code>--recompute-method</code></td>               <td><code>uniform / block</code></td></tr>
+    <tr><td><code>--recompute-num-layers</code></td>           <td>full 时每多少层 ckpt 一次</td></tr>
+    <tr><td><code>--distribute-saved-activations</code></td>   <td>把激活按 TP 切（节省显存）</td></tr>
+    <tr><td><code>--check-for-nan-in-loss-and-grad</code></td><td>每步检查 NaN（debug 时开）</td></tr>
+  </tbody>
+</table>
+
+<h2>5.10 数据相关</h2>
+
+<table>
+  <thead><tr><th style="width:260px">flag</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>--data-path</code></td>              <td>indexed dataset 路径前缀（不含 .bin/.idx）</td></tr>
+    <tr><td><code>--split</code></td>                   <td><code>"949,50,1"</code> 训/验/测百分比</td></tr>
+    <tr><td><code>--vocab-file</code></td>             <td>GPT-2 词表 json</td></tr>
+    <tr><td><code>--merge-file</code></td>             <td>BPE merges</td></tr>
+    <tr><td><code>--tokenizer-type</code></td>          <td><code>GPT2BPETokenizer / Llama3Tokenizer / HuggingFaceTokenizer</code></td></tr>
+    <tr><td><code>--tokenizer-model</code></td>         <td>SentencePiece 模型路径</td></tr>
+    <tr><td><code>--data-cache-path</code></td>         <td>数据 cache 目录</td></tr>
+    <tr><td><code>--num-workers</code></td>              <td>DataLoader worker 数</td></tr>
+    <tr><td><code>--seed</code></td>                    <td>—</td></tr>
+    <tr><td><code>--reset-position-ids</code></td>       <td>跨 sample 重置 position id</td></tr>
+    <tr><td><code>--reset-attention-mask</code></td>     <td>跨 sample 重置 attention mask</td></tr>
+    <tr><td><code>--eod-mask-loss</code></td>            <td>不在 EOD token 计 loss</td></tr>
+  </tbody>
+</table>
+
+<h2>5.11 checkpoint 与日志</h2>
+
+<table>
+  <thead><tr><th style="width:280px">flag</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>--save</code></td>                    <td>保存目录</td></tr>
+    <tr><td><code>--save-interval</code></td>          <td>多少步保存一次</td></tr>
+    <tr><td><code>--load</code></td>                    <td>恢复 / 继续训练目录</td></tr>
+    <tr><td><code>--no-load-optim</code></td>          <td>恢复时不加载 optimizer 状态</td></tr>
+    <tr><td><code>--no-load-rng</code></td>            <td>恢复时不加载 RNG</td></tr>
+    <tr><td><code>--ckpt-format</code></td>             <td><code>torch / torch_dist / zarr</code>（推荐 <code>torch_dist</code>）</td></tr>
+    <tr><td><code>--async-save</code></td>              <td>异步保存（H100 节省时间）</td></tr>
+    <tr><td><code>--log-interval</code></td>            <td>多少步打 log</td></tr>
+    <tr><td><code>--eval-interval</code></td>           <td>多少步评测</td></tr>
+    <tr><td><code>--eval-iters</code></td>              <td>评测步数</td></tr>
+    <tr><td><code>--tensorboard-dir</code></td>          <td>TB 日志目录</td></tr>
+    <tr><td><code>--wandb-project</code></td>            <td>WandB 项目名</td></tr>
+  </tbody>
+</table>
+
+<h2>5.12 MoE 字段</h2>
+
+<table>
+  <thead><tr><th style="width:280px">flag</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>--num-experts</code></td>                <td>专家总数</td></tr>
+    <tr><td><code>--moe-router-topk</code></td>            <td>每 token 路由 top-k</td></tr>
+    <tr><td><code>--moe-router-load-balancing-type</code></td><td><code>aux_loss / sinkhorn / none</code></td></tr>
+    <tr><td><code>--moe-aux-loss-coeff</code></td>          <td>负载均衡 loss 系数</td></tr>
+    <tr><td><code>--moe-grouped-gemm</code></td>           <td>分组 GEMM 优化</td></tr>
+    <tr><td><code>--moe-token-dispatcher-type</code></td>   <td><code>alltoall / allgather</code></td></tr>
+    <tr><td><code>--moe-expert-capacity-factor</code></td>  <td>capacity factor</td></tr>
+    <tr><td><code>--moe-shared-expert-intermediate-size</code></td><td>shared expert（DeepSeek 风格）</td></tr>
+  </tbody>
+</table>
+
+<h2>5.13 字段查不到怎么办</h2>
+
+<ol>
+  <li><code>grep -n '"--&lt;flag&gt;"' megatron/training/arguments.py</code>；</li>
+  <li>找不到 → 试 <code>megatron/core/transformer/transformer_config.py</code> 里的 dataclass 字段；</li>
+  <li>还找不到 → 多半被改名了，<code>git log --all -S "&lt;flag&gt;" megatron/training/arguments.py</code> 看历史；</li>
+  <li>都没有 → 拼写错；Megatron 对未知 flag 会抛 <code>error: unrecognized arguments</code>，<strong>不会 silently 忽略</strong>（比 LLaMA-Factory 友好）。</li>
+</ol>
+
+<h2>5.14 一份"高频开关"速查</h2>
+
+<table>
+  <thead><tr><th style="width:300px">你想做什么</th><th>关键 flag</th></tr></thead>
+  <tbody>
+    <tr><td>训 Llama 风格</td>      <td><code>--swiglu --normalization RMSNorm --position-embedding-type rope --untie-embeddings-and-output-weights</code></td></tr>
+    <tr><td>训 GQA</td>             <td><code>--num-query-groups 8</code></td></tr>
+    <tr><td>开 SP</td>               <td><code>--sequence-parallel</code>（需 TP&gt;1）</td></tr>
+    <tr><td>开长上下文</td>         <td><code>--seq-length 32768 --max-position-embeddings 32768 --context-parallel-size 4 --rotary-base 1000000</code></td></tr>
+    <tr><td>开 ZeRO-1 风格</td>      <td><code>--use-distributed-optimizer</code></td></tr>
+    <tr><td>开通信 overlap</td>     <td><code>--overlap-grad-reduce --overlap-param-gather</code></td></tr>
+    <tr><td>开 fp8</td>             <td><code>--fp8 --fp8-format hybrid</code></td></tr>
+    <tr><td>开 selective recompute</td><td><code>--recompute-activations --recompute-granularity selective</code></td></tr>
+    <tr><td>开 full recompute</td>  <td><code>--recompute-activations --recompute-granularity full --recompute-method uniform --recompute-num-layers 1</code></td></tr>
+    <tr><td>分布式 checkpoint</td>  <td><code>--ckpt-format torch_dist --async-save</code></td></tr>
+  </tbody>
+</table>
+
+<h2>5.15 arguments.py 全部 33 个 <code>_add_*_args</code> 函数</h2>
+
+<p><code>megatron/training/arguments.py</code> 的 <code>parse_args()</code> 顺序调用 33 个分组注册器。完整地图（行号取自 commit ab1a0d8）：</p>
+
+<table>
+  <thead><tr><th style="width:80px">行号</th><th>函数</th><th>注册什么 CLI</th></tr></thead>
+  <tbody>
+    <tr><td>1788</td><td><code>_add_transformer_engine_args</code></td>      <td>TE 内核编译开关</td></tr>
+    <tr><td>1805</td><td><code>_add_inference_args</code></td>                <td>推理期参数（不影响训练）</td></tr>
+    <tr><td>2004</td><td><code>_add_network_size_args</code></td>             <td>hidden / num_layers / kv_channels / seq_len</td></tr>
+    <tr><td>2171</td><td><code>_add_straggler_detector_args</code></td>       <td>慢节点检测</td></tr>
+    <tr><td>2179</td><td><code>_add_workload_inspector_server_args</code></td><td>性能监控 server</td></tr>
+    <tr><td>2185</td><td><code>_add_inprocess_restart_args</code></td>        <td>同进程重启（不退出）</td></tr>
+    <tr><td>2234</td><td><code>_add_one_logger_args</code></td>               <td>NVIDIA OneLogger</td></tr>
+    <tr><td>2263</td><td><code>_add_ft_package_args</code></td>               <td>容错框架</td></tr>
+    <tr><td>2279</td><td><code>_add_logging_args</code></td>                  <td>tensorboard / wandb / log_interval</td></tr>
+    <tr><td>2288</td><td><code>_add_regularization_args</code></td>           <td>dropout / weight_decay</td></tr>
+    <tr><td>2355</td><td><code>_add_rl_args</code></td>                       <td>★ RL（reward model / PPO）</td></tr>
+    <tr><td>2503</td><td><code>_add_training_args</code></td>                 <td>★ batch / lr / micro_batch / grad_accum</td></tr>
+    <tr><td>2604</td><td><code>_add_rerun_machine_args</code></td>            <td>resume 状态机</td></tr>
+    <tr><td>2613</td><td><code>_add_initialization_args</code></td>           <td>init_method / seed</td></tr>
+    <tr><td>2625</td><td><code>_add_learning_rate_args</code></td>            <td>lr_schedule / min_lr / decay</td></tr>
+    <tr><td>2650</td><td><code>_add_checkpointing_args</code></td>            <td>★ ckpt_format / async_save / save_interval</td></tr>
+    <tr><td>2680</td><td><code>_add_mixed_precision_args</code></td>          <td>fp16 / bf16 / fp8</td></tr>
+    <tr><td>2711</td><td><code>_add_distributed_args</code></td>              <td>★ TP / PP / CP / EP / VP</td></tr>
+    <tr><td>2842</td><td><code>_add_validation_args</code></td>               <td>eval_iters / eval_interval</td></tr>
+    <tr><td>2851</td><td><code>_add_tokenizer_args</code></td>                <td>tokenizer_type / vocab_file</td></tr>
+    <tr><td>2860</td><td><code>_add_data_args</code></td>                     <td>data_path / blend / split</td></tr>
+    <tr><td>2983</td><td><code>_add_autoresume_args</code></td>               <td>自动从最新 ckpt 续训</td></tr>
+    <tr><td>2995</td><td><code>_add_biencoder_args</code></td>                <td>双塔检索</td></tr>
+    <tr><td>3052</td><td><code>_add_vision_args</code></td>                   <td>多模态 vision encoder</td></tr>
+    <tr><td>3119</td><td><code>_add_moe_args</code></td>                      <td>★ MoE 全部 12 个 flag</td></tr>
+    <tr><td>3150</td><td><code>_add_mla_args</code></td>                      <td>★ Multi-head Latent Attention</td></tr>
+    <tr><td>3180</td><td><code>_add_experimental_attention_variant_args</code></td><td>attention 研究开关</td></tr>
+    <tr><td>3194</td><td><code>_add_heterogeneous_args</code></td>            <td>★ 异构硬件训练</td></tr>
+    <tr><td>3244</td><td><code>_add_experimental_args</code></td>             <td>Mamba / CP / packed_seq</td></tr>
+    <tr><td>3324</td><td><code>_add_msc_args</code></td>                      <td>多 stream 计算</td></tr>
+    <tr><td>3335</td><td><code>_add_kitchen_quantization_arguments</code></td><td>★ 训练期量化</td></tr>
+    <tr><td>3365</td><td><code>_add_sft_args</code></td>                      <td>★ SFT instruction-tuning</td></tr>
+    <tr><td>3373</td><td><code>_add_fault_injector_args</code></td>           <td>故障注入测试</td></tr>
+  </tbody>
+</table>
+
+<p>带 ★ 的是<strong>训练时最常调的 7 组</strong>，记住它们大致行号，<code>grep</code> 就快。</p>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch04.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">核心概念：rank / parallel state / micro-batch</div>
+  </a>
+  <a class="next" href="ch06.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">数据流水线：indexed dataset 与 mmap</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

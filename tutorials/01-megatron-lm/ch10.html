@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 10 章 · 性能优化 · Megatron-LM</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Megatron-LM</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">环境准备与安装</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：跑通最小可见的训练循环</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：rank / parallel state …</a></li>
+      <li><a data-num="05" href="ch05.html">配置系统：arguments.py 全字段拆解</a></li>
+      <li><a data-num="06" href="ch06.html">数据流水线：indexed dataset 与 mmap</a></li>
+      <li><a data-num="07" href="ch07.html">张量并行 TP 与列并行 / 行并行的实现</a></li>
+      <li><a data-num="08" href="ch08.html">流水线并行 PP 与 interleaved sche…</a></li>
+      <li><a data-num="09" href="ch09.html">列并行 SP / 上下文并行 CP</a></li>
+      <li class="current"><a data-num="10" href="ch10.html">性能优化：fused kernel / flash-a…</a></li>
+      <li><a data-num="11" href="ch11.html">OOM、NCCL hang、loss spike 排查…</a></li>
+      <li><a data-num="12" href="ch12.html">Checkpoint：Megatron ↔ Huggi…</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：从 pretrain_gpt.py 顺藤摸瓜</a></li>
+      <li><a data-num="A" href="appendix-a.html">论文与延伸阅读</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">Megatron-LM</a>
+  <span class="sep">›</span>
+  第 10 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 10</div>
+  <h1>性能优化：fused kernel / flash-attn / recompute / fp8</h1>
+  <div class="meta"><span>📌 源码引用基于 megatron/core/fusions/ 、 megatron/core/extensions/transformer_engine/ 、 megatron/training/arguments.py · commit 432d76b2b8bf 。</span></div>
+</div>
+
+<h2>10.1 优化的三个维度</h2>
+
+<p>Megatron 的性能优化可以归到三笔账：</p>
+
+<p>$$ \text{MFU} = \frac{\text{有效 FLOPs}}{\text{理论 FLOPs}} = f(\underbrace{\text{算子效率}}_{\text{fused/flash}}, \underbrace{\text{通信效率}}_{\text{overlap, bucket}}, \underbrace{\text{显存效率}}_{\text{recompute, fp8}}) $$</p>
+
+<ul>
+  <li><strong>算子效率</strong>：fused kernel、FlashAttention、torch.compile；</li>
+  <li><strong>通信效率</strong>：overlap、distributed optimizer、bucket size；</li>
+  <li><strong>显存效率</strong>：activation recompute、fp8、selective recompute、SP/CP（第 9 章）。</li>
+</ul>
+
+<h2>10.2 算子优化：fused kernels</h2>
+
+<p>Megatron 在 <code>megatron/core/fusions/</code> 维护一组 fused kernel：</p>
+
+<table>
+  <thead><tr><th style="width:280px">kernel</th><th>融合了什么</th></tr></thead>
+  <tbody>
+    <tr><td><code>fused_bias_gelu</code> / <code>fused_bias_geglu</code></td><td>bias + GeLU/SwiGLU 一个 launch</td></tr>
+    <tr><td><code>fused_bias_dropout</code></td>                              <td>bias + dropout + residual</td></tr>
+    <tr><td><code>fused_layer_norm</code></td>                                 <td>LayerNorm 全流程一个 kernel</td></tr>
+    <tr><td><code>fused_rms_norm</code></td>                                   <td>RMSNorm fused 版</td></tr>
+    <tr><td><code>fused_softmax</code></td>                                    <td>scaling + mask + softmax（attention 内）</td></tr>
+    <tr><td><code>fused_cross_entropy</code></td>                              <td>vocab parallel CE 内部 fused</td></tr>
+    <tr><td><code>fused_swiglu</code></td>                                     <td>SwiGLU fused</td></tr>
+  </tbody>
+</table>
+
+<p>大部分会通过 <code>--transformer-impl transformer_engine</code> 自动启用（TransformerEngine 提供）。<strong>不开 fused kernel 会损失 20-40% 速度</strong>。</p>
+
+<h2>10.3 FlashAttention</h2>
+
+<p>FlashAttention 把 attention 的 $O(S^2)$ 内存降到 $O(S)$，速度也快 2-3 倍。Megatron 通过 <code>--attention-backend</code> 选择：</p>
+
+<table>
+  <thead><tr><th><code>--attention-backend</code></th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>auto</code>（默认）</td>     <td>自动选最快的</td></tr>
+    <tr><td><code>flash</code></td>            <td>FlashAttention 2/3（推荐）</td></tr>
+    <tr><td><code>fused</code></td>            <td>TransformerEngine fused attention</td></tr>
+    <tr><td><code>unfused</code></td>          <td>PyTorch 原生 SDPA</td></tr>
+    <tr><td><code>local</code></td>            <td>Megatron 自家实现（不推荐）</td></tr>
+  </tbody>
+</table>
+
+<p>FlashAttention-3 在 H100 上 fp16 / fp8 进一步加速，是<strong>2024 年后训长上下文的标配</strong>。</p>
+
+<h2>10.4 activation recompute（激活重算）</h2>
+
+<p>原理：前向时<strong>不存中间激活</strong>，反向时<strong>重算一遍</strong>。用时间换显存。</p>
+
+<table>
+  <thead><tr><th style="width:280px">flag</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>--recompute-activations</code></td>          <td>启用 selective recompute（默认级别）</td></tr>
+    <tr><td><code>--recompute-granularity selective</code></td><td><strong>推荐</strong>：只对 attention 内最贵的几个 op 重算</td></tr>
+    <tr><td><code>--recompute-granularity full</code></td>     <td>整层重算（费时 30%+，但显存最省）</td></tr>
+    <tr><td><code>--recompute-method uniform</code></td>       <td>每 N 层 ckpt 一次</td></tr>
+    <tr><td><code>--recompute-method block</code></td>          <td>每个 stage 内的前 K 层 ckpt</td></tr>
+    <tr><td><code>--recompute-num-layers</code></td>           <td>full 模式时每 N 层 ckpt</td></tr>
+    <tr><td><code>--distribute-saved-activations</code></td>   <td>把保存的激活也按 TP 切（叠加 SP 用）</td></tr>
+  </tbody>
+</table>
+
+<h3>selective vs full</h3>
+
+<table>
+  <thead><tr><th>方式</th><th>额外时间</th><th>额外显存收益</th></tr></thead>
+  <tbody>
+    <tr><td>selective recompute</td>     <td>+5-10%</td>     <td>降 attention 矩阵</td></tr>
+    <tr><td>full recompute (uniform 1)</td><td>+30-35%</td>   <td>几乎全部激活省下</td></tr>
+  </tbody>
+</table>
+
+<p><strong>经验法则</strong>：先 selective，不够再 full。</p>
+
+<h2>10.5 fp8 训练</h2>
+
+<p>H100 引入 fp8 张量核，吞吐是 fp16 的 2 倍。Megatron 通过 TransformerEngine 支持：</p>
+
+<pre><code>--fp8 \
+--fp8-format hybrid          # E4M3 forward + E5M2 backward
+--fp8-margin 0               # 自动 scaling 的边界
+--fp8-interval 1             # 多少步重新 calibrate</code></pre>
+
+<p>实战注意：</p>
+
+<ul>
+  <li>fp8 训练目前只在 H100/H200/Blackwell 上能用；</li>
+  <li><strong>必须配 TransformerEngine</strong>（<code>--transformer-impl transformer_engine</code>）；</li>
+  <li>需要 fp16/bf16 master weight 兜底；</li>
+  <li>训练前几百 step 可能数值波动比 bf16 大，loss spike 概率略高；</li>
+  <li>实际加速大约 1.4-1.6 倍（不到理论 2 倍，因为大量算子不在 GEMM 上）。</li>
+</ul>
+
+<h2>10.6 distributed optimizer：ZeRO-1 等价</h2>
+
+<pre><code>--use-distributed-optimizer \
+--overlap-grad-reduce \
+--overlap-param-gather</code></pre>
+
+<p>原理：把 Adam 的 $m, v, $ fp32 master 切到 $\mathrm{DP}$ 个 rank 上（类似 ZeRO-1）。每张卡只更新自己负责的 1/DP 优化器状态，optimizer.step 后再 all-gather 参数。</p>
+
+<p>显存收益：optimizer state 占用从 $12\Psi$ 降到 $12\Psi/\mathrm{DP}$，对 70B 模型 8 卡训练能省接近 80 GB。</p>
+
+<h2>10.7 通信 overlap</h2>
+
+<p>Megatron 支持多种通信 / 计算 overlap：</p>
+
+<table>
+  <thead><tr><th style="width:300px">flag</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>--overlap-grad-reduce</code></td>         <td>反向中梯度 reduce 与下一层 backward 重叠</td></tr>
+    <tr><td><code>--overlap-param-gather</code></td>        <td>前向中参数 all-gather 与上一层 forward 重叠</td></tr>
+    <tr><td><code>--tp-comm-overlap</code></td>             <td>TP 内 all-reduce 与 GEMM 重叠（需 TE）</td></tr>
+    <tr><td><code>--tp-comm-bulk-wgrad</code></td>          <td>bulk weight gradient 通信</td></tr>
+    <tr><td><code>--tp-comm-overlap-ag</code></td>          <td>TP all-gather 重叠</td></tr>
+    <tr><td><code>--tp-comm-overlap-rs</code></td>          <td>TP reduce-scatter 重叠</td></tr>
+    <tr><td><code>--gradient-accumulation-fusion</code></td><td>累积梯度时 fuse</td></tr>
+  </tbody>
+</table>
+
+<p><strong>所有 overlap 默认都该开</strong>，少数情况下因为 stream 资源紧会反而变慢，需要单独 benchmark。</p>
+
+<h2>10.8 torch.compile</h2>
+
+<pre><code>--use-torch-compile</code></pre>
+
+<p>把模型 forward 用 PyTorch 2.x 的 <code>compile()</code> 包一次。注意：</p>
+
+<ul>
+  <li>第一次 step 编译 1-3 分钟；</li>
+  <li>变长 sequence 会反复重编译，必须配合 packing；</li>
+  <li>fp8 + compile 同开偶有 bug，多看 issue。</li>
+</ul>
+
+<h2>10.9 NCCL 与硬件层调优</h2>
+
+<table>
+  <thead><tr><th style="width:280px">环境变量</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>NCCL_IB_DISABLE=0</code></td>            <td>启用 InfiniBand</td></tr>
+    <tr><td><code>NCCL_SOCKET_IFNAME=ibX</code></td>       <td>指定网卡</td></tr>
+    <tr><td><code>NCCL_IB_HCA=mlx5</code></td>             <td>指定 HCA</td></tr>
+    <tr><td><code>NCCL_NVLS_ENABLE=1</code></td>           <td>NVLink SHARP（H100）</td></tr>
+    <tr><td><code>NCCL_ASYNC_ERROR_HANDLING=1</code></td>  <td>异步错误处理（debug 友好）</td></tr>
+    <tr><td><code>CUDA_DEVICE_MAX_CONNECTIONS=1</code></td><td><strong>Megatron 必设</strong>（保证 NCCL 通信顺序）</td></tr>
+  </tbody>
+</table>
+
+<h2>10.10 性能体检清单</h2>
+
+<table>
+  <thead><tr><th style="width:50px">序</th><th>检查项</th></tr></thead>
+  <tbody>
+    <tr><td>1</td>  <td>用了 <code>--transformer-impl transformer_engine</code>？</td></tr>
+    <tr><td>2</td>  <td><code>--attention-backend flash</code>？</td></tr>
+    <tr><td>3</td>  <td><code>--bf16</code> 而非 <code>--fp16</code>（A100+）？</td></tr>
+    <tr><td>4</td>  <td><code>--use-distributed-optimizer</code>？</td></tr>
+    <tr><td>5</td>  <td><code>--overlap-grad-reduce --overlap-param-gather</code>？</td></tr>
+    <tr><td>6</td>  <td>TP &gt; 1 时配 <code>--sequence-parallel</code>？</td></tr>
+    <tr><td>7</td>  <td><code>--recompute-activations --recompute-granularity selective</code>？</td></tr>
+    <tr><td>8</td>  <td>设了 <code>CUDA_DEVICE_MAX_CONNECTIONS=1</code>？</td></tr>
+    <tr><td>9</td>  <td>NCCL 走 NVLink + InfiniBand？</td></tr>
+    <tr><td>10</td> <td>num_microbatches ≥ 4 × PP？</td></tr>
+    <tr><td>11</td> <td>样本长度齐整 / 开 packing？</td></tr>
+    <tr><td>12</td> <td>H100 用 <code>--fp8</code>？</td></tr>
+  </tbody>
+</table>
+
+<h2>10.11 性能参考</h2>
+
+<p>NVIDIA 公开过 175B 训练的 MFU 数字（H100，2048 卡）：</p>
+
+<table>
+  <thead><tr><th>配置</th><th>MFU</th><th>tokens/sec/GPU</th></tr></thead>
+  <tbody>
+    <tr><td>bf16 + 全套优化</td>      <td>~58%</td>    <td>~5000</td></tr>
+    <tr><td>fp8 + 全套优化</td>       <td>~52%</td>    <td>~8000</td></tr>
+  </tbody>
+</table>
+
+<p>如果你的训练 MFU 低于 40%，<strong>大概率是上面 12 条没勾全</strong>。用 <code>tools/report_theoretical_memory.py</code> 算理论显存，对比实际占用看差异。</p>
+
+<h2>10.12 FP8 训练（H100/H200/B100）</h2>
+
+<p>FP8 在 Megatron 里走 TransformerEngine。两个 recipe：</p>
+
+<table>
+  <thead><tr><th style="width:140px">recipe</th><th>含义</th><th>典型场景</th></tr></thead>
+  <tbody>
+    <tr><td><code>hybrid</code></td>  <td>fwd 用 E4M3、bwd grad 用 E5M2</td>            <td>默认；通用</td></tr>
+    <tr><td><code>e4m3</code></td>     <td>全程 E4M3</td>                                <td>推理 / 数值范围小的模型</td></tr>
+  </tbody>
+</table>
+
+<p>CLI 全套：<code>--fp8-hybrid --fp8-amax-history-len 1024 --fp8-amax-compute-algo max --fp8-margin 0</code>。<strong>注意</strong>：FP8 需要 TE ≥ 1.x 且模型必须用 TE 版的 layer norm / linear（即 <strong>spec 选 TE 那一套</strong>）。</p>
+
+<h2>10.13 Kitchen Quantization（2026 新）</h2>
+
+<p><code>arguments.py:3335 _add_kitchen_quantization_arguments</code> 注册的训练期量化路径。区别于推理后量化：</p>
+
+<ul>
+  <li>训练时部分 layer / 部分 tensor 直接以低精度（INT4/INT8/MXFP4）参与计算；</li>
+  <li>QAT（Quantization Aware Training）的工业落地；</li>
+  <li>典型 CLI：<code>--kitchen-quantize --kitchen-quant-method mxfp4 --kitchen-quant-target weights</code>；</li>
+  <li>与 FP8 不互斥（weight INT4 + activation FP8 是常见组合）。</li>
+</ul>
+
+<h2>10.14 Multi-Token Prediction（MTP）</h2>
+
+<p>DeepSeek-V3 论文带火的训练目标。Megatron 实现见 <code>core/transformer/multi_token_prediction.py</code>，<code>TransformerConfig.mtp_num_layers</code> / <code>mtp_loss_scaling_factor</code>。要点：</p>
+
+<ul>
+  <li>主 head 之外再加 N 个浅层 head，每个预测后 1..N 个 token；</li>
+  <li>训练 loss = main_loss + λ·sum(mtp_loss_i)；</li>
+  <li>提速来源：相同步数下信号密度提升 → 收敛快；</li>
+  <li>推理时可丢掉 MTP head，也可保留做 speculative decoding。</li>
+</ul>
+
+<h2>10.15 这章你需要带走什么</h2>
+
+<ul>
+  <li>性能优化 = "算子 / 通信 / 显存" 三笔账；</li>
+  <li>fused kernel + FlashAttention + TransformerEngine 是默认套餐；</li>
+  <li>selective recompute 是性价比最高的显存招；</li>
+  <li>distributed optimizer 是 Megatron 自带的 ZeRO-1；</li>
+  <li>NCCL 环境变量是多机性能的"暗坑"；</li>
+  <li>H100 + fp8 能再多 30-50% 吞吐。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch09.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">列并行 SP / 上下文并行 CP</div>
+  </a>
+  <a class="next" href="ch11.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">OOM、NCCL hang、loss spike 排查指南</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

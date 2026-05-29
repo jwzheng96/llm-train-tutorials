@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 6 章 · 数据集与内置格式 · XTuner</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">XTuner</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 XTuner CLI</a></li>
+    <li><a data-num="04" href="ch04.html">MMEngine Runner</a></li>
+    <li><a data-num="05" href="ch05.html">配置文件结构</a></li>
+    <li class="current"><a data-num="06" href="ch06.html">数据集与内置格式</a></li>
+    <li><a data-num="07" href="ch07.html">训练算法</a></li>
+    <li><a data-num="08" href="ch08.html">LoRA / QLoRA / 全参</a></li>
+    <li><a data-num="09" href="ch09.html">DeepSpeed 与 sequence parallel</a></li>
+    <li><a data-num="10" href="ch10.html">多模态 InternVL</a></li>
+    <li><a data-num="11" href="ch11.html">常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">导出与 LMDeploy 部署</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">XTuner</a><span class="sep">›</span>第 6 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 06</div>
+  <h1>数据集与内置格式</h1>
+  <div class="meta"><span>📌 commit <code>964f70e</code></span><span>alpaca / OASST1 / OpenAI messages 全谱</span></div>
+</div>
+
+<p class="lead">XTuner 内置 20+ 数据 map_fn，覆盖常见 SFT / DPO / VL 数据集。本章讲清楚每种的输入输出。</p>
+
+<h2 class="section"><span class="secnum">6.1</span>map_fn 全清单</h2>
+
+<table>
+  <thead><tr><th>map_fn</th><th>预期数据列</th><th>典型数据集</th></tr></thead>
+  <tbody>
+    <tr><td>alpaca_map_fn</td><td>instruction / input / output</td><td>tatsu-lab/alpaca</td></tr>
+    <tr><td>alpaca_zh_map_fn</td><td>同上</td><td>silk-road/alpaca-data-gpt4-chinese</td></tr>
+    <tr><td>oasst1_map_fn</td><td>OASST1 树形</td><td>OpenAssistant/oasst1</td></tr>
+    <tr><td>code_alpaca_map_fn</td><td>code-alpaca</td><td>HuggingFaceH4/CodeAlpaca_20K</td></tr>
+    <tr><td>openai_map_fn</td><td>messages = [{role, content}]</td><td>★ 通用 chat</td></tr>
+    <tr><td>open_orca_map_fn</td><td>system_prompt / question / response</td><td>Open-Orca/OpenOrca</td></tr>
+    <tr><td>tiny_codes_map_fn</td><td>—</td><td>nampdn-ai/tiny-codes</td></tr>
+    <tr><td>medical_map_fn</td><td>—</td><td>shibing624/medical</td></tr>
+    <tr><td>arxiv_map_fn</td><td>title / abstract</td><td>arxiv 数据</td></tr>
+    <tr><td>llava_map_fn</td><td>VL 数据</td><td>llava 风格</td></tr>
+    <tr><td>...</td><td>—</td><td>看 <code>xtuner/dataset/map_fns/</code></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">6.2</span>openai_map_fn：万能选择</h2>
+
+<p>当数据已经是标准 messages 格式，直接用 openai_map_fn：</p>
+
+<pre><code>{"messages": [
+  {"role": "system", "content": "..."},
+  {"role": "user", "content": "..."},
+  {"role": "assistant", "content": "..."}
+]}</code></pre>
+
+<p>config 里：</p>
+
+<pre><code>train_dataset = dict(
+    type=process_hf_dataset,
+    dataset=dict(type=load_dataset, path="./mydata.jsonl"),
+    tokenizer=tokenizer,
+    max_length=max_length,
+    dataset_map_fn=openai_map_fn,
+    template_map_fn=dict(
+        type=template_map_fn_factory,
+        template=PROMPT_TEMPLATE.internlm2_chat,
+    ),
+    remove_unused_columns=True,
+    shuffle_before_pack=True,
+    pack_to_max_length=True,
+)</code></pre>
+
+<h2 class="section"><span class="secnum">6.3</span>chat template（PROMPT_TEMPLATE）</h2>
+
+<p>XTuner 内置 30+ chat template，对应每种模型族。看 <code>xtuner/utils/templates.py</code>：</p>
+
+<table>
+  <thead><tr><th>模板名</th><th>对应模型</th></tr></thead>
+  <tbody>
+    <tr><td>internlm_chat</td><td>InternLM v1</td></tr>
+    <tr><td>internlm2_chat</td><td>InternLM2</td></tr>
+    <tr><td>llama2_chat</td><td>Llama-2</td></tr>
+    <tr><td>llama3_chat</td><td>Llama-3</td></tr>
+    <tr><td>qwen_chat</td><td>Qwen v1</td></tr>
+    <tr><td>chatml</td><td>Qwen v2+, ChatGPT 风</td></tr>
+    <tr><td>mistral</td><td>Mistral</td></tr>
+    <tr><td>baichuan2_chat</td><td>Baichuan2</td></tr>
+    <tr><td>gemma</td><td>Gemma</td></tr>
+    <tr><td>deepseek_*</td><td>DeepSeek 各版本</td></tr>
+    <tr><td>vicuna / wizardlm / alpaca</td><td>各种</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">6.4</span>packing（pack_to_max_length）</h2>
+
+<p>把多条短样本拼成 max_length 序列，省 padding。XTuner 配 <code>use_varlen_attn=True</code> 时用 flash-attn 的 cu_seqlens 实现"打包但 attention 不串"。</p>
+
+<pre><code># model 里
+use_varlen_attn = True
+
+# dataset 里
+pack_to_max_length = True</code></pre>
+
+<h2 class="section"><span class="secnum">6.5</span>多数据集混合</h2>
+
+<pre><code>from xtuner.dataset.collate_fns import default_collate_fn
+
+train_dataloader = dict(
+    batch_size=batch_size,
+    num_workers=4,
+    dataset=dict(
+        type=ConcatDataset,        # ★ 拼接
+        datasets=[alpaca_en, oasst1, code_alpaca],
+    ),
+    sampler=dict(type=DefaultSampler, shuffle=True),
+    collate_fn=dict(type=default_collate_fn),
+)</code></pre>
+
+<h2 class="section"><span class="secnum">6.6</span>自定义 map_fn</h2>
+
+<p>写一个函数处理你的 schema：</p>
+
+<pre><code># my_map_fn.py
+def my_map_fn(example):
+    return {
+        "conversation": [
+            {"input": example["q"], "output": example["a"]},
+        ]
+    }
+
+# config 里
+dataset_map_fn = my_map_fn</code></pre>
+
+<p>关键：返回的 dict 必须有 <code>conversation</code> 列，每个元素 <code>{input, output}</code> 或 <code>{system, input, output}</code>。XTuner 后面再用 template 拼。</p>
+
+<h2 class="section"><span class="secnum">6.7</span>DPO 数据</h2>
+
+<p>DPO config 用不同的 process 函数：</p>
+
+<pre><code>train_dataset = dict(
+    type=build_preference_dataset,
+    dataset=dict(type=load_dataset, path="HuggingFaceH4/ultrafeedback_binarized"),
+    tokenizer=tokenizer,
+    max_length=max_length,
+    dataset_map_fn=preference_map_fn,
+    is_dpo=True,
+    is_reward=False,
+)</code></pre>
+
+<h2 class="section"><span class="secnum">6.8</span>这章你需要带走的</h2>
+<ul>
+  <li>20+ 内置 map_fn 覆盖主流 SFT 数据；通用场景选 openai_map_fn；</li>
+  <li>chat template 在 <code>xtuner/utils/templates.py</code>，30+ 个；</li>
+  <li>packing 必须配 <code>use_varlen_attn=True</code> 否则 attention 会串；</li>
+  <li>自定义 map_fn 返回 dict 含 <code>conversation</code> 列即可。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch05.html"><div class="direction">← 上一章</div><div class="title">配置文件结构</div></a>
+  <a class="next" href="ch07.html"><div class="direction">下一章 →</div><div class="title">训练算法</div></a>
+</div>
+</main></div></body></html>

@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 10 章 · 实战 Hermes · Axolotl</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Axolotl</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装：Docker / Modal / 本地</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 QLoRA</a></li>
+    <li><a data-num="04" href="ch04.html">配置文件结构</a></li>
+    <li><a data-num="05" href="ch05.html">数据集格式与 type</a></li>
+    <li><a data-num="06" href="ch06.html">训练算法</a></li>
+    <li><a data-num="07" href="ch07.html">PEFT 与量化</a></li>
+    <li><a data-num="08" href="ch08.html">DeepSpeed / FSDP</a></li>
+    <li><a data-num="09" href="ch09.html">自定义 prompt 模板</a></li>
+    <li class="current"><a data-num="10" href="ch10.html">实战 Hermes 风格对话</a></li>
+    <li><a data-num="11" href="ch11.html">常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">导出与 Inference</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">Axolotl</a><span class="sep">›</span>第 10 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 10</div>
+  <h1>实战：训一个 Hermes 风格对话模型</h1>
+  <div class="meta"><span>📌 commit <code>ab1a0d8</code></span><span>NousResearch Hermes 配方复刻</span></div>
+</div>
+
+<p class="lead">NousResearch Hermes 系列是英文社区最受欢迎的对话模型之一，base 用 Llama-3 / Qwen2.5，数据用 Hermes 自家清洗的 SFT mix。本章复现一个简化版。</p>
+
+<h2 class="section"><span class="secnum">10.1</span>Hermes 配方关键点</h2>
+
+<ol>
+  <li><strong>base</strong>：Llama-3.1-8B / Qwen2.5-7B；</li>
+  <li><strong>chat 格式</strong>：ChatML（<code>&lt;|im_start|&gt;</code>...<code>&lt;|im_end|&gt;</code>）；</li>
+  <li><strong>数据</strong>：Hermes 系自家 1M+ 条 SFT，覆盖通用 / 推理 / function call / 角色扮演；</li>
+  <li><strong>训练</strong>：全参微调 3 epoch；</li>
+  <li><strong>对齐</strong>：可选 + DPO（用 Hermes preference data）。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">10.2</span>SFT 阶段 YAML</h2>
+
+<pre><code># hermes_sft.yml
+base_model: meta-llama/Meta-Llama-3.1-8B
+tokenizer_type: AutoTokenizer
+chat_template: chatml                       # ★ Hermes 用 ChatML
+
+datasets:
+  - path: teknium/OpenHermes-2.5            # Hermes 公开数据
+    type: chat_template
+    chat_template: chatml
+    field_messages: conversations
+    message_field_role: from
+    message_field_content: value
+    roles:
+      user: [human, user]
+      assistant: [gpt, assistant]
+      system: [system]
+
+dataset_prepared_path: ./prepared_hermes
+val_set_size: 0.005
+
+sequence_len: 8192
+sample_packing: true
+pad_to_sequence_len: true
+
+adapter: lora                                # 显存够可改 ""（全参）
+lora_r: 64
+lora_alpha: 128
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_proj
+  - up_proj
+  - down_proj
+lora_modules_to_save:                        # ChatML 加了新 special token，必须训
+  - embed_tokens
+  - lm_head
+
+micro_batch_size: 2
+gradient_accumulation_steps: 8
+num_epochs: 3
+learning_rate: 1e-4
+optimizer: adamw_torch_fused
+lr_scheduler: cosine
+warmup_ratio: 0.03
+weight_decay: 0.0
+max_grad_norm: 1.0
+
+bf16: auto
+tf32: true
+flash_attention: true
+gradient_checkpointing: true
+deepspeed: deepspeed_configs/zero2.json
+
+output_dir: ./out_hermes_sft
+logging_steps: 10
+save_steps: 500
+save_total_limit: 3
+evaluation_strategy: steps
+eval_steps: 500
+
+wandb_project: hermes-clone
+wandb_name: llama3.1-8b-sft</code></pre>
+
+<h2 class="section"><span class="secnum">10.3</span>启动 SFT（8 卡）</h2>
+
+<pre><code>accelerate launch -m axolotl.cli.train hermes_sft.yml --num-processes 8</code></pre>
+
+<p>时间预算：OpenHermes-2.5 约 1M 样本，8×A100-80GB、3 epoch ≈ 36-48 小时。</p>
+
+<h2 class="section"><span class="secnum">10.4</span>DPO 阶段（可选）</h2>
+
+<pre><code># hermes_dpo.yml
+base_model: ./out_hermes_sft                 # 用 SFT 结果起步
+rl: dpo
+rl_beta: 0.1
+
+datasets:
+  - path: argilla/distilabel-capybara-dpo-7k-binarized
+    type: chatml.argilla                      # 数据格式跟 base 一致
+    split: train
+
+sequence_len: 4096
+adapter: lora
+lora_r: 32
+lora_target_modules: [q_proj,k_proj,v_proj,o_proj]
+
+micro_batch_size: 1
+gradient_accumulation_steps: 8
+num_epochs: 1
+learning_rate: 5e-7
+optimizer: adamw_torch
+lr_scheduler: cosine
+warmup_ratio: 0.03
+
+bf16: auto
+flash_attention: true
+gradient_checkpointing: true
+deepspeed: deepspeed_configs/zero2.json
+
+output_dir: ./out_hermes_dpo</code></pre>
+
+<p>时间预算：~8 小时 8×A100。</p>
+
+<h2 class="section"><span class="secnum">10.5</span>合并 + 评估</h2>
+
+<pre><code># 合并 LoRA
+axolotl merge-lora hermes_dpo.yml --lora_model_dir ./out_hermes_dpo
+
+# 用 lm-eval-harness 评估
+lm_eval --model hf \
+        --model_args pretrained=./out_hermes_dpo/merged \
+        --tasks mmlu,arc_easy,hellaswag,truthfulqa \
+        --batch_size 8</code></pre>
+
+<h2 class="section"><span class="secnum">10.6</span>推理 / 部署</h2>
+
+<pre><code># 单机测试
+axolotl inference hermes_dpo.yml --lora_model_dir ./out_hermes_dpo
+
+# 生产用 vLLM
+vllm serve ./out_hermes_dpo/merged --port 8000</code></pre>
+
+<h2 class="section"><span class="secnum">10.7</span>成本</h2>
+
+<table>
+  <thead><tr><th>阶段</th><th>耗时</th><th>云成本 ($20/h 8 卡)</th></tr></thead>
+  <tbody>
+    <tr><td>SFT 3 epoch（OpenHermes-2.5）</td><td>~40 h</td><td>~$800</td></tr>
+    <tr><td>DPO 1 epoch（7k pairs）</td><td>~8 h</td><td>~$160</td></tr>
+    <tr><td>合并 + 评估</td><td>~3 h</td><td>~$60</td></tr>
+    <tr><td><strong>总</strong></td><td>~51 h</td><td><strong>~$1,020</strong></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">10.8</span>性能加速三件套：multipack / Liger / cut_cross_entropy</h2>
+
+<p>Hermes 流水训得快的关键不是硬件，是这三个开关组合：</p>
+
+<table>
+  <thead><tr><th style="width:240px">特性</th><th>YAML 字段</th><th>原理 / 收益</th></tr></thead>
+  <tbody>
+    <tr><td><strong>Sample Packing (multipack)</strong></td>     <td><code>sample_packing: true + pad_to_sequence_len: true</code></td>   <td>多条短样本拼到 seq_len，省 padding 浪费；典型 +30-50% 训练速度</td></tr>
+    <tr><td><strong>Liger Kernels</strong></td>                  <td><code>plugins: [axolotl.integrations.liger.LigerPlugin]</code></td>  <td>Triton fused RMSNorm / RoPE / SwiGLU / 交叉熵；峰值显存 -60% + 速度 +20%</td></tr>
+    <tr><td><strong>Cut Cross Entropy</strong></td>             <td><code>plugins: [axolotl.integrations.cut_cross_entropy.CutCrossEntropyPlugin]</code></td><td>分块计算 lm_head logits + CE，避免 batch × seq × vocab 张量；省 70% 峰值显存</td></tr>
+    <tr><td>三连组合</td>                                         <td>都开</td>                                                              <td>实测 Llama-3-8B SFT 提速 2-3×，OOM 边界往后挪一档</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">10.9</span><code>sample_packing</code> 的两条实现路径</h2>
+
+<p>开 <code>sample_packing</code> 时 Axolotl 内部会按"是否开 flash_attn"挑路径（来源 <code>monkeypatch/multipack/</code>）：</p>
+
+<table>
+  <thead><tr><th style="width:240px">配置</th><th>实际走的实现</th></tr></thead>
+  <tbody>
+    <tr><td><code>sample_packing + flash_attention</code></td>   <td>Flash-attn 自带的 cu_seqlens（最快，无 mask 开销）</td></tr>
+    <tr><td><code>sample_packing + 不开 flash_attention</code></td><td>用 4D block-diag attention mask；速度慢一档，但任何 attention backend 都能跑</td></tr>
+    <tr><td><code>neat_packing</code>（旧名）</td>               <td>v2025 之前的名字；现在统一叫 sample_packing</td></tr>
+  </tbody>
+</table>
+
+<p>"为什么我开了 sample_packing 没看到提速？"答：没配 flash-attn，packing 的 mask 开销吃掉了打包的收益。</p>
+
+<h2 class="section"><span class="secnum">10.10</span>新优化器：Muon / Adam-mini / BAdam</h2>
+
+<p>2025-Q4 之后 Axolotl 跟进了一波新优化器。来源 <code>schemas/enums.py CustomOptimizers</code>：</p>
+
+<table>
+  <thead><tr><th style="width:240px">optimizer 值</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>adamw_torch</code>（默认）</td>      <td>HF 标准</td></tr>
+    <tr><td><code>adamw_bnb_8bit</code></td>           <td>BNB 8-bit Adam（QLoRA 必配）</td></tr>
+    <tr><td><code>paged_adamw_8bit</code></td>         <td>QLoRA paged 优化器</td></tr>
+    <tr><td><code>adamw_torch_fused</code></td>        <td>PyTorch 2.x fused 算子</td></tr>
+    <tr><td><code>muon</code></td>                     <td>2025-04 引入，Newton-Schulz 风格二阶，2D 权重适用</td></tr>
+    <tr><td><code>distributed_muon</code></td>         <td>FSDP2 友好版 Muon（2025-12 加入）</td></tr>
+    <tr><td><code>adam_mini</code></td>                 <td>2024-Q4 论文；省一半优化器状态</td></tr>
+    <tr><td><code>badam</code></td>                     <td>块坐标 Adam，省更多</td></tr>
+    <tr><td><code>galore_adamw</code> / <code>apollo_adamw</code></td><td>低秩梯度优化</td></tr>
+  </tbody>
+</table>
+
+<p>"长训练省显存"首选 Muon；"小模型快收敛"留 adamw_bnb_8bit。</p>
+
+<h2 class="section"><span class="secnum">10.11</span>这章你需要带走的</h2>
+<ul>
+  <li>Hermes 风格 = ChatML + 大量 SFT + 可选 DPO；</li>
+  <li>ChatML 加了 special token，<code>lora_modules_to_save</code> 必须包含 embed_tokens 和 lm_head；</li>
+  <li>跨阶段一致：DPO 数据 type 用 <code>chatml.*</code> 系列；</li>
+  <li>3 epoch SFT + 1 epoch DPO 是大多数复刻配方的起点。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch09.html"><div class="direction">← 上一章</div><div class="title">自定义 prompt 模板</div></a>
+  <a class="next" href="ch11.html"><div class="direction">下一章 →</div><div class="title">常见错误</div></a>
+</div>
+</main></div></body></html>

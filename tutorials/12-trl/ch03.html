@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 3 章 · 快速上手 SFTTrainer · TRL</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">TRL</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li class="current"><a data-num="03" href="ch03.html">快速上手 SFTTrainer</a></li>
+    <li><a data-num="04" href="ch04.html">三模型角色</a></li>
+    <li><a data-num="05" href="ch05.html">SFTTrainer 全字段</a></li>
+    <li><a data-num="06" href="ch06.html">DPO 与变体</a></li>
+    <li><a data-num="07" href="ch07.html">GRPOTrainer</a></li>
+    <li><a data-num="08" href="ch08.html">PPOTrainer</a></li>
+    <li><a data-num="09" href="ch09.html">RewardTrainer</a></li>
+    <li><a data-num="10" href="ch10.html">vLLM 集成</a></li>
+    <li><a data-num="11" href="ch11.html">调试与踩坑</a></li>
+    <li><a data-num="12" href="ch12.html">完整实战链路</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">TRL</a><span class="sep">›</span>第 3 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 03</div>
+  <h1>快速上手：用 SFTTrainer 跑 LoRA SFT</h1>
+  <div class="meta"><span>📌 commit <code>8221a9f</code></span><span>30 行代码训完一个对话模型</span></div>
+</div>
+
+<p class="lead">TRL 最常用的就是 <code>SFTTrainer</code>（Supervised Fine-Tuning）。它在 <code>transformers.Trainer</code> 之上加了两层封装：自动 chat template、自动 packing。本章给一个能跑通的最小例子。</p>
+
+<h2 class="section"><span class="secnum">3.1</span>最小完整脚本</h2>
+
+<pre><code>from trl import SFTConfig, SFTTrainer
+from transformers import AutoModelForCausalLM, AutoTokenizer
+from peft import LoraConfig
+from datasets import load_dataset
+
+MODEL = "Qwen/Qwen2.5-0.5B"
+
+# 1) 模型 + tokenizer
+model = AutoModelForCausalLM.from_pretrained(MODEL, torch_dtype="bfloat16")
+tok   = AutoTokenizer.from_pretrained(MODEL)
+
+# 2) 数据（标准 chat 格式）
+ds = load_dataset("trl-lib/Capybara", split="train[:1000]")
+# ds[0] = {"messages": [{"role": "user", ...}, {"role": "assistant", ...}]}
+
+# 3) 配置
+cfg = SFTConfig(
+    output_dir="./sft_out",
+    per_device_train_batch_size=2,
+    gradient_accumulation_steps=4,
+    num_train_epochs=1,
+    learning_rate=2e-4,
+    bf16=True,
+    logging_steps=10,
+    max_length=2048,
+    packing=True,           # ★ 把多条短样本打包成长序列
+)
+
+# 4) LoRA（可选）
+peft_cfg = LoraConfig(r=16, lora_alpha=32, target_modules="all-linear")
+
+# 5) 训
+trainer = SFTTrainer(
+    model=model, processing_class=tok,
+    args=cfg, train_dataset=ds,
+    peft_config=peft_cfg,
+)
+trainer.train()
+trainer.save_model("./sft_out/final")
+</code></pre>
+
+<p>跑完 <code>./sft_out/final/</code> 是标准 HF + PEFT 目录（base 配置 + adapter）。</p>
+
+<h2 class="section"><span class="secnum">3.2</span>SFTTrainer 在做什么</h2>
+
+<p>看 <code>trl/trainer/sft_trainer.py</code> 的核心逻辑：</p>
+
+<ol>
+  <li><strong>数据预处理</strong>：自动判断 dataset 列结构（<code>messages</code> / <code>text</code> / <code>prompt+completion</code>），应用 chat template；</li>
+  <li><strong>Packing</strong>：把多条短样本拼成 max_length 的序列，加 EOS 分隔，节省 padding；</li>
+  <li><strong>Label mask</strong>：可以选只对 assistant 部分算 loss（completion-only loss）；</li>
+  <li><strong>包装 PEFT</strong>：如果传了 <code>peft_config</code>，自动 <code>get_peft_model</code>；</li>
+  <li><strong>调底层 Trainer</strong>：剩下的训练循环复用 <code>transformers.Trainer</code>。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">3.3</span>三种数据格式</h2>
+
+<table>
+  <thead><tr><th>格式</th><th>样本示例</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td>conversational</td><td><code>{"messages": [{"role": "user", ...}, ...]}</code></td><td>多轮对话（推荐）</td></tr>
+    <tr><td>prompt-completion</td><td><code>{"prompt": "...", "completion": "..."}</code></td><td>单轮</td></tr>
+    <tr><td>plain text</td><td><code>{"text": "..."}</code></td><td>continued pretraining</td></tr>
+  </tbody>
+</table>
+
+<p>SFTTrainer 自动识别三种格式，不需要手动 tokenize。</p>
+
+<h2 class="section"><span class="secnum">3.4</span>completion-only loss</h2>
+
+<p>SFT 的标准做法是<strong>不对 user 部分算 loss</strong>，只学 assistant。在 SFTConfig 里加：</p>
+
+<pre><code>cfg = SFTConfig(
+    ...,
+    assistant_only_loss=True,    # ★ 仅对 assistant 部分算 loss
+)</code></pre>
+
+<p>实现：通过 chat template 的 <code>generation_prompt</code> 找到 assistant 起点，前面的 token 全部 label=-100。</p>
+
+<h2 class="section"><span class="secnum">3.5</span>验证训练效果</h2>
+
+<pre><code>from transformers import pipeline
+gen = pipeline("text-generation", model="./sft_out/final", torch_dtype="bfloat16")
+print(gen([{"role":"user","content":"用一句话介绍 SFTTrainer"}], max_new_tokens=64))</code></pre>
+
+<h2 class="section"><span class="secnum">3.6</span>SFTTrainer 性能基线</h2>
+
+<table>
+  <thead><tr><th>配置</th><th>显存</th><th>速度</th></tr></thead>
+  <tbody>
+    <tr><td>0.5B + LoRA + bf16</td><td>~5 GB</td><td>~3.5k tok/s</td></tr>
+    <tr><td>7B + LoRA + bf16</td><td>~22 GB</td><td>~5k tok/s</td></tr>
+    <tr><td>7B + QLoRA + bf16</td><td>~14 GB</td><td>~3.8k tok/s</td></tr>
+    <tr><td>70B + QLoRA + bf16</td><td>~48 GB</td><td>~600 tok/s</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">3.7</span>不写一行代码：<code>trl sft</code> CLI 路径</h2>
+
+<p>如果只是想跑标准 SFT，根本不需要 3.1 那 30 行代码。<code>trl sft</code> 子命令做了完全等价的事。来源 <code>trl/scripts/sft.py</code>：</p>
+
+<pre><code># 等价于 3.1 的最简单形式
+trl sft \
+    --model_name_or_path Qwen/Qwen2.5-0.5B \
+    --dataset_name trl-lib/Capybara \
+    --output_dir ./sft_out \
+    --num_train_epochs 1 \
+    --per_device_train_batch_size 2 \
+    --gradient_accumulation_steps 4 \
+    --learning_rate 2e-4 \
+    --bf16 \
+    --max_length 2048 \
+    --packing</code></pre>
+
+<p>背后的调用栈：</p>
+
+<table>
+  <thead><tr><th style="width:50px">步</th><th>位置</th><th>做什么</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td><code>trl/cli/main.py</code></td>             <td>argparse dispatcher，按子命令名分发</td></tr>
+    <tr><td>2</td><td><code>trl/cli/commands/__init__.py</code></td><td>把 <code>sft</code> 绑到 <code>trl/scripts/sft.py:main()</code></td></tr>
+    <tr><td>3</td><td><code>trl/scripts/sft.py:main()</code></td>   <td><code>make_parser()</code> 拼好 args，用 <code>HfArgumentParser([SFTScriptArguments, SFTConfig, ModelConfig])</code> 解析</td></tr>
+    <tr><td>4</td><td>同上</td>                                       <td>调 <code>SFTTrainer(model=..., args=cfg, train_dataset=ds)</code></td></tr>
+    <tr><td>5</td><td><code>SFTTrainer.train()</code></td>             <td>转给 <code>transformers.Trainer.train()</code></td></tr>
+  </tbody>
+</table>
+
+<p>配合 yaml 时更干净：</p>
+
+<pre><code># sft.yaml
+model_name_or_path: Qwen/Qwen2.5-0.5B
+dataset_name: trl-lib/Capybara
+output_dir: ./sft_out
+num_train_epochs: 1
+per_device_train_batch_size: 2
+gradient_accumulation_steps: 4
+learning_rate: 2.0e-4
+bf16: true
+max_length: 2048
+packing: true</code></pre>
+
+<pre><code>trl sft --config sft.yaml                       # 单卡
+accelerate launch -m trl.scripts.sft \
+    --config sft.yaml --num_processes 4        # 多卡，accelerate 接管</code></pre>
+
+<p>"何时该写代码？" → 需要自定义数据预处理、自定义 callback、自定义 collator 时；否则 CLI 路径足够覆盖 80% 业务场景。</p>
+
+<h2 class="section"><span class="secnum">3.8</span>这章你需要带走的</h2>
+<ul>
+  <li>SFTTrainer = transformers.Trainer + 自动 chat template + packing + PEFT；</li>
+  <li>数据列叫 <code>messages</code> 时自动走 conversational 路径；</li>
+  <li>开 <code>packing=True</code> 节省 30-50% 训练时间；</li>
+  <li>开 <code>assistant_only_loss=True</code> 是 SFT 的标准做法。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch02.html"><div class="direction">← 上一章</div><div class="title">安装与依赖</div></a>
+  <a class="next" href="ch04.html"><div class="direction">下一章 →</div><div class="title">三模型角色</div></a>
+</div>
+</main></div></body></html>

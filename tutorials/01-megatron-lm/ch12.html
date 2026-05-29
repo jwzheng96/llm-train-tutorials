@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 12 章 · Checkpoint 互转 · Megatron-LM</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({
+  startOnLoad: true,
+  theme: 'neutral',
+  themeVariables: {
+    fontFamily: '-apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", sans-serif',
+    fontSize: '14px',
+    primaryColor: '#fbfaf6',
+    primaryTextColor: '#2a2723',
+    primaryBorderColor: '#8b1538',
+    lineColor: '#4d4a44',
+    secondaryColor: '#f3f1e8',
+    tertiaryColor: '#e9e6d9',
+    background: '#fbfaf6',
+    mainBkg: '#fbfaf6',
+    secondBkg: '#f3f1e8',
+    tertiaryTextColor: '#2a2723',
+    nodeBorder: '#c2bea9',
+    clusterBkg: '#f6f4eb',
+    clusterBorder: '#d6d3c4',
+    titleColor: '#8b1538',
+    edgeLabelBackground: '#fbfaf6',
+    textColor: '#2a2723'
+  },
+  flowchart: { htmlLabels: true, curve: 'basis' }
+});
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Megatron-LM</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">环境准备与安装</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：跑通最小可见的训练循环</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：rank / parallel state …</a></li>
+      <li><a data-num="05" href="ch05.html">配置系统：arguments.py 全字段拆解</a></li>
+      <li><a data-num="06" href="ch06.html">数据流水线：indexed dataset 与 mmap</a></li>
+      <li><a data-num="07" href="ch07.html">张量并行 TP 与列并行 / 行并行的实现</a></li>
+      <li><a data-num="08" href="ch08.html">流水线并行 PP 与 interleaved sche…</a></li>
+      <li><a data-num="09" href="ch09.html">列并行 SP / 上下文并行 CP</a></li>
+      <li><a data-num="10" href="ch10.html">性能优化：fused kernel / flash-a…</a></li>
+      <li><a data-num="11" href="ch11.html">OOM、NCCL hang、loss spike 排查…</a></li>
+      <li class="current"><a data-num="12" href="ch12.html">Checkpoint：Megatron ↔ Huggi…</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：从 pretrain_gpt.py 顺藤摸瓜</a></li>
+      <li><a data-num="A" href="appendix-a.html">论文与延伸阅读</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">Megatron-LM</a>
+  <span class="sep">›</span>
+  第 12 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 12</div>
+  <h1>Checkpoint：Megatron ↔ HuggingFace 互转</h1>
+  <div class="meta"><span>📌 源码引用基于 tools/checkpoint/ 、 megatron/core/dist_checkpointing/ · commit 432d76b2b8bf 。</span></div>
+</div>
+
+<h2>12.1 Megatron checkpoint 长什么样</h2>
+
+<p>Megatron 的 checkpoint <strong>不是单一文件</strong>，而是<strong>按并行布局切分</strong>的目录树。一个 TP=4 × PP=2 训练的 checkpoint 目录大致：</p>
+
+<pre><code>iter_0001000/
+├── mp_rank_00_000/                  # TP=0, PP=0
+│   └── model_optim_rng.pt
+├── mp_rank_01_000/                  # TP=1, PP=0
+│   └── model_optim_rng.pt
+├── mp_rank_02_000/                  # TP=2, PP=0
+│   └── model_optim_rng.pt
+├── mp_rank_03_000/                  # TP=3, PP=0
+│   └── model_optim_rng.pt
+├── mp_rank_00_001/                  # TP=0, PP=1
+│   └── model_optim_rng.pt
+├── ... 共 4 × 2 = 8 个目录
+└── latest_checkpointed_iteration.txt</code></pre>
+
+<p>每个 <code>model_optim_rng.pt</code> 含：</p>
+
+<ul>
+  <li>当前 rank 持有的参数（按 TP / PP 切片后的）；</li>
+  <li>对应的 optimizer state；</li>
+  <li>RNG 状态；</li>
+  <li>训练步数、ENV、args 等元信息。</li>
+</ul>
+
+<h2>12.2 三种 checkpoint 格式</h2>
+
+<table>
+  <thead><tr><th style="width:200px"><code>--ckpt-format</code></th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>torch</code></td>          <td>经典格式（上面那种 mp_rank_XX_YYY 目录）</td></tr>
+    <tr><td><code>torch_dist</code>（推荐）</td><td>新版 distributed checkpoint，<strong>能在不同并行配置间互转</strong></td></tr>
+    <tr><td><code>zarr</code></td>            <td>Zarr 格式，便于云存储</td></tr>
+  </tbody>
+</table>
+
+<p><code>torch_dist</code> 的好处是<strong>"训练用 TP=8 PP=16，恢复用 TP=4 PP=8"完全没问题</strong>。Megatron 0.10+ 默认推荐这个。</p>
+
+<h2>12.3 互转的两个方向</h2>
+
+<div class="mermaid">
+flowchart LR
+  HF["HuggingFace 格式<br/>(pytorch_model-XX.bin / safetensors)"]
+  Mcore["Megatron-Core checkpoint<br/>(切分目录树)"]
+  Mlm["Megatron-LM legacy checkpoint<br/>(更旧)"]
+  HF -->|tools/checkpoint/convert.py loader_llava/mixtral_hf...| Mcore
+  Mcore -->|tools/checkpoint/convert.py + saver_| HF
+  Mlm  -->|tools/checkpoint/loader_legacy| Mcore
+  Mcore -->|可选 TP/PP 改切| Mcore
+</div>
+
+<p>核心工具是 <code>tools/checkpoint/convert.py</code>，它接受一对 <strong>loader（读什么格式）+ saver（写什么格式）</strong>。</p>
+
+<h2>12.4 HF → Megatron（用 HF 模型起步训练）</h2>
+
+<p>常见诉求：拿 HuggingFace 上的 Llama-3-70B 当起点做继续预训练。</p>
+
+<pre><code>python tools/checkpoint/convert.py \
+    --model-type GPT \
+    --loader llama_mistral \
+    --saver core \
+    --load-dir /path/to/hf/Meta-Llama-3-70B \
+    --save-dir /path/to/megatron/llama3_70b_tp8_pp4 \
+    --target-tensor-parallel-size 8 \
+    --target-pipeline-parallel-size 4 \
+    --tokenizer-model /path/to/tokenizer.model \
+    --model-size llama3-70B \
+    --bf16</code></pre>
+
+<p>关键参数：</p>
+
+<table>
+  <thead><tr><th style="width:300px">参数</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>--loader</code></td>     <td>选输入格式：<code>llama_mistral / mixtral_hf / llava / megatron / core / legacy</code></td></tr>
+    <tr><td><code>--saver</code></td>      <td>选输出格式：<code>core / megatron / llama_mistral / mixtral_hf</code></td></tr>
+    <tr><td><code>--load-dir</code></td>    <td>源 checkpoint 目录</td></tr>
+    <tr><td><code>--save-dir</code></td>    <td>目标目录</td></tr>
+    <tr><td><code>--target-tensor-parallel-size</code></td><td>目标 TP 度</td></tr>
+    <tr><td><code>--target-pipeline-parallel-size</code></td><td>目标 PP 度</td></tr>
+    <tr><td><code>--model-size</code></td>  <td>用于推断 architecture 配置（llama3-8B / llama3-70B / mistral-7B 等）</td></tr>
+  </tbody>
+</table>
+
+<h2>12.5 Megatron → HF（训练完导出给生态用）</h2>
+
+<pre><code>python tools/checkpoint/convert.py \
+    --model-type GPT \
+    --loader core \
+    --saver llama_mistral \
+    --load-dir /path/to/megatron/output/iter_0010000 \
+    --save-dir /path/to/hf/my_llama3_70b_continued \
+    --target-tensor-parallel-size 1 \
+    --target-pipeline-parallel-size 1 \
+    --tokenizer-model /path/to/tokenizer.model</code></pre>
+
+<p>注意：</p>
+
+<ul>
+  <li><strong>output TP/PP 必须设 1</strong>，HF 格式不分布式切；</li>
+  <li>转完会得到标准 <code>pytorch_model-XX.bin</code> 或 <code>model.safetensors</code> + <code>config.json</code>；</li>
+  <li><strong>tokenizer 文件单独 copy</strong>，loader 不会自动复制。</li>
+</ul>
+
+<h2>12.6 改变并行布局（Megatron → Megatron）</h2>
+
+<p>训练时用 TP=8 PP=16（128 卡），后续用 8 卡微调，需要 TP=4 PP=2：</p>
+
+<pre><code>python tools/checkpoint/convert.py \
+    --model-type GPT \
+    --loader core \
+    --saver core \
+    --load-dir /old/megatron/ckpt \
+    --save-dir /new/megatron/ckpt \
+    --target-tensor-parallel-size 4 \
+    --target-pipeline-parallel-size 2</code></pre>
+
+<p>新格式 <code>torch_dist</code> 训练时直接换并行配置就行，不需要离线转换：</p>
+
+<pre><code># 训练时
+--ckpt-format torch_dist
+
+# 恢复时换并行配置直接 --load 即可</code></pre>
+
+<h2>12.7 dist_checkpointing：新版机制详解</h2>
+
+<p><code>megatron/core/dist_checkpointing/</code> 下的代码实现了"<strong>布局无关</strong>"的 checkpoint。原理：</p>
+
+<ol>
+  <li>保存时按"<strong>逻辑张量</strong>"组织（每个参数有一个全局 key），每张卡只存自己持有的切片；</li>
+  <li>所有 rank 协同写入同一 checkpoint 目录；</li>
+  <li>恢复时按当前进程的 TP/PP/DP 重新切分加载——和保存时不一致也没问题。</li>
+</ol>
+
+<p>这种"分片但可重组"的设计让<strong>checkpoint 不再绑定具体并行布局</strong>。</p>
+
+<h2>12.8 异步保存（H100 神器）</h2>
+
+<pre><code>--ckpt-format torch_dist \
+--async-save</code></pre>
+
+<p>原理：把"序列化 + 落盘" 放到后台线程，<strong>训练继续进行</strong>。能省下大型 checkpoint 的同步时间（70B 模型一次 save 同步会卡 30-60 秒）。</p>
+
+<h2>12.9 loader / saver 列表（按模型）</h2>
+
+<table>
+  <thead><tr><th style="width:240px">loader</th><th>支持模型</th></tr></thead>
+  <tbody>
+    <tr><td><code>core</code></td>               <td>Megatron-Core 自家格式（默认）</td></tr>
+    <tr><td><code>legacy</code></td>             <td>Megatron-LM 老格式</td></tr>
+    <tr><td><code>llama_mistral</code></td>      <td>Llama-2/3/4 + Mistral / Yi 系</td></tr>
+    <tr><td><code>mixtral_hf</code></td>          <td>Mixtral MoE</td></tr>
+    <tr><td><code>llava</code></td>               <td>LLaVA 多模态</td></tr>
+  </tbody>
+</table>
+
+<p>没列出的模型（如 Qwen3、DeepSeek-V3）通常用 <strong>NVIDIA-NeMo/Megatron-Bridge</strong>，那是 NV 官方做的更通用工具。</p>
+
+<h2>12.10 Megatron-Bridge：推荐的统一互转工具</h2>
+
+<p>仓库 README 顶部就推荐：</p>
+
+<blockquote>
+  <p><strong>Megatron Bridge</strong> provides bidirectional Hugging Face ↔ Megatron checkpoint conversion with production-ready recipes.</p>
+</blockquote>
+
+<p>用法：</p>
+
+<pre><code>pip install megatron-bridge
+
+# HF → Megatron
+python -m megatron_bridge.tools.convert_hf_to_megatron \
+    --hf_model meta-llama/Llama-3-70B \
+    --output ckpt/llama3_70b_mcore \
+    --tp 8 --pp 4 \
+    --dtype bf16
+
+# Megatron → HF
+python -m megatron_bridge.tools.convert_megatron_to_hf \
+    --megatron_ckpt ckpt/llama3_70b_mcore/iter_0010000 \
+    --output hf/my_llama3_70b \
+    --hf_model_id meta-llama/Llama-3-70B          # 用原模型的 config 模板</code></pre>
+
+<p>Bridge 比 <code>tools/checkpoint/convert.py</code> 的优势：</p>
+
+<ul>
+  <li>支持更多模型；</li>
+  <li>对 MoE / multimodal / 新结构（GroupedQueryAttention / SwiGLU / RoPE 变体）覆盖更全；</li>
+  <li>有 production-ready recipes（如 Llama-3.1-70B 完整训练 + 导出）。</li>
+</ul>
+
+<h2>12.11 转完之后的验证</h2>
+
+<p>检查 HF 格式模型转换正确性：</p>
+
+<pre><code># 1. config.json 存在
+ls path/to/hf/model/config.json
+
+# 2. 能正常加载 + 输出和原模型相近
+python -c "
+from transformers import AutoModelForCausalLM, AutoTokenizer
+import torch
+tok = AutoTokenizer.from_pretrained('path/to/hf/model')
+model = AutoModelForCausalLM.from_pretrained('path/to/hf/model', torch_dtype=torch.bfloat16).cuda()
+inputs = tok('Hello world', return_tensors='pt').to('cuda')
+print(model.generate(**inputs, max_new_tokens=20))
+"
+
+# 3. 数值差异检查（与原 HF 模型对比）
+python tools/checkpoint/checkpoint_inspector.py \
+    --check-dir path/to/megatron/ckpt</code></pre>
+
+<h2>12.12 常见坑</h2>
+
+<table>
+  <thead><tr><th style="width:300px">现象</th><th>原因</th><th>修复</th></tr></thead>
+  <tbody>
+    <tr><td>转换后的模型生成乱码</td>             <td>position_embedding / RoPE base 设错</td>      <td>检查 <code>--rotary-base</code> 与原模型一致</td></tr>
+    <tr><td>SwiGLU 参数对不上</td>                 <td>HF 与 Megatron 的 SwiGLU gate / value 顺序不同</td><td>loader 自带处理；自己写 loader 时注意 W1/W3 顺序</td></tr>
+    <tr><td>GQA 的 num_query_groups 设错</td>      <td>—</td>                                       <td>从原 HF config 读 <code>num_key_value_heads</code></td></tr>
+    <tr><td>embedding tied 错误</td>                <td>HF tied 但 Megatron untied</td>              <td>开 <code>--untie-embeddings-and-output-weights</code></td></tr>
+    <tr><td>转完模型大一倍</td>                     <td>多出 optimizer state</td>                    <td>转换时不带 optim：<code>--no-load-optim</code></td></tr>
+    <tr><td>tokenizer 不工作</td>                   <td>没 copy tokenizer 文件</td>                  <td>手动 copy <code>tokenizer.model</code> / <code>tokenizer.json</code></td></tr>
+    <tr><td>fp8 训练的模型转回 HF 后跑不了</td>      <td>HF 不直接支持 fp8 scaling factor</td>        <td>导出时用 bf16</td></tr>
+  </tbody>
+</table>
+
+<h2>12.13 Async dist-checkpointing（2025-Q2 新）</h2>
+
+<p><code>megatron/core/dist_checkpointing/strategies/</code> 下两个新文件：</p>
+
+<table>
+  <thead><tr><th style="width:280px">文件</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>async_utils.py</code></td>           <td>asyncio 任务管理 + 完成回调</td></tr>
+    <tr><td><code>filesystem_async.py</code></td>      <td>非阻塞磁盘写（aio + 后台线程）</td></tr>
+    <tr><td><code>fully_parallel.py</code></td>        <td>所有 rank 同时写（共享 FS 上常用）</td></tr>
+    <tr><td><code>torch.py</code></td>                  <td>用 torch native dist-ckpt（pytorch&gt;=2.3）</td></tr>
+    <tr><td><code>nvrx.py</code></td>                   <td>NVIDIA NVRx 后端</td></tr>
+    <tr><td><code>two_stage.py</code></td>             <td>"先暂存到本地 SSD 再异步上传"</td></tr>
+  </tbody>
+</table>
+
+<p>启用方式：<code>--ckpt-format torch_dist --async-save</code>。训练循环在 <code>save_step</code> 立即返回，<strong>不阻塞 forward/backward</strong>；后台线程完成后再回调释放 buffer。1B+ 模型每 100 步保存一次也基本无感。</p>
+
+<h2>12.14 torch_dist 格式的优势</h2>
+
+<table>
+  <thead><tr><th style="width:200px">能力</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td>布局无关</td>           <td>TP=4 PP=2 训的 ckpt 可以用 TP=2 PP=4 续训</td></tr>
+    <tr><td>并行 I/O</td>           <td>所有 rank 同时写，吞吐随 rank 数线性扩展</td></tr>
+    <tr><td>异步</td>                 <td>配 <code>--async-save</code> 完全不阻塞</td></tr>
+    <tr><td>HF 互转</td>              <td>Megatron-Bridge 直接读 torch_dist 格式</td></tr>
+    <tr><td>压缩 / 切片</td>          <td>策略可插拔（见 12.13 table）</td></tr>
+  </tbody>
+</table>
+
+<p><strong>2026 新工程建议直接用 <code>torch_dist</code></strong>，旧的 zarr / per-rank pickle 都进入维护状态。</p>
+
+<h2>12.15 这章你需要带走什么</h2>
+
+<ul>
+  <li>Megatron 用<strong>切片目录</strong>存 checkpoint；</li>
+  <li>新版 <code>torch_dist</code> 让 checkpoint 不再绑定并行布局；</li>
+  <li><code>tools/checkpoint/convert.py</code> 是内置工具，但模型覆盖有限；</li>
+  <li><strong>NVIDIA-NeMo/Megatron-Bridge</strong> 是 production-ready 推荐工具；</li>
+  <li>转换前后<strong>必须做数值验证</strong>，否则训完模型可能乱码。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch11.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">OOM、NCCL hang、loss spike 排查指南</div>
+  </a>
+  <a class="next" href="ch13.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">源码导读：从 pretrain_gpt.py 顺藤摸瓜</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

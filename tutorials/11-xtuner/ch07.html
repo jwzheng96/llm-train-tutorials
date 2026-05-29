@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 7 章 · 训练算法 · XTuner</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">XTuner</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 XTuner CLI</a></li>
+    <li><a data-num="04" href="ch04.html">MMEngine Runner</a></li>
+    <li><a data-num="05" href="ch05.html">配置文件结构</a></li>
+    <li><a data-num="06" href="ch06.html">数据集与内置格式</a></li>
+    <li class="current"><a data-num="07" href="ch07.html">训练算法</a></li>
+    <li><a data-num="08" href="ch08.html">LoRA / QLoRA / 全参</a></li>
+    <li><a data-num="09" href="ch09.html">DeepSpeed 与 sequence parallel</a></li>
+    <li><a data-num="10" href="ch10.html">多模态 InternVL</a></li>
+    <li><a data-num="11" href="ch11.html">常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">导出与 LMDeploy 部署</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">XTuner</a><span class="sep">›</span>第 7 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 07</div>
+  <h1>训练算法：SFT / DPO / 增量预训练 / 奖励建模</h1>
+  <div class="meta"><span>📌 commit <code>964f70e</code></span><span>切换算法 = 换 model wrapper</span></div>
+</div>
+
+<p class="lead">XTuner 通过更换 <code>model.type</code> 切换算法。本章给四种主流算法的 wrapper 对照。</p>
+
+<h2 class="section"><span class="secnum">7.1</span>model wrapper 全清单</h2>
+
+<table>
+  <thead><tr><th>algo</th><th>type</th><th>数据格式</th></tr></thead>
+  <tbody>
+    <tr><td>SFT</td><td><code>SupervisedFinetune</code></td><td>conversation</td></tr>
+    <tr><td>预训练 / CPT</td><td><code>SupervisedFinetune</code> + text 数据</td><td>纯文本</td></tr>
+    <tr><td>DPO</td><td><code>DPO</code></td><td>chosen / rejected</td></tr>
+    <tr><td>ORPO</td><td><code>ORPO</code></td><td>同 DPO</td></tr>
+    <tr><td>RM</td><td><code>Reward</code></td><td>chosen / rejected</td></tr>
+    <tr><td>VL SFT</td><td><code>LLaVAModel / InternVLChatModel</code></td><td>image + text</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">7.2</span>SFT</h2>
+
+<p>就是 ch03 例子的标准配方。要点：</p>
+
+<ul>
+  <li><code>model.type=SupervisedFinetune</code>；</li>
+  <li>用 <code>process_hf_dataset</code> + map_fn；</li>
+  <li>chat template 与 base 一致；</li>
+  <li>开 use_varlen_attn + pack_to_max_length 加速。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">7.3</span>增量预训练（CPT）</h2>
+
+<p>给 base 模型继续 pretrain（如领域适配）。用 SFT model + 纯文本：</p>
+
+<pre><code>train_dataset = dict(
+    type=process_hf_dataset,
+    dataset=dict(type=load_dataset, path="./my_corpus.jsonl"),
+    tokenizer=tokenizer,
+    max_length=2048,
+    dataset_map_fn=pretrain_map_fn,        # ★ 不加 chat template
+    template_map_fn=None,                    # ★ 关键
+    remove_unused_columns=True,
+    pack_to_max_length=True,
+)</code></pre>
+
+<p><code>pretrain_map_fn</code> 把每条 jsonl 当纯文本对待，不加角色标记。loss 算所有 token（不 mask）。</p>
+
+<h2 class="section"><span class="secnum">7.4</span>DPO</h2>
+
+<pre><code>model = dict(
+    type=DPO,
+    llm=dict(...),
+    ref_llm=None,                          # None = 用 LoRA disable_adapter
+    lora=dict(type=LoraConfig, ...),
+    beta=0.1,
+)
+train_dataset = dict(
+    type=build_preference_dataset,
+    dataset=dict(type=load_dataset, path="HuggingFaceH4/ultrafeedback_binarized"),
+    tokenizer=tokenizer,
+    max_length=2048,
+    dataset_map_fn=preference_map_fn,
+    is_dpo=True,
+)</code></pre>
+
+<p><code>ref_llm=None</code> 时 XTuner 用 LoRA disable_adapter 作为 reference，省一份模型显存。</p>
+
+<h2 class="section"><span class="secnum">7.5</span>ORPO</h2>
+
+<pre><code>model = dict(
+    type=ORPO,
+    llm=dict(...),
+    lora=dict(...),
+    beta=0.1,
+)
+# 数据同 DPO</code></pre>
+
+<p>ORPO 不需要 reference 模型，显存更省。</p>
+
+<h2 class="section"><span class="secnum">7.6</span>Reward Model</h2>
+
+<pre><code>model = dict(
+    type=Reward,
+    llm=dict(...),
+    lora=dict(...),
+)
+train_dataset = dict(
+    type=build_preference_dataset,
+    ...,
+    is_reward=True,
+)</code></pre>
+
+<p>训练 Bradley-Terry pairwise loss。注意 batch 内部会翻倍（chosen + rejected）。</p>
+
+<h2 class="section"><span class="secnum">7.7</span>VL SFT</h2>
+
+<pre><code>model = dict(
+    type=LLaVAModel,
+    freeze_llm=True,                       # 第 1 阶段冻结 LLM 只训 projector
+    freeze_visual_encoder=True,
+    pretrained_pth=None,
+    llm=dict(type=AutoModelForCausalLM.from_pretrained, ...),
+    visual_encoder=dict(type=CLIPVisionModel.from_pretrained, ...),
+    projector=dict(type=ProjectorConfig, ...),
+)</code></pre>
+
+<p>详见 ch10。</p>
+
+<h2 class="section"><span class="secnum">7.8</span>切算法的 checklist</h2>
+
+<ol>
+  <li>改 <code>model.type</code>；</li>
+  <li>改 dataset 的 <code>process</code> 函数（preference vs supervised）；</li>
+  <li>改 chat template（如需）；</li>
+  <li>检查 <code>collate_fn</code>（DPO 用专门的）。</li>
+</ol>
+
+<h2 class="section"><span class="secnum">7.9</span>这章你需要带走的</h2>
+<ul>
+  <li>XTuner 切算法 = 换 <code>model.type</code> + 换 dataset 处理函数；</li>
+  <li>SFT / 增量预训练共用 SupervisedFinetune；</li>
+  <li>DPO 用 <code>ref_llm=None</code> + LoRA 省一份模型；</li>
+  <li>ORPO 跳 reference 进一步省显存；</li>
+  <li>RM 用 <code>type=Reward</code> + <code>is_reward=True</code>。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch06.html"><div class="direction">← 上一章</div><div class="title">数据集与内置格式</div></a>
+  <a class="next" href="ch08.html"><div class="direction">下一章 →</div><div class="title">LoRA / QLoRA / 全参</div></a>
+</div>
+</main></div></body></html>

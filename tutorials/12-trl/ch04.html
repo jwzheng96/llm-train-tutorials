@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 4 章 · 三模型角色 · TRL</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'neutral',themeVariables:{fontFamily:'-apple-system,sans-serif',primaryColor:'#fbfaf6',primaryTextColor:'#2a2723',primaryBorderColor:'#8b1538',lineColor:'#4d4a44',background:'#fbfaf6'}});
+</script>
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">TRL</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 SFTTrainer</a></li>
+    <li class="current"><a data-num="04" href="ch04.html">三模型角色</a></li>
+    <li><a data-num="05" href="ch05.html">SFTTrainer 全字段</a></li>
+    <li><a data-num="06" href="ch06.html">DPO 与变体</a></li>
+    <li><a data-num="07" href="ch07.html">GRPOTrainer</a></li>
+    <li><a data-num="08" href="ch08.html">PPOTrainer</a></li>
+    <li><a data-num="09" href="ch09.html">RewardTrainer</a></li>
+    <li><a data-num="10" href="ch10.html">vLLM 集成</a></li>
+    <li><a data-num="11" href="ch11.html">调试与踩坑</a></li>
+    <li><a data-num="12" href="ch12.html">完整实战链路</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">TRL</a><span class="sep">›</span>第 4 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 04</div>
+  <h1>核心概念：reference / reward / policy 三模型</h1>
+  <div class="meta"><span>📌 commit <code>8221a9f</code></span><span>对齐算法里最容易混乱的概念</span></div>
+</div>
+
+<p class="lead">RLHF 系算法（PPO / DPO / GRPO）里反复出现 reference / reward / policy 三种"模型"。它们什么时候是同一个、什么时候不同、显存怎么算——这些是后续章节的底座。</p>
+
+<h2 class="section"><span class="secnum">4.1</span>三个角色的本质</h2>
+
+<table>
+  <thead><tr><th>角色</th><th>作用</th><th>初始权重通常</th><th>更新</th></tr></thead>
+  <tbody>
+    <tr><td>Policy</td><td>当前正在训的模型（生成 response）</td><td>SFT 模型</td><td>✅ 更新</td></tr>
+    <tr><td>Reference</td><td>KL 散度的参考"原点"，防止 policy 偏离太远</td><td>SFT 模型（冻结副本）</td><td>❌ 冻结</td></tr>
+    <tr><td>Reward Model</td><td>给 (prompt, response) 打标量分</td><td>RM 训练得到</td><td>❌ 冻结</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">4.2</span>显存账本（7B 模型为例）</h2>
+
+<table>
+  <thead><tr><th>算法</th><th>policy</th><th>reference</th><th>RM</th><th>critic</th><th>总显存 (bf16)</th></tr></thead>
+  <tbody>
+    <tr><td>SFT</td><td>14 GB</td><td>—</td><td>—</td><td>—</td><td>14 GB</td></tr>
+    <tr><td>DPO</td><td>14 GB</td><td>14 GB</td><td>—</td><td>—</td><td>28 GB</td></tr>
+    <tr><td>PPO</td><td>14 GB</td><td>14 GB</td><td>14 GB</td><td>14 GB</td><td>56 GB</td></tr>
+    <tr><td>GRPO</td><td>14 GB</td><td>14 GB</td><td>14 GB</td><td>—</td><td>42 GB</td></tr>
+    <tr><td>ORPO</td><td>14 GB</td><td>—</td><td>—</td><td>—</td><td>14 GB</td></tr>
+    <tr><td>KTO</td><td>14 GB</td><td>14 GB</td><td>—</td><td>—</td><td>28 GB</td></tr>
+  </tbody>
+</table>
+
+<p>这就是为什么 RLHF 系比 SFT "贵"得多——一份 base 模型要在 GPU 上同时存好几份。</p>
+
+<h2 class="section"><span class="secnum">4.3</span>KL 散度：reference 的角色</h2>
+
+<p>所有"对齐"算法的目标都是<strong>"让 policy 接近 RM 偏好，但又别离 reference 太远"</strong>：</p>
+
+<p>$$\max_\pi \;\mathbb{E}_{x\sim D}\big[R(x, \pi(x))\big] - \beta \;\mathrm{KL}\!\big(\pi \;\|\; \pi_\text{ref}\big)$$</p>
+
+<p>$\beta$ 越大、policy 越被 reference 拉住；$\beta$ → 0 则只追 reward，容易 reward hacking。典型 $\beta = 0.1$。</p>
+
+<h2 class="section"><span class="secnum">4.4</span>用 LoRA 省一份模型</h2>
+
+<p>显存紧时常用招：<strong>policy 上 LoRA，reference 直接等于"关掉 LoRA 后的 policy"</strong>。TRL 自动支持：</p>
+
+<pre><code>from peft import LoraConfig
+peft_cfg = LoraConfig(r=16, target_modules="all-linear")
+
+trainer = DPOTrainer(
+    model=model,
+    ref_model=None,           # ★ 不传 ref_model，TRL 自动用 disable_adapters
+    args=cfg,
+    train_dataset=ds,
+    peft_config=peft_cfg,
+)</code></pre>
+
+<p>实现：训练前 <code>with model.disable_adapter(): ref_logprobs = ...</code>，节省一份模型显存。</p>
+
+<h2 class="section"><span class="secnum">4.5</span>三个角色的时间线</h2>
+
+<div class="mermaid">
+flowchart LR
+  Base[Base 模型] --> SFT[SFT 训练]
+  SFT --> SFTModel[SFT model]
+  SFTModel --> Pol[Policy 初始权重]
+  SFTModel --> Ref[Reference 冻结副本]
+  Pref[偏好数据] --> RMTrain[RM 训练]
+  SFTModel --> RMInit[RM body 复用]
+  RMTrain --> RM[Reward Model]
+  Pol & Ref & RM --> Align[PPO / DPO / GRPO 对齐]
+  Align --> Final[Aligned 模型]
+</div>
+
+<h2 class="section"><span class="secnum">4.6</span>哪些算法不需要 reference</h2>
+
+<ul>
+  <li><strong>ORPO</strong>：单模型一阶段，loss 里直接加 odds ratio 正则；</li>
+  <li><strong>CPO</strong>：类似 ORPO，但用对比损失；</li>
+  <li><strong>SFT</strong>：没有 KL 概念，最朴素；</li>
+  <li><strong>SimPO</strong>：直接用长度归一化的 log-prob 差，不依赖 reference。</li>
+</ul>
+
+<p>这些算法显存压力小、训练简单，缺点是<strong>无法严格控制偏离</strong>。</p>
+
+<h2 class="section"><span class="secnum">4.7</span>哪些算法不需要 RM</h2>
+
+<ul>
+  <li><strong>DPO / IPO / KTO</strong>：直接用偏好数据，不需要单独训 RM；</li>
+  <li><strong>SimPO / ORPO / CPO</strong>：同上；</li>
+  <li><strong>GRPO with rule-based reward</strong>：用数学/代码的规则验证替代 RM。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">4.8</span><code>_BaseTrainer</code>：TRL 自己的根类</h2>
+
+<p>读 TRL 源码时会注意到一件事：所有主 trainer 都继承 <code>_BaseTrainer</code>（<code>trl/trainer/base_trainer.py:30</code>），而 <code>_BaseTrainer</code> 才继承 <code>transformers.Trainer</code>。<strong>不是直接继承 HF Trainer</strong>。</p>
+
+<table>
+  <thead><tr><th style="width:280px">设计要点</th><th>原因 / 影响</th></tr></thead>
+  <tbody>
+    <tr><td>"自包含" 哲学</td>            <td>每个 trainer 文件<strong>故意复制代码</strong>而非抽象 —— 读 dpo_trainer.py 不用跳来跳去；改 grpo_trainer.py 不会影响 dpo</td></tr>
+    <tr><td><code>_BaseTrainer</code> 只放最少共享逻辑</td><td>model card 生成、telemetry、几个轻量 helper</td></tr>
+    <tr><td>子类经常重写 <code>train()</code></td><td>PPO/GRPO 自带 rollout 循环，不复用 HF Trainer 的 step 循环</td></tr>
+    <tr><td>Online preference 有自己的继承链</td>           <td><code>OnlineDPOTrainer</code> → <code>_BaseTrainer</code>；<code>NashMDTrainer</code> / <code>XPOTrainer</code> 再继承 <code>OnlineDPOTrainer</code></td></tr>
+  </tbody>
+</table>
+
+<p>"为什么 TRL 不抽出 BasePreferenceTrainer 之类的基类？" —— 维护者明确选择了"代码重复 vs 接口稳定"中的前者。算法迭代太快，强抽象反而成枷锁。</p>
+
+<h2 class="section"><span class="secnum">4.9</span>reference 模型的三种省显存招</h2>
+
+<p>4.4 给出了"LoRA + disable_adapter" 一招。TRL 实际上有<strong>三招</strong>，对应不同显存预算和精度需求。来源：<code>DPOConfig</code>（dpo_config.py:23）的几个字段。</p>
+
+<table>
+  <thead><tr><th style="width:260px">招式</th><th>YAML 字段</th><th>代价</th><th>典型用</th></tr></thead>
+  <tbody>
+    <tr><td>LoRA + <code>disable_adapter()</code></td>           <td>不写 <code>ref_model</code> + 传 <code>peft_config</code></td><td>每次需要 ref logp 时切换两次 adapter 状态</td><td>常规 DPO</td></tr>
+    <tr><td>预计算 ref logprobs</td>                              <td><code>precompute_ref_log_probs: true</code></td>            <td>训练前过一遍 ref 模型存盘，之后扔掉</td><td>大 ref 模型，但 dataset 小且固定</td></tr>
+    <tr><td>TR-DPO 同步</td>                                      <td><code>sync_ref_model: true</code> + <code>ref_model_sync_steps</code></td><td>定期把 policy 拷给 ref，模拟"软 reference"</td><td>需要 reference 跟得上 policy 漂移时</td></tr>
+  </tbody>
+</table>
+
+<p>三招互斥：</p>
+
+<ul>
+  <li><code>precompute_ref_log_probs=true</code> 时 <code>sync_ref_model</code> 不能开（已无 ref 模型可同步）；</li>
+  <li>LoRA disable_adapter 模式与 <code>sync_ref_model</code> 不能共存（共享同一份权重，没有"独立 ref"可同步）；</li>
+  <li>三种都没开 = 显式独立 ref 模型，占双倍显存。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">4.10</span>PEFT 路径下 ref 模型的真实状态</h2>
+
+<p>不传 <code>ref_model</code> 但传了 <code>peft_config</code> 时，DPOTrainer 在 <code>__init__</code>（<code>dpo_trainer.py:595–600</code>附近）做的事：</p>
+
+<ol>
+  <li>把 policy model 用 PEFT 包成带 LoRA adapter；</li>
+  <li><strong>"ref adapter" = adapter 关掉时的同一份 base 模型</strong>；</li>
+  <li>每次需要 ref logp，调 <code>model.disable_adapter()</code> 进 ctx manager 拿一次 forward；</li>
+  <li>退出 ctx manager 后 adapter 恢复启用，policy forward 正常。</li>
+</ol>
+
+<p>这种做法的 caveat：</p>
+
+<ul>
+  <li>base 模型如果是 QLoRA 量化的 4-bit，ref forward 也走 4-bit —— 数值精度比纯 fp16 ref 模型差；</li>
+  <li>切换 adapter 状态有一点点 overhead，但比双份模型显存便宜得多。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">4.11</span>这章你需要带走的</h2>
+
+<ul>
+  <li>三模型角色：<strong>policy / reference / RM</strong>，按算法增减；</li>
+  <li>显存账本：PPO 是 SFT 的 4×、DPO 是 2×、ORPO 和 SFT 一样；</li>
+  <li>用 LoRA + disable_adapter 可以省一份 reference 模型；</li>
+  <li>KL 散度的 $\beta$ 通常 0.1，太小会 reward hacking、太大学不到东西。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch03.html"><div class="direction">← 上一章</div><div class="title">快速上手 SFTTrainer</div></a>
+  <a class="next" href="ch05.html"><div class="direction">下一章 →</div><div class="title">SFTTrainer 全字段</div></a>
+</div>
+</main></div></body></html>

@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 9 章 · 自定义 prompt 模板 · Axolotl</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">Axolotl</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装：Docker / Modal / 本地</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 QLoRA</a></li>
+    <li><a data-num="04" href="ch04.html">配置文件结构</a></li>
+    <li><a data-num="05" href="ch05.html">数据集格式与 type</a></li>
+    <li><a data-num="06" href="ch06.html">训练算法</a></li>
+    <li><a data-num="07" href="ch07.html">PEFT 与量化</a></li>
+    <li><a data-num="08" href="ch08.html">DeepSpeed / FSDP</a></li>
+    <li class="current"><a data-num="09" href="ch09.html">自定义 prompt 模板</a></li>
+    <li><a data-num="10" href="ch10.html">实战 Hermes 风格对话</a></li>
+    <li><a data-num="11" href="ch11.html">常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">导出与 Inference</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">Axolotl</a><span class="sep">›</span>第 9 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 09</div>
+  <h1>自定义 prompt 模板</h1>
+  <div class="meta"><span>📌 commit <code>ab1a0d8</code></span><span>三种自定义层次</span></div>
+</div>
+
+<p class="lead">Axolotl 的 prompt 模板有三种自定义层次：(1) 直接用 tokenizer 的 chat_template；(2) 写一段 Jinja2；(3) 写一个 PromptStrategy 类。</p>
+
+<h2 class="section"><span class="secnum">9.1</span>层次 1：tokenizer 自带 chat_template</h2>
+
+<p>大部分情况这就够了。每个模型在 HF 上的 tokenizer 都带 chat_template，Axolotl 直接复用：</p>
+
+<pre><code>datasets:
+  - path: ./mydata.jsonl
+    type: chat_template
+    chat_template: tokenizer_default      # ★ 用 tokenizer 自带</code></pre>
+
+<p>chat_template 取值：</p>
+<ul>
+  <li><code>tokenizer_default</code>：用 tokenizer 自带的；</li>
+  <li><code>llama3</code> / <code>chatml</code> / <code>qwen</code> / <code>mistral</code>：用 Axolotl 内置的；</li>
+  <li>自定义 Jinja2 字符串。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">9.2</span>层次 2：自定义 Jinja2</h2>
+
+<pre><code>chat_template: "{%- for message in messages %}{{ '&lt;|' + message.role + '|&gt;\n' + message.content + '\n&lt;|end|&gt;\n' }}{%- endfor %}"
+
+# 或从文件
+chat_template_jinja: ./templates/my.jinja2</code></pre>
+
+<h2 class="section"><span class="secnum">9.3</span>层次 3：自定义 PromptStrategy 类</h2>
+
+<p>当 Jinja2 不够（比如要根据数据字段动态决定算不算 loss），写一个 Python 类：</p>
+
+<pre><code># src/axolotl/prompt_strategies/my_prompt.py
+from axolotl.prompt_strategies.user_defined import UserDefinedPromptStrategy
+
+def load(tokenizer, cfg):
+    return MyStrategy(tokenizer, cfg)
+
+class MyStrategy(UserDefinedPromptStrategy):
+    def tokenize_prompt(self, example):
+        instr = example["instruction"]
+        resp = example["response"]
+        # 自定义拼接
+        full = f"&lt;|user|&gt;{instr}&lt;|end|&gt;\n&lt;|assistant|&gt;{resp}&lt;|end|&gt;"
+        ids = self.tokenizer(full, add_special_tokens=False)["input_ids"]
+        # 算 loss 部分（assistant token 起点）
+        prefix = f"&lt;|user|&gt;{instr}&lt;|end|&gt;\n&lt;|assistant|&gt;"
+        prefix_len = len(self.tokenizer(prefix, add_special_tokens=False)["input_ids"])
+        labels = [-100] * prefix_len + ids[prefix_len:]
+        return {"input_ids": ids, "labels": labels, "attention_mask": [1]*len(ids)}</code></pre>
+
+<p>YAML 里：</p>
+
+<pre><code>datasets:
+  - path: ./mydata.jsonl
+    type: my_prompt        # ★ 文件名（不带 .py）</code></pre>
+
+<h2 class="section"><span class="secnum">9.4</span>system prompt 注入</h2>
+
+<pre><code>datasets:
+  - path: ./mydata.jsonl
+    type: chat_template
+    chat_template: llama3
+    field_messages: messages
+    system_prompt: "You are a helpful assistant who replies in JSON."</code></pre>
+
+<p>所有样本前面自动 prepend system 消息。也可以在数据每条单独写 system。</p>
+
+<h2 class="section"><span class="secnum">9.5</span>tool use / function calling 模板</h2>
+
+<p>函数调用数据需要特殊模板：</p>
+
+<pre><code># Hermes-2 / Qwen2.5 风格
+chat_template: chatml
+datasets:
+  - path: ./tool_use.jsonl
+    type: chat_template
+    chat_template: chatml
+    field_messages: messages
+    message_field_role: role
+    message_field_content: content
+    roles:
+      user: [human, user]
+      assistant: [assistant, gpt]
+      tool: [tool, function_response]    # ★ 工具调用响应</code></pre>
+
+<p>数据 jsonl 里可以有 <code>tool_calls</code> / <code>function_response</code> 等额外字段。</p>
+
+<h2 class="section"><span class="secnum">9.6</span>调试 prompt 模板</h2>
+
+<p>训练前用 <code>axolotl preprocess</code> 跑一遍，输出 <code>./prepared/*</code>。可以读出来反 tokenize 看：</p>
+
+<pre><code>from datasets import load_from_disk
+from transformers import AutoTokenizer
+
+ds = load_from_disk("./prepared/...")
+tok = AutoTokenizer.from_pretrained("meta-llama/Meta-Llama-3-8B")
+print(tok.decode(ds[0]["input_ids"]))      # 看真实拼接
+print(ds[0]["labels"][:50])                  # 看 labels mask 位置</code></pre>
+
+<h2 class="section"><span class="secnum">9.7</span>常见踩坑</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>训完模型不会 EOS</td><td>chat_template 末尾没 EOS；显式 <code>add_eos_token: true</code></td></tr>
+    <tr><td>多轮训成单轮</td><td>roles 字段没列全所有 role 名</td></tr>
+    <tr><td>tokenize 后 labels 全 -100</td><td>roles 里 assistant 拼错了</td></tr>
+    <tr><td>system_prompt 重复出现</td><td>jsonl 已经带 system 又传了一份；二选一</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">9.8</span><code>jinja_template_analyzer.py</code>：HF chat_template 的解析</h2>
+
+<p>v2024-04 引入 chat_template 重构后，<code>prompt_strategies/jinja_template_analyzer.py</code> 这个工具是<strong>"为什么自动判断哪段是 user / assistant 不需要写 roles"</strong>的功臣。</p>
+
+<p>它做的事：</p>
+
+<ol>
+  <li>读 tokenizer 的 <code>chat_template</code>（Jinja2 字符串）；</li>
+  <li>静态分析 Jinja2 AST，找<strong>从模板中产生的 string literal</strong>（如 <code>"&lt;|im_start|&gt;user\n"</code>）；</li>
+  <li>把这些字面量映射成"角色边界 token"，供 <code>RoleBoundary</code>（<code>processing_strategies.py:30</code>）用；</li>
+  <li>训练时 collator 用这些 boundary 标记 mask label：assistant 段算 loss，其他段 -100。</li>
+</ol>
+
+<p>所以 <strong>chat_template 改了 → roles 不写也能正确 mask</strong>。这是 Axolotl 比 LLaMA-Factory 抽象更高的设计点。</p>
+
+<h2 class="section"><span class="secnum">9.9</span>roles_to_train + train_on_eos 4 模式</h2>
+
+<p><code>processing_strategies.py</code> 的 <code>RoleBoundary</code> 定义 4 种 EOS 训练模式（field <code>train_on_eos</code>）：</p>
+
+<table>
+  <thead><tr><th style="width:160px">train_on_eos</th><th>含义</th><th>典型用</th></tr></thead>
+  <tbody>
+    <tr><td><code>"none"</code></td>     <td>EOS token 永远 mask</td>                              <td>不想模型主动结束（continued pretrain）</td></tr>
+    <tr><td><code>"turn"</code>（默认）</td><td>每一 turn 的结束 token 都计 loss</td>                <td>多轮对话标准</td></tr>
+    <tr><td><code>"all"</code></td>      <td>所有 EOS 都计 loss（包括拼接中的）</td>                <td>极少用</td></tr>
+    <tr><td><code>"last"</code></td>     <td>仅整段对话的最后一个 EOS 计 loss</td>                  <td>避免训成主动断话</td></tr>
+  </tbody>
+</table>
+
+<p>配合 <code>roles_to_train: ["assistant"]</code>（指定训哪个角色的输出），就能精细控制 label mask。</p>
+
+<h2 class="section"><span class="secnum">9.10</span>调试 chat_template 的 3 个工具</h2>
+
+<table>
+  <thead><tr><th style="width:280px">命令 / 方法</th><th>看什么</th></tr></thead>
+  <tbody>
+    <tr><td><code>axolotl preprocess my.yml</code></td>           <td>生成 <code>./prepared/</code> 后人工 spot check</td></tr>
+    <tr><td><code>axolotl train --debug</code> 模式</td>           <td>训练 step 0 打印若干条 decoded sample</td></tr>
+    <tr><td><code>tok.apply_chat_template(messages, tokenize=False)</code></td><td>不通过 Axolotl，直接调 HF 看 Jinja 输出</td></tr>
+  </tbody>
+</table>
+
+<p>常见 bug 90% 一开始就能用上面这三个之一定位：要么 chat_template 选错（如 Qwen 模板配 Llama base），要么数据列名不对（<code>field_messages: messages</code> 但数据列叫 <code>conversations</code>）。</p>
+
+<h2 class="section"><span class="secnum">9.11</span>这章你需要带走的</h2>
+<ul>
+  <li>三种自定义层次：<strong>tokenizer 自带 / Jinja2 / PromptStrategy 类</strong>；</li>
+  <li>常规对话用 <code>tokenizer_default</code> 即可；</li>
+  <li>tool use / function calling 用 chatml + 显式 roles；</li>
+  <li>调试 prompt：<code>axolotl preprocess</code> + 反 tokenize 看真实输入。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch08.html"><div class="direction">← 上一章</div><div class="title">DeepSpeed / FSDP</div></a>
+  <a class="next" href="ch10.html"><div class="direction">下一章 →</div><div class="title">实战：Hermes 风格对话</div></a>
+</div>
+</main></div></body></html>

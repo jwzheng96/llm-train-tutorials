@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 8 章 · PPOTrainer · TRL</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">TRL</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 SFTTrainer</a></li>
+    <li><a data-num="04" href="ch04.html">三模型角色</a></li>
+    <li><a data-num="05" href="ch05.html">SFTTrainer 全字段</a></li>
+    <li><a data-num="06" href="ch06.html">DPO 与变体</a></li>
+    <li><a data-num="07" href="ch07.html">GRPOTrainer</a></li>
+    <li class="current"><a data-num="08" href="ch08.html">PPOTrainer</a></li>
+    <li><a data-num="09" href="ch09.html">RewardTrainer</a></li>
+    <li><a data-num="10" href="ch10.html">vLLM 集成</a></li>
+    <li><a data-num="11" href="ch11.html">调试与踩坑</a></li>
+    <li><a data-num="12" href="ch12.html">完整实战链路</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">TRL</a><span class="sep">›</span>第 8 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 08</div>
+  <h1>PPOTrainer：经典 RLHF 三模型</h1>
+  <div class="meta"><span>📌 commit <code>8221a9f</code></span><span>InstructGPT 同款，TRL 2024 版重构</span></div>
+</div>
+
+<p class="lead">PPO 是 RLHF 的"祖宗算法"。TRL 2024 中后期对 PPOTrainer 做了一次大重构（v0.10+），把数据流改成<strong>对话格式 + 显式 reward model</strong>，跟 SFTTrainer / DPOTrainer 保持一致。本章讲新版用法。</p>
+
+<h2 class="section"><span class="secnum">8.1</span>PPO objective 回顾</h2>
+
+<p>$$\mathcal{L}_\text{PPO} = -\mathbb{E}_t\Big[\min\!\big(\rho_t \hat A_t,\,\text{clip}(\rho_t,1-\epsilon,1+\epsilon)\hat A_t\big)\Big] + \beta\mathrm{KL}(\pi\|\pi_\text{ref})$$</p>
+
+<p>$\hat A_t$ 是 GAE advantage、$\rho_t$ 是策略比、$\epsilon$ 一般 0.2。</p>
+
+<h2 class="section"><span class="secnum">8.2</span>用 PPOTrainer</h2>
+
+<pre><code>from trl import PPOTrainer, PPOConfig
+
+cfg = PPOConfig(
+    output_dir="./ppo_out",
+    per_device_train_batch_size=2,
+    gradient_accumulation_steps=4,
+    num_ppo_epochs=4,             # 每个 batch update 几次
+    num_mini_batches=1,
+    learning_rate=1e-6,
+    response_length=512,
+    kl_coef=0.05,
+    cliprange=0.2,
+    cliprange_value=0.2,
+    vf_coef=0.1,
+    bf16=True,
+)
+
+trainer = PPOTrainer(
+    args=cfg,
+    processing_class=tok,
+    model=policy_model,
+    ref_model=ref_model,
+    reward_model=rm_model,        # 标量 reward head
+    value_model=value_model,       # critic
+    train_dataset=prompt_ds,
+)
+trainer.train()</code></pre>
+
+<h2 class="section"><span class="secnum">8.3</span>四模型显存</h2>
+
+<p>policy / reference / reward / value 都要在 GPU 上：</p>
+
+<table>
+  <thead><tr><th>模型 (bf16 7B)</th><th>显存</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td>policy</td><td>~14 GB + 梯度 + AdamW 累计 ~40 GB</td><td>训练</td></tr>
+    <tr><td>reference</td><td>~14 GB（无梯度）</td><td>冻结</td></tr>
+    <tr><td>reward</td><td>~14 GB（无梯度）</td><td>冻结</td></tr>
+    <tr><td>value (critic)</td><td>~14 GB + 梯度 + AdamW ~40 GB</td><td>训练</td></tr>
+    <tr><td><strong>合计</strong></td><td>~110+ GB</td><td>必须多卡 / LoRA</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">8.4</span>核心字段</h2>
+
+<table>
+  <thead><tr><th>字段</th><th>含义</th><th>建议</th></tr></thead>
+  <tbody>
+    <tr><td><code>response_length</code></td><td>generate 的 max_new_tokens</td><td>512-2048</td></tr>
+    <tr><td><code>num_ppo_epochs</code></td><td>每批 rollout 用几次</td><td>4</td></tr>
+    <tr><td><code>num_mini_batches</code></td><td>每 epoch 切几个 mini-batch</td><td>1-4</td></tr>
+    <tr><td><code>cliprange</code></td><td>策略比 clip ε</td><td>0.2</td></tr>
+    <tr><td><code>cliprange_value</code></td><td>value clip</td><td>0.2</td></tr>
+    <tr><td><code>kl_coef</code></td><td>KL 惩罚</td><td>0.05-0.2</td></tr>
+    <tr><td><code>vf_coef</code></td><td>value loss 权重</td><td>0.1</td></tr>
+    <tr><td><code>gamma / lam</code></td><td>GAE 参数</td><td>1.0 / 0.95</td></tr>
+    <tr><td><code>missing_eos_penalty</code></td><td>没 EOS 时扣 reward</td><td>1.0 推荐</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">8.5</span>典型 PPO 训练循环（内部）</h2>
+
+<pre><code># 简化
+for batch in dl:
+    # 1) Rollout
+    responses = policy.generate(prompts)
+    # 2) Reward
+    rewards = reward_model(responses)
+    # 3) KL
+    log_ratio = compute_log_ratio(policy, ref, responses)
+    rewards = rewards - kl_coef * log_ratio
+    # 4) Value
+    values = value_model(responses)
+    # 5) GAE
+    advantages = compute_gae(rewards, values, gamma, lam)
+    # 6) PPO update (multiple epochs)
+    for epoch in range(num_ppo_epochs):
+        for mini_batch in split(batch):
+            # policy loss
+            ratio = exp(log_pi_new - log_pi_old)
+            pg_loss = -min(ratio * adv, clip(ratio, 1-e, 1+e) * adv).mean()
+            # value loss
+            vf_loss = (value_new - returns) ** 2
+            loss = pg_loss + vf_coef * vf_loss
+            loss.backward(); optimizer.step()</code></pre>
+
+<h2 class="section"><span class="secnum">8.6</span>新版 vs 老版 PPOTrainer</h2>
+
+<table>
+  <thead><tr><th></th><th>v0.7 之前老版</th><th>v0.10+ 新版</th></tr></thead>
+  <tbody>
+    <tr><td>API 风格</td><td>命令式（一次 step 一次）</td><td>声明式（同 SFTTrainer）</td></tr>
+    <tr><td>数据格式</td><td>list[str] tokenize</td><td>HF Dataset + chat 模板</td></tr>
+    <tr><td>reward 接口</td><td>外部传 list[float]</td><td>HF 模型对象</td></tr>
+    <tr><td>vLLM 加速</td><td>需自己写</td><td>原生支持</td></tr>
+    <tr><td>多 GPU</td><td>需手工 accelerate</td><td>auto</td></tr>
+  </tbody>
+</table>
+
+<p>新版位于 <code>trl/trainer/ppo_trainer.py</code>，老版被改名 <code>ppo_trainer_legacy.py</code> 保留兼容。</p>
+
+<h2 class="section"><span class="secnum">8.7</span>什么时候选 PPO 而不是 GRPO / DPO</h2>
+
+<ul>
+  <li>有 reward signal 不能写成规则，且必须用神经网络 RM；</li>
+  <li>需要严格的 critic 估值（如对长 horizon 任务）；</li>
+  <li>历史包袱 / 复现 InstructGPT 论文；</li>
+  <li>显存够。</li>
+</ul>
+
+<p>否则推荐 GRPO（去 critic 省显存）或 DPO（去 rollout 省时间）。</p>
+
+<h2 class="section"><span class="secnum">8.9</span>v1：PPOTrainer 已经移到 <code>experimental</code></h2>
+
+<div class="callout warn">
+  <span class="label">重要</span>
+  TRL v1（2026-03 发布）把 <code>PPOTrainer</code> 从 <code>trl/trainer/</code> 挪到了
+  <code>trl/experimental/ppo/ppo_trainer.py:305</code>。<strong>主线 <code>from trl import PPOTrainer</code> 现在导的是 experimental 的版本</strong>，并附带 "API 不稳定" 警告。
+</div>
+
+<p>这个变更意味着：</p>
+
+<ul>
+  <li>新功能优先进 GRPO / RLOO，PPO 不再扩展；</li>
+  <li>experimental 的 API 可能在 patch 版本之间变；</li>
+  <li>想关警告：<code>export TRL_EXPERIMENTAL_SILENCE=1</code>；</li>
+  <li>2025 中之后所有正式 RLHF 训练框架（OpenRLHF / verl）也把 PPO 视为"老路径"，GRPO 是新标准。</li>
+</ul>
+
+<p>本章后续内容仍然适用（公式没变），但选型时<strong>默认走 ch07 的 GRPO</strong>。</p>
+
+<h2 class="section"><span class="secnum">8.10</span><code>PPOConfig</code> 关键字段</h2>
+
+<p>来自 <code>trl/experimental/ppo/ppo_config.py</code>。重要的几个：</p>
+
+<table>
+  <thead><tr><th style="width:280px">字段</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>kl_coef</code></td>                  <td>KL 散度惩罚权重，动态调整时与 <code>target_kl</code> 配合</td></tr>
+    <tr><td><code>whiten_advantages</code></td>        <td>每 batch 把 advantage 做 z-score 归一化，稳训练</td></tr>
+    <tr><td><code>gamma / lam</code></td>              <td>GAE 的 γ 和 λ；语言模型场景常用 γ=1, λ=0.95</td></tr>
+    <tr><td><code>cliprange</code></td>                <td>importance ratio clip 范围，默认 0.2</td></tr>
+    <tr><td><code>cliprange_value</code></td>          <td>value head 输出 clip 范围</td></tr>
+    <tr><td><code>num_ppo_epochs</code></td>           <td>每 batch 数据重复更新轮数，常 4</td></tr>
+    <tr><td><code>num_mini_batches</code></td>          <td>每 ppo epoch 切几个 mini batch</td></tr>
+    <tr><td><code>vf_coef</code></td>                  <td>value loss 权重</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">8.11</span>value head 是怎么加上去的</h2>
+
+<p>PPO 需要 critic。TRL 通过 <code>AutoModelForCausalLMWithValueHead</code>（<code>trl/models/modeling_value_head.py</code>）在 base 模型顶上挂一个 <code>nn.Linear(hidden, 1)</code> 充当 value 头：</p>
+
+<table>
+  <thead><tr><th style="width:240px">行为</th><th>实现</th></tr></thead>
+  <tbody>
+    <tr><td>forward 同时返回 (logits, loss, values)</td><td>三元组 tuple，便于 PPO 用</td></tr>
+    <tr><td>save 时 value head 单独保存</td>            <td><code>v_head.bin</code> 或 safetensors</td></tr>
+    <tr><td>load 时按名字加载</td>                     <td>没找到则警告（warm-start 友好）</td></tr>
+    <tr><td>支持 PEFT</td>                              <td>LoRA 时 value head 也走 LoRA 风格训练</td></tr>
+  </tbody>
+</table>
+
+<p>所以 PPO checkpoint 的目录里能看到 <code>v_head.safetensors</code> 这种额外文件。merge LoRA 时<strong>value head 不被合并到 base</strong> —— 推理引擎只需要 LM head，value head 是训练副产物。</p>
+
+<h2 class="section"><span class="secnum">8.8</span>这章你需要带走的</h2>
+<ul>
+  <li>PPO 维护 4 个模型，显存约 SFT 的 4×；</li>
+  <li>核心超参：<code>kl_coef</code>、<code>cliprange</code>、<code>num_ppo_epochs</code>；</li>
+  <li>TRL v0.10+ 把 PPOTrainer 改成跟 SFTTrainer 一致的声明式；</li>
+  <li>2025 实战中 PPO 多数被 GRPO 取代，PPO 仅在"必须用 critic"时还有价值。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch07.html"><div class="direction">← 上一章</div><div class="title">GRPOTrainer</div></a>
+  <a class="next" href="ch09.html"><div class="direction">下一章 →</div><div class="title">RewardTrainer</div></a>
+</div>
+</main></div></body></html>

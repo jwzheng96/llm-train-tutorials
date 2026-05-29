@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 5 章 · 命令行参数地图 · ms-swift</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">ms-swift</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 swift sft</a></li>
+    <li><a data-num="04" href="ch04.html">ModelType / Template / Dataset</a></li>
+    <li class="current"><a data-num="05" href="ch05.html">命令行参数地图</a></li>
+    <li><a data-num="06" href="ch06.html">训练算法</a></li>
+    <li><a data-num="07" href="ch07.html">PEFT 全谱</a></li>
+    <li><a data-num="08" href="ch08.html">多模态</a></li>
+    <li><a data-num="09" href="ch09.html">Megatron 与多机</a></li>
+    <li><a data-num="10" href="ch10.html">推理与量化</a></li>
+    <li><a data-num="11" href="ch11.html">常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">阿里云 DSW / PAI 部署</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">ms-swift</a><span class="sep">›</span>第 5 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 05</div>
+  <h1>命令行参数地图</h1>
+  <div class="meta"><span>📌 commit <code>b58b1bd</code></span><span>swift sft 的 200+ 参数按 8 组归类</span></div>
+</div>
+
+<p class="lead"><code>swift sft --help</code> 输出能滚屏好几页。本章按功能归类，让你知道每组在干什么。</p>
+
+<h2 class="section"><span class="secnum">5.1</span>八大参数组</h2>
+
+<table>
+  <thead><tr><th>组</th><th>典型字段</th><th>来源文件</th></tr></thead>
+  <tbody>
+    <tr><td>Model</td><td>model / model_type / template / torch_dtype</td><td><code>swift/llm/argument/base_args/model_args.py</code></td></tr>
+    <tr><td>Data</td><td>dataset / split_dataset_ratio / dataset_num_proc / max_length</td><td><code>data_args.py</code></td></tr>
+    <tr><td>Quant</td><td>quant_method / quant_bits / bnb_4bit_*</td><td><code>quant_args.py</code></td></tr>
+    <tr><td>Tuner</td><td>train_type / lora_rank / lora_alpha / target_modules</td><td><code>tuner_args.py</code></td></tr>
+    <tr><td>Train</td><td>num_train_epochs / batch_size / lr / warmup / deepspeed</td><td><code>train_args.py</code></td></tr>
+    <tr><td>RLHF</td><td>rlhf_type / beta / loss_type / num_generations</td><td><code>rlhf_args.py</code></td></tr>
+    <tr><td>Megatron</td><td>tensor_model_parallel_size / pipeline_model_parallel_size</td><td><code>megatron_args.py</code></td></tr>
+    <tr><td>Infer / Export</td><td>adapters / merge_lora / quant_n_samples / output_dir</td><td><code>infer_args.py / export_args.py</code></td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">5.2</span>Model 组高频字段</h2>
+
+<table>
+  <thead><tr><th>字段</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>--model</code></td><td>必填，模型 ID 或本地路径</td></tr>
+    <tr><td><code>--model_type</code></td><td>不填时根据 model 自动识别</td></tr>
+    <tr><td><code>--template</code></td><td>不填时跟随 model_type</td></tr>
+    <tr><td><code>--torch_dtype</code></td><td>bfloat16 / float16 / float32</td></tr>
+    <tr><td><code>--attn_impl</code></td><td>"flash_attn" / "sdpa" / "eager"</td></tr>
+    <tr><td><code>--rope_scaling</code></td><td>长上下文扩展（linear / dynamic / yarn）</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">5.3</span>Data 组</h2>
+
+<table>
+  <thead><tr><th>字段</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>--dataset</code></td><td>可以多个，用空格分隔；<code>#N</code> 取前 N 条</td></tr>
+    <tr><td><code>--val_dataset</code></td><td>显式 valid 集</td></tr>
+    <tr><td><code>--split_dataset_ratio</code></td><td>从 train 切出 valid 的比例，0.01 推荐</td></tr>
+    <tr><td><code>--dataset_num_proc</code></td><td>tokenize 并行进程数</td></tr>
+    <tr><td><code>--max_length</code></td><td>截断长度</td></tr>
+    <tr><td><code>--packing</code></td><td>开 packing，节省 padding</td></tr>
+    <tr><td><code>--streaming</code></td><td>大数据集流式加载</td></tr>
+    <tr><td><code>--loss_scale</code></td><td>"default" / "all" / "agent" / 自定义</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">5.4</span>Train 组</h2>
+
+<table>
+  <thead><tr><th>字段</th><th>建议</th></tr></thead>
+  <tbody>
+    <tr><td><code>--num_train_epochs</code></td><td>1-3</td></tr>
+    <tr><td><code>--per_device_train_batch_size</code></td><td>视显存</td></tr>
+    <tr><td><code>--gradient_accumulation_steps</code></td><td>有效 batch / GPU 数 / per_device 计算</td></tr>
+    <tr><td><code>--learning_rate</code></td><td>1e-4（LoRA）/ 2e-5（full）</td></tr>
+    <tr><td><code>--warmup_ratio</code></td><td>0.03</td></tr>
+    <tr><td><code>--lr_scheduler_type</code></td><td>cosine</td></tr>
+    <tr><td><code>--gradient_checkpointing</code></td><td>显存紧时 true</td></tr>
+    <tr><td><code>--deepspeed</code></td><td>default-zero2 / zero3</td></tr>
+    <tr><td><code>--save_steps</code></td><td>200</td></tr>
+    <tr><td><code>--save_total_limit</code></td><td>2-3 避免占盘</td></tr>
+    <tr><td><code>--logging_steps</code></td><td>10</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">5.5</span>Tuner 组</h2>
+
+<table>
+  <thead><tr><th>字段</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>--train_type</code></td><td>full / lora / dora / longlora / galore / lisa / liger / boft</td></tr>
+    <tr><td><code>--lora_rank</code></td><td>8-64</td></tr>
+    <tr><td><code>--lora_alpha</code></td><td>常 = 2× rank</td></tr>
+    <tr><td><code>--target_modules</code></td><td>"all-linear" 起步</td></tr>
+    <tr><td><code>--lora_dropout</code></td><td>0.05</td></tr>
+    <tr><td><code>--use_dora</code></td><td>true 开 DoRA</td></tr>
+    <tr><td><code>--use_rslora</code></td><td>true 开 rsLoRA</td></tr>
+    <tr><td><code>--init_lora_weights</code></td><td>true / pissa / loftq / olora</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">5.6</span>Quant 组</h2>
+
+<table>
+  <thead><tr><th>字段</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>--quant_method</code></td><td>bnb / hqq / eetq / awq / gptq</td></tr>
+    <tr><td><code>--quant_bits</code></td><td>4 / 8</td></tr>
+    <tr><td><code>--bnb_4bit_compute_dtype</code></td><td>bfloat16</td></tr>
+    <tr><td><code>--bnb_4bit_quant_type</code></td><td>nf4</td></tr>
+    <tr><td><code>--bnb_4bit_use_double_quant</code></td><td>true</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">5.7</span>Megatron 组</h2>
+
+<table>
+  <thead><tr><th>字段</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>--megatron</code></td><td>切到 Megatron 后端（详见 ch09）</td></tr>
+    <tr><td><code>--tensor_model_parallel_size</code></td><td>TP</td></tr>
+    <tr><td><code>--pipeline_model_parallel_size</code></td><td>PP</td></tr>
+    <tr><td><code>--sequence_parallel</code></td><td>SP（配合 TP）</td></tr>
+    <tr><td><code>--fp8</code></td><td>开 FP8（H100/H200）</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">5.8</span>Infer 组（推理）</h2>
+
+<table>
+  <thead><tr><th>字段</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td><code>--adapters</code></td><td>LoRA adapter 路径</td></tr>
+    <tr><td><code>--merge_lora</code></td><td>true 合并 LoRA 再推理</td></tr>
+    <tr><td><code>--infer_backend</code></td><td>pt / vllm / lmdeploy</td></tr>
+    <tr><td><code>--stream</code></td><td>流式输出</td></tr>
+    <tr><td><code>--max_new_tokens</code></td><td>256</td></tr>
+    <tr><td><code>--temperature / top_p</code></td><td>采样</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">5.9</span>Arguments 真实继承图</h2>
+
+<p>v4 之后所有 dataclass 在 <code>swift/arguments/</code> 下。继承关系比看起来复杂：</p>
+
+<pre><code>SftArguments               # swift/arguments/sft_args.py:217
+    └─ inherits:
+        ├─ TrainingArguments      # trainers/arguments.py
+        │     └─ TrainArgumentsMixin + Seq2SeqTrainingArguments  # 继承 HF
+        ├─ TunerArguments         # arguments/tuner_args.py
+        └─ BaseArguments          # arguments/base_args/
+
+RLHFArguments              # swift/arguments/rlhf_args.py:170
+    └─ = TeacherModelArguments + GRPOArguments + PPOArguments
+       + RewardModelArguments + SftArguments
+</code></pre>
+
+<p>含义：</p>
+
+<ul>
+  <li><code>SftArguments</code> ≈ "训练参数 + tuner 参数 + 模型/数据 base 参数" 的总和；</li>
+  <li><code>RLHFArguments</code> = SftArguments + 4 组 RLHF 特化 args（teacher / grpo / ppo / reward），<strong>一份 dataclass 装下所有 RLHF 算法的参数</strong>；</li>
+  <li>"<code>--rlhf_type</code>"字段决定走哪个 trainer，其余 args 共享 namespace。</li>
+</ul>
+
+<h2 class="section"><span class="secnum">5.10</span><code>TrainArgumentsMixin</code> 关键字段</h2>
+
+<p><code>trainers/arguments.py:17–80</code> 的 <code>TrainArgumentsMixin</code> 提供 swift 在 HF Trainer 之外加的字段。最常用：</p>
+
+<table>
+  <thead><tr><th style="width:240px">字段</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>tuner_backend</code></td>             <td>"peft" / "unsloth"，决定 LoRA 实现走哪个库</td></tr>
+    <tr><td><code>vit_gradient_checkpointing</code></td><td>VLM 时单独控制 vision tower 的 grad ckpt</td></tr>
+    <tr><td><code>router_aux_loss_coef</code></td>      <td>MoE 路由辅助 loss 权重</td></tr>
+    <tr><td><code>optimizer</code></td>                  <td>插件名（<code>optimizers_map</code> 自动 lookup），<strong>优先级高于 HF 的 optim 字段</strong></td></tr>
+    <tr><td><code>loss_type</code></td>                  <td>"ce" / "dft" / "nll" 等，走 <code>swift/loss/loss_map.py</code></td></tr>
+    <tr><td><code>metric</code></td>                     <td>评测插件名</td></tr>
+    <tr><td><code>acc_strategy</code></td>              <td>"token" / "seq" 选择 accuracy 计算粒度</td></tr>
+    <tr><td><code>ds3_gather_for_generation</code></td>  <td>DeepSpeed ZeRO-3 时 generation 前是否 all-gather</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">5.11</span>RLHFArguments 9 个 <code>rlhf_type</code> + 多 loss</h2>
+
+<p><code>rlhf_args.py:169–250</code> 的关键字段：</p>
+
+<table>
+  <thead><tr><th style="width:200px">字段</th><th>取值 / 含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>rlhf_type</code></td>                <td><code>dpo / orpo / simpo / kto / cpo / rm / ppo / grpo / gkd</code> 九选一</td></tr>
+    <tr><td><code>beta</code></td>                      <td>KL 强度，<strong>每种算法有不同默认值</strong>（DPO 0.1，GRPO 0.001 等）</td></tr>
+    <tr><td><code>loss_type</code></td>                 <td>同一算法内的 loss 变种（如 DPO 下走 ipo / sigmoid / hinge）</td></tr>
+    <tr><td><code>loss_weights</code></td>              <td>多损失加权（MPO 模式）</td></tr>
+    <tr><td><code>reward_funcs / reward_weights</code></td><td>GRPO 时多 reward function 列表 + 权重</td></tr>
+    <tr><td><code>max_completion_length</code></td>      <td>GRPO / PPO 生成长度上限</td></tr>
+    <tr><td><code>teacher_model_server</code></td>       <td>GKD 时教师模型走 API 而不是本地加载</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">5.12</span>YAML / CLI 合并优先级</h2>
+
+<p><code>swift/cli/main.py:38–71</code>：</p>
+
+<ol>
+  <li>先解析第一个位置参数（如果是 <code>.yaml/.json</code> 就 load）；</li>
+  <li>YAML 里支持 <code>env</code> 段，自动 export 到环境变量（line 53–59）；</li>
+  <li>YAML 字段 → CLI args（line 61–70）；</li>
+  <li>剩下的命令行 args 再 override YAML。</li>
+</ol>
+
+<p>所以 <code>swift sft my.yaml --learning_rate 5e-5</code> 一定能让 CLI 学习率覆盖 YAML 的。</p>
+
+<h2 class="section"><span class="secnum">5.13</span>这章你需要带走的</h2>
+<ul>
+  <li>参数 200+ 但分 <strong>8 组</strong>：Model / Data / Quant / Tuner / Train / RLHF / Megatron / Infer；</li>
+  <li>每组对应一个 args 文件，看 args.json 比看 --help 更全；</li>
+  <li>常用 12 个字段足以覆盖 90% 场景；</li>
+  <li>不确定时跑一次后看 <code>./output/v0-xxx/args.json</code> 把默认值都列出来。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch04.html"><div class="direction">← 上一章</div><div class="title">ModelType / Template / Dataset</div></a>
+  <a class="next" href="ch06.html"><div class="direction">下一章 →</div><div class="title">训练算法</div></a>
+</div>
+</main></div></body></html>

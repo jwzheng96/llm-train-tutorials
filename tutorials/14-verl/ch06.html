@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 6 章 · 训练后端 FSDP / Megatron · verl</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script>window.MathJax={tex:{inlineMath:[['$','$'],['\\(','\\)']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">verl</div>
+  <div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+
+  <div class="part">
+    <div class="part-label">本书章节</div>
+    <ol class="chapters">
+      <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+      <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+      <li><a data-num="03" href="ch03.html">快速上手：单机 GRPO 例子</a></li>
+      <li><a data-num="04" href="ch04.html">核心概念：Controller / WorkerGro…</a></li>
+      <li><a data-num="05" href="ch05.html">HybridFlow 架构详解</a></li>
+      <li class="current"><a data-num="06" href="ch06.html">训练后端：FSDP / Megatron 两条路</a></li>
+      <li><a data-num="07" href="ch07.html">采样后端：vLLM / SGLang / Tensor…</a></li>
+      <li><a data-num="08" href="ch08.html">配置系统：Hydra YAML</a></li>
+      <li><a data-num="09" href="ch09.html">算法：PPO / GRPO / DAPO 及变体</a></li>
+      <li><a data-num="10" href="ch10.html">自定义算法与 reward</a></li>
+      <li><a data-num="11" href="ch11.html">常见错误与性能调优</a></li>
+      <li><a data-num="12" href="ch12.html">案例：长思考链 GRPO（R1 风格）</a></li>
+      <li><a data-num="13" href="ch13.html">源码导读：调用栈与文件地图</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<div class="breadcrumb">
+  <a href="../../index.html">总目录</a>
+  <span class="sep">›</span>
+  <a href="index.html">verl</a>
+  <span class="sep">›</span>
+  第 6 章
+</div>
+
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 06</div>
+  <h1>训练后端：FSDP / Megatron 两条路</h1>
+  <div class="meta"><span>📌 源码引用基于 verl/workers/engine/ 、 verl/trainer/config/actor/ · commit 9c38b8bb1876 。</span></div>
+</div>
+
+<h2>6.1 verl 给你两条训练后端</h2>
+
+<p>verl 通过 <code>actor_rollout_ref.actor.strategy</code>（或顶层 <code>model_engine</code>）选择训练后端：</p>
+
+<table>
+  <thead><tr><th style="width:140px">后端</th><th>对应 Hydra 配置</th><th>主战场</th></tr></thead>
+  <tbody>
+    <tr><td><strong>FSDP</strong></td>      <td><code>actor: fsdp_actor</code></td>      <td>≤ 70B 模型，灵活快速</td></tr>
+    <tr><td><strong>FSDP2</strong></td>      <td><code>actor: fsdp2_actor</code></td>    <td>PyTorch 2.x 原生新版</td></tr>
+    <tr><td><strong>Megatron-Core</strong></td><td><code>actor: megatron_actor</code></td><td>千亿级模型 + TP/PP</td></tr>
+    <tr><td><strong>TorchTitan</strong></td>  <td><code>actor: torchtitan_actor</code></td><td>实验性</td></tr>
+    <tr><td><strong>VeOmni</strong></td>      <td><code>actor: veomni_actor</code></td>   <td>多模态 / 大型 MoE</td></tr>
+  </tbody>
+</table>
+
+<p>在启动脚本里通过 <code>model_engine</code> 一次切换：</p>
+
+<pre><code>python -m verl.trainer.main_ppo \
+  model_engine=fsdp \
+  ... 其他 override</code></pre>
+
+<p>等价于 <code>actor / critic / ref</code> 全部用 FSDP。</p>
+
+<h2>6.2 FSDP 路径</h2>
+
+<h3>什么时候用</h3>
+
+<ul>
+  <li>模型 ≤ 70B；</li>
+  <li>不熟 Megatron，希望"装好 PyTorch 就能跑"；</li>
+  <li>常规科研 / 业务训练；</li>
+  <li>多模态、新模型架构（FSDP 不需要为模型重写代码）。</li>
+</ul>
+
+<h3>关键配置（<code>fsdp_actor.yaml</code>）</h3>
+
+<table>
+  <thead><tr><th style="width:280px">字段</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>actor.fsdp_config.fsdp_size</code></td>         <td>FSDP shard 数量，通常 = DP world size</td></tr>
+    <tr><td><code>actor.fsdp_config.param_offload</code></td>     <td>参数卸载到 CPU</td></tr>
+    <tr><td><code>actor.fsdp_config.optimizer_offload</code></td> <td>优化器卸载到 CPU</td></tr>
+    <tr><td><code>actor.fsdp_config.wrap_policy</code></td>       <td>FSDP 包模块的策略：transformer_auto_wrap_policy 等</td></tr>
+    <tr><td><code>actor.fsdp_config.forward_prefetch</code></td>  <td>前向 prefetch</td></tr>
+    <tr><td><code>actor.fsdp_config.backward_prefetch</code></td> <td>反向 prefetch</td></tr>
+    <tr><td><code>actor.fsdp_config.mixed_precision</code></td>   <td>bf16 / fp16</td></tr>
+    <tr><td><code>actor.use_torch_compile</code></td>              <td>是否包 torch.compile</td></tr>
+    <tr><td><code>actor.use_remove_padding</code></td>             <td>变长序列去 padding，省算力</td></tr>
+    <tr><td><code>actor.enable_gradient_checkpointing</code></td>  <td>激活重算</td></tr>
+  </tbody>
+</table>
+
+<h3>FSDP vs FSDP2</h3>
+
+<table>
+  <thead><tr><th>差别</th><th>FSDP1</th><th>FSDP2</th></tr></thead>
+  <tbody>
+    <tr><td>PyTorch 版本</td>          <td>≥ 1.11</td>         <td>≥ 2.4</td></tr>
+    <tr><td>API 风格</td>              <td>module wrapper</td> <td>tensor 级（DTensor）</td></tr>
+    <tr><td>显存碎片</td>              <td>偶有问题</td>        <td>更小</td></tr>
+    <tr><td>对自定义模型友好度</td>      <td>中等</td>           <td>更好</td></tr>
+    <tr><td>verl 支持</td>             <td>稳定</td>           <td>推荐用</td></tr>
+  </tbody>
+</table>
+
+<h2>6.3 Megatron 路径</h2>
+
+<h3>什么时候用</h3>
+
+<ul>
+  <li>模型 ≥ 30B（特别 MoE）；</li>
+  <li>需要 TP × PP × DP × EP × CP 多维并行；</li>
+  <li>已经有 Megatron 经验，能容忍 NVIDIA-only 的约束；</li>
+  <li>训 DeepSeek-V3 / Qwen3-235B-A22B / 千亿 MoE 这种"非 Megatron 训不动"的模型。</li>
+</ul>
+
+<h3>关键配置（<code>megatron_actor.yaml</code>）</h3>
+
+<table>
+  <thead><tr><th style="width:300px">字段</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>actor.megatron.tensor_model_parallel_size</code></td>      <td>TP 度</td></tr>
+    <tr><td><code>actor.megatron.pipeline_model_parallel_size</code></td>    <td>PP 度</td></tr>
+    <tr><td><code>actor.megatron.virtual_pipeline_model_parallel_size</code></td><td>interleaved PP</td></tr>
+    <tr><td><code>actor.megatron.expert_model_parallel_size</code></td>      <td>EP 度（MoE 专用）</td></tr>
+    <tr><td><code>actor.megatron.context_parallel_size</code></td>           <td>CP 度（长上下文）</td></tr>
+    <tr><td><code>actor.megatron.sequence_parallel</code></td>               <td>是否开 SP</td></tr>
+    <tr><td><code>actor.megatron.use_distributed_optimizer</code></td>       <td>类似 ZeRO-1，把优化器切到 DP</td></tr>
+    <tr><td><code>actor.megatron.use_mcore_models</code></td>                 <td>用 Megatron-Core 新版模型实现</td></tr>
+  </tbody>
+</table>
+
+<h3>Megatron-Bridge：HF 模型 ↔ Megatron 互转</h3>
+
+<p>Megatron 路径有个挑战：<strong>HF 模型权重不能直接 load 进 Megatron</strong>，要转格式。verl 推荐用 NVIDIA 出的 <a href="https://github.com/NVIDIA-NeMo/Megatron-Bridge">Megatron-Bridge</a>：</p>
+
+<pre><code># 训练前一次性把 HF checkpoint 转 Megatron 格式
+python -m megatron_bridge.tools.convert_hf_to_megatron \
+  --hf_model Qwen/Qwen3-30B-A3B \
+  --output ckpt/qwen3_30b_a3b_mcore \
+  --tp 4 --pp 2 --ep 8
+
+# 训完用反向工具转回 HF
+python -m megatron_bridge.tools.convert_megatron_to_hf \
+  ...</code></pre>
+
+<h2>6.4 怎么选：FSDP 还是 Megatron</h2>
+
+<table>
+  <thead><tr><th style="width:200px">指标</th><th>FSDP</th><th>Megatron</th></tr></thead>
+  <tbody>
+    <tr><td>上手难度</td>         <td>简单</td>                          <td>陡峭</td></tr>
+    <tr><td>显存效率</td>         <td>中</td>                            <td>高（TP+PP 精细切）</td></tr>
+    <tr><td>训练吞吐（70B 内）</td><td>很好</td>                          <td>相当或略低</td></tr>
+    <tr><td>训练吞吐（≥ 100B）</td><td>受限</td>                          <td>明显领先</td></tr>
+    <tr><td>支持模型范围</td>     <td>广（任何 HF 模型）</td>             <td>需要适配模型层</td></tr>
+    <tr><td>多模态</td>           <td>原生支持</td>                       <td>需要额外适配</td></tr>
+    <tr><td>MoE 训练</td>         <td>支持但低效</td>                     <td>专家并行加持，吞吐高</td></tr>
+    <tr><td>checkpoint 互转</td>   <td>原生 HF 格式</td>                   <td>要走 Megatron-Bridge</td></tr>
+  </tbody>
+</table>
+
+<p><strong>经验法则</strong>：</p>
+<ul>
+  <li>4B / 7B / 14B / 32B GRPO：FSDP 一定够；</li>
+  <li>70B 稠密 GRPO：FSDP 也能跑，但 ZeRO-3 风格通信开销大，可考虑 Megatron + TP=2/4；</li>
+  <li>MoE（Mixtral 8x22B / Qwen3-235B / DeepSeek-V3）：必须 Megatron + EP。</li>
+</ul>
+
+<h2>6.5 hybrid: FSDP actor + Megatron critic？</h2>
+
+<p>verl 允许 actor / critic / ref 走不同后端。但常见做法是<strong>统一</strong>——除非有强需求，不建议 mix。配置举例：</p>
+
+<pre><code>actor_rollout_ref.actor.strategy=fsdp2
+critic.strategy=megatron       # 不推荐这样混，除非你知道在干什么</code></pre>
+
+<h2>6.6 模型并行尺寸推荐表（Megatron 路径）</h2>
+
+<table>
+  <thead><tr><th>模型</th><th>TP</th><th>PP</th><th>EP</th><th>DP</th><th>总 GPU</th></tr></thead>
+  <tbody>
+    <tr><td>Qwen3-7B</td>             <td>2</td>  <td>1</td>   <td>1</td>   <td>4</td>   <td>8</td></tr>
+    <tr><td>Qwen2.5-32B</td>          <td>4</td>  <td>2</td>   <td>1</td>   <td>2</td>   <td>16</td></tr>
+    <tr><td>Qwen3-30B-A3B (MoE)</td>  <td>2</td>  <td>1</td>   <td>4</td>   <td>1</td>   <td>8</td></tr>
+    <tr><td>Qwen3-235B-A22B (MoE)</td><td>4</td>  <td>4</td>   <td>8</td>   <td>1</td>   <td>128</td></tr>
+    <tr><td>DeepSeek-V3 671B</td>    <td>4</td>  <td>8</td>   <td>16</td>  <td>1</td>   <td>512</td></tr>
+  </tbody>
+</table>
+
+<p>关系仍然是：</p>
+<p>$$W = \mathrm{TP} \times \mathrm{PP} \times \mathrm{DP} \times (\mathrm{EP}/\mathrm{TP\text{ for MoE}})$$</p>
+
+<h2>6.7 训练后端调优清单</h2>
+
+<table>
+  <thead><tr><th>问题</th><th>FSDP 解</th><th>Megatron 解</th></tr></thead>
+  <tbody>
+    <tr><td>OOM</td>                 <td>开 <code>param_offload + optimizer_offload</code></td><td>调大 TP / PP；开 SP</td></tr>
+    <tr><td>throughput 低</td>        <td>开 <code>use_remove_padding</code>，开 <code>torch.compile</code></td><td>升 <code>virtual_pipeline_model_parallel_size</code></td></tr>
+    <tr><td>反向慢</td>               <td><code>backward_prefetch</code> = <code>backward_pre</code></td><td>开 <code>distribute_saved_activations</code></td></tr>
+    <tr><td>长上下文</td>             <td>FSDP + flash-attn</td>                                  <td>开 CP（context parallel）</td></tr>
+    <tr><td>多模态</td>               <td>用 FSDP；vision tower 不切</td>                          <td>需要 Megatron 多模态分支</td></tr>
+  </tbody>
+</table>
+
+<h2>6.8 <code>EngineRegistry</code>：两级 dispatch</h2>
+
+<p>讲了这么多后端，verl 怎么从一个 <code>strategy: fsdp</code> 字段最终拿到正确的实现类？看 <code>verl/workers/engine/base.py:267</code> 的 <code>EngineRegistry</code>：</p>
+
+<pre><code>class EngineRegistry:
+    _registry: Dict[str, Dict[str, Dict[str, Type[BaseEngine]]]] = {}
+    #              model_type    backend     device → class
+
+    @classmethod
+    def register(cls, model_type, backend, device):
+        def decorator(engine_cls):
+            cls._registry[model_type][backend][device] = engine_cls
+            return engine_cls
+        return decorator
+
+    @classmethod
+    def new(cls, model_type, backend, ...):
+        return cls._registry[model_type][backend][device](...)</code></pre>
+
+<p>三个维度：</p>
+
+<table>
+  <thead><tr><th style="width:160px">维度</th><th>取值</th><th>来源</th></tr></thead>
+  <tbody>
+    <tr><td><code>model_type</code></td>     <td><code>"transformer"</code> / <code>"value_head"</code> / <code>"lm_head"</code></td><td>worker 构造时根据角色决定（actor → lm_head, critic → value_head）</td></tr>
+    <tr><td><code>backend</code></td>         <td><code>"fsdp"</code> / <code>"megatron"</code> / <code>"torchtitan"</code> / <code>"veomni"</code> / <code>"mindspeed"</code> / <code>"automodel"</code></td><td>YAML <code>strategy:</code> 字段</td></tr>
+    <tr><td><code>device</code></td>          <td><code>"cuda"</code> / <code>"npu"</code> / <code>"rocm"</code></td><td><code>auto_set_device(config)</code> 在 main_ppo.py:46 自动判定</td></tr>
+  </tbody>
+</table>
+
+<p>真实注册表（来自 <code>workers/engine/__init__.py:14–65</code>）：</p>
+
+<table>
+  <thead><tr><th style="width:300px">类</th><th>典型用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>FSDPEngine</code></td>                  <td>纯 backbone（ref policy 用）</td></tr>
+    <tr><td><code>FSDPEngineWithLMHead</code></td>         <td>带 LM head（actor / rollout）</td></tr>
+    <tr><td><code>MegatronEngine</code></td>               <td>backbone</td></tr>
+    <tr><td><code>MegatronEngineWithLMHead</code></td>     <td>带 LM head</td></tr>
+    <tr><td><code>MegatronEngineWithValueHead</code></td>  <td>带 value head（critic）</td></tr>
+    <tr><td><code>TorchTitanEngine</code></td>             <td>PyTorch 官方 titan 路径（实验性）</td></tr>
+    <tr><td><code>VeOmniEngine</code></td>                 <td>VeRL-Omni 多模态后端</td></tr>
+    <tr><td><code>AutomodelEngine</code></td>              <td>HF AutoModelForCausalLM 直跑（vexact / 调试）</td></tr>
+    <tr><td><code>MindspeedEngine</code></td>              <td>华为昇腾</td></tr>
+  </tbody>
+</table>
+
+<h2>6.9 <code>EngineConfig</code> 字段全景</h2>
+
+<p>每种 backend 的 YAML 都继承自共通的 <code>EngineConfig</code>（<code>workers/config/engine.py:77</code>）。下面这些字段不分后端都有，是<strong>调试时第一档要查的</strong>：</p>
+
+<table>
+  <thead><tr><th style="width:280px">字段</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>strategy</code></td>                            <td>选 backend（fsdp / megatron / ...）</td></tr>
+    <tr><td><code>use_dynamic_bsz</code></td>                     <td>按 token 预算自动调 micro batch size（变长序列必开）</td></tr>
+    <tr><td><code>max_token_len_per_gpu</code></td>               <td>训练时单卡 token 预算（一般 8192 / 16384）</td></tr>
+    <tr><td><code>micro_batch_size_per_gpu</code></td>            <td>dynamic_bsz=False 时的固定 micro</td></tr>
+    <tr><td><code>infer_max_token_len_per_gpu</code></td>         <td>推理（log_prob / ref）时的 token 预算</td></tr>
+    <tr><td><code>infer_micro_batch_size_per_gpu</code></td>      <td>同上 micro batch</td></tr>
+    <tr><td><code>param_offload</code></td>                       <td>参数 offload 到 CPU（hybrid engine sleep level=2 时配合）</td></tr>
+    <tr><td><code>optimizer_offload</code></td>                   <td>优化器 offload</td></tr>
+    <tr><td><code>grad_offload</code></td>                        <td>梯度 offload</td></tr>
+    <tr><td><code>forward_only</code></td>                        <td>ref / reward model 设 True，不建 optimizer，省一半显存</td></tr>
+    <tr><td><code>router_replay</code></td>                       <td>MoE 路由确定性，下节展开</td></tr>
+  </tbody>
+</table>
+
+<h2>6.10 MoE 的 Router Replay：R2 / R3</h2>
+
+<p>MoE 模型的训练和 rollout 之间有一个特别讨厌的不一致来源——<strong>router 输出</strong>。同一个 token 在训练侧路由到 expert A、rollout 侧路由到 expert B，importance ratio 就完全失真。verl 在 <code>workers/config/engine.py</code> 提供了 <code>EngineRouterReplayConfig</code> 字段管这个：</p>
+
+<table>
+  <thead><tr><th style="width:160px">mode</th><th>做什么</th><th>代价</th></tr></thead>
+  <tbody>
+    <tr><td><code>"disabled"</code></td>     <td>不管，训练和 rollout 各路由各的</td><td>importance ratio 噪声大</td></tr>
+    <tr><td><code>"R2"</code></td>           <td>训练侧 replay rollout 的 router decision；training routing 强制和 rollout 对齐</td><td>训练侧不能学到新的路由策略</td></tr>
+    <tr><td><code>"R3"</code></td>           <td>双向 replay：rollout 也用 training 的最新 router</td><td>需要每步同步 router 权重；带通信开销</td></tr>
+  </tbody>
+</table>
+
+<p>实战经验：</p>
+
+<ul>
+  <li>纯 PPO 训练：R2 足够，吞吐损失小；</li>
+  <li>训练 / rollout 频繁切的 long CoT：R3 更稳；</li>
+  <li>DeepSeek-V3 671B / Qwen3-235B 这类 MoE，README 推荐默认 R2。</li>
+</ul>
+
+<h2>6.11 训练 → rollout 之间的 weight extraction</h2>
+
+<p>这是连接本章和 ch07 的核心点。每个 engine 必须实现 <code>get_per_tensor_param()</code>（<code>engine/base.py:150</code>）：</p>
+
+<table>
+  <thead><tr><th style="width:200px">后端</th><th>实现做的事</th></tr></thead>
+  <tbody>
+    <tr><td><strong>FSDP / FSDP2</strong></td>     <td>对每个 sharded param 调 <code>summon_full_params()</code> 临时 all-gather；按 layer 分组 yield，yield 完立刻释放</td></tr>
+    <tr><td><strong>Megatron</strong></td>          <td>每个 PP stage 持有自己 layer 的权重；先 PP broadcast 全 stage 数据，再按 TP / DP 维度选择性发给 rollout</td></tr>
+    <tr><td><strong>TorchTitan</strong></td>        <td>类似 FSDP2 的 DTensor 路径</td></tr>
+    <tr><td><strong>Automodel (vexact)</strong></td><td>HF 模型直接 <code>state_dict()</code>，对每个 tensor yield；最简单也最慢</td></tr>
+  </tbody>
+</table>
+
+<p>对 LoRA 情形，<code>peft_merge=True</code> 时会先 merge adapter 到 base 再 yield；<code>peft_merge=False</code> 时分两条路 yield，base 一次性同步后只增量推 adapter（<code>base_sync_done</code> flag 控制）。这就是 LoRA RL 训练能比 full-finetune 快得多的关键——base 权重只需要在 step 0 同步一次。</p>
+
+<h2>6.12 切换后端的 YAML 长什么样</h2>
+
+<table>
+  <thead><tr><th style="width:200px">backend</th><th>关键 YAML 片段</th></tr></thead>
+  <tbody>
+    <tr><td>FSDP（默认）</td>      <td><code>actor_rollout_ref.actor.strategy: fsdp</code><br><code>fsdp_config: { wrap_policy: ..., param_offload: false }</code></td></tr>
+    <tr><td>FSDP2</td>             <td>同上但 <code>strategy: fsdp2</code>，自动用 PyTorch 2.x 的 DTensor 路径</td></tr>
+    <tr><td>Megatron</td>          <td><code>strategy: megatron</code><br><code>megatron: { tensor_model_parallel_size: 4, pipeline_model_parallel_size: 2, virtual_pp_size: 2 }</code></td></tr>
+    <tr><td>TorchTitan</td>        <td><code>strategy: torchtitan</code>（实验性，关注 examples/grpo_trainer/run_*_torchtitan.sh）</td></tr>
+    <tr><td>VeOmni</td>            <td><code>strategy: veomni</code>，配合 verl-omni 子项目</td></tr>
+    <tr><td>Mindspeed (NPU)</td>   <td><code>strategy: mindspeed</code>，硬件昇腾 NPU</td></tr>
+    <tr><td>Automodel (vexact)</td><td><code>strategy: automodel</code>，HF 直跑，调试用</td></tr>
+  </tbody>
+</table>
+
+<p>换 backend <strong>不需要改算法代码</strong>，YAML 一行字段就够。这是 verl 把 engine 抽象做对的回报。</p>
+
+<h2>6.13 这章你需要带走什么</h2>
+
+<ul>
+  <li>知道 verl 训练后端有 FSDP / FSDP2 / Megatron / TorchTitan / VeOmni 五条；</li>
+  <li>清楚 FSDP 和 Megatron 的适用边界；</li>
+  <li>MoE 几乎必须走 Megatron；</li>
+  <li>知道 <code>actor.fsdp_config.*</code> 和 <code>actor.megatron.*</code> 两套字段在哪里查；</li>
+  <li>切换后端只是一个 <code>model_engine=...</code>。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch05.html">
+    <div class="direction">← 上一章</div>
+    <div class="title">HybridFlow 架构详解</div>
+  </a>
+  <a class="next" href="ch07.html">
+    <div class="direction">下一章 →</div>
+    <div class="title">采样后端：vLLM / SGLang / TensorRT-LLM</div>
+  </a>
+</div>
+</main>
+</div>
+</body>
+</html>

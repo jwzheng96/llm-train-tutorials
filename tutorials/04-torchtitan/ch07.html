@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第 7 章 · 配置：toml + Arg · TorchTitan</title>
+<link rel="stylesheet" href="../../assets/style.css">
+</head><body>
+<div class="layout">
+<nav class="sidebar">
+  <div class="book-title">TorchTitan</div><div class="book-sub">中文 Tutorial 入门书</div>
+  <a class="home-link" href="../../index.html">📖 总目录</a>
+  <div class="part"><div class="part-label">本书章节</div><ol class="chapters">
+    <li><a data-num="01" href="ch01.html">项目背景与定位</a></li>
+    <li><a data-num="02" href="ch02.html">安装与依赖</a></li>
+    <li><a data-num="03" href="ch03.html">快速上手 Llama-3 8B</a></li>
+    <li><a data-num="04" href="ch04.html">DTensor / DeviceMesh / ParallelStyle</a></li>
+    <li><a data-num="05" href="ch05.html">FSDP2 vs FSDP1</a></li>
+    <li><a data-num="06" href="ch06.html">TP/PP 原生实现</a></li>
+    <li class="current"><a data-num="07" href="ch07.html">配置：toml + ArgumentParser</a></li>
+    <li><a data-num="08" href="ch08.html">train.py 拆解</a></li>
+    <li><a data-num="09" href="ch09.html">性能优化</a></li>
+    <li><a data-num="10" href="ch10.html">Checkpoint dcp/HF</a></li>
+    <li><a data-num="11" href="ch11.html">调试与常见错误</a></li>
+    <li><a data-num="12" href="ch12.html">自定义架构</a></li>
+    <li><a data-num="13" href="ch13.html">源码导读 + 路线图</a></li>
+  </ol></div>
+</nav>
+<main>
+<div class="breadcrumb"><a href="../../index.html">总目录</a><span class="sep">›</span><a href="index.html">TorchTitan</a><span class="sep">›</span>第 7 章</div>
+<div class="chapter-head">
+  <div class="chapter-num">Chapter 07</div>
+  <h1>配置：toml + ArgumentParser</h1>
+  <div class="meta"><span>📌 commit <code>af33f76</code></span><span>读 train_configs/llama3_8b.toml 各段</span></div>
+</div>
+
+<p class="lead">TorchTitan 配置 = toml 默认 + argparse 覆盖。本章把所有 toml section 列清楚。</p>
+
+<h2 class="section"><span class="secnum">7.1</span>toml 全部 section</h2>
+
+<table>
+  <thead><tr><th>section</th><th>典型字段</th></tr></thead>
+  <tbody>
+    <tr><td><code>[job]</code></td><td>dump_folder / description</td></tr>
+    <tr><td><code>[profiling]</code></td><td>enable_profiling / profile_freq</td></tr>
+    <tr><td><code>[metrics]</code></td><td>enable_tensorboard / log_freq</td></tr>
+    <tr><td><code>[model]</code></td><td>name / flavor / norm_type / tokenizer_path</td></tr>
+    <tr><td><code>[optimizer]</code></td><td>name / lr / fused</td></tr>
+    <tr><td><code>[lr_scheduler]</code></td><td>warmup_steps / decay_type</td></tr>
+    <tr><td><code>[training]</code></td><td>batch_size / seq_len / steps / dataset / dp_*/tp_*</td></tr>
+    <tr><td><code>[parallelism]</code></td><td>新版集中放并行字段（替代部分 training）</td></tr>
+    <tr><td><code>[experimental]</code></td><td>pp / cp / async_tp 等实验特性</td></tr>
+    <tr><td><code>[checkpoint]</code></td><td>enable / folder / interval / async_mode</td></tr>
+    <tr><td><code>[float8]</code></td><td>enable / recipe_name / filter_fqns</td></tr>
+    <tr><td><code>[activation_checkpoint]</code></td><td>mode / selective_ac_option</td></tr>
+    <tr><td><code>[compile]</code></td><td>enable / model_backend</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">7.2</span>关键字段速查</h2>
+
+<h3>model</h3>
+<pre><code>[model]
+name = "llama3"                  # 模型族
+flavor = "8B"                    # 8B / 70B / 405B 任一 flavor
+norm_type = "rmsnorm"
+tokenizer_path = "./tokenizer/tokenizer.model"</code></pre>
+
+<h3>training</h3>
+<pre><code>[training]
+batch_size = 1                   # 单 GPU 微批
+seq_len = 8192
+steps = 1000
+dataset = "c4"
+data_parallel_replicate_degree = 1   # HSDP 外层
+data_parallel_shard_degree = -1       # -1 = 自动算
+tensor_parallel_degree = 1
+context_parallel_degree = 1
+enable_loss_parallel = false
+warmup_steps = 200
+max_norm = 1.0
+compile = false</code></pre>
+
+<h3>experimental（含 PP / async TP）</h3>
+<pre><code>[experimental]
+pipeline_parallel_degree = 1
+pipeline_parallel_schedule = "1F1B"
+pipeline_parallel_microbatches = 8
+enable_async_tensor_parallel = false</code></pre>
+
+<h3>activation_checkpoint</h3>
+<pre><code>[activation_checkpoint]
+mode = "selective"               # none / selective / full
+selective_ac_option = "op"       # op / 2  数字 = 每 N 层选一层</code></pre>
+
+<h3>checkpoint</h3>
+<pre><code>[checkpoint]
+enable_checkpoint = true
+folder = "checkpoint"
+interval = 500
+async_mode = "async"             # disabled / async / async_with_pinned_mem
+keep_latest_k = 3
+model_weights_only = false       # true = 只存 model（推理用）</code></pre>
+
+<h3>float8</h3>
+<pre><code>[float8]
+enable_float8_linear = false
+recipe_name = ""                  # rowwise / tensorwise / mxfp8</code></pre>
+
+<h2 class="section"><span class="secnum">7.3</span>命令行 override</h2>
+
+<p>每个字段都能命令行覆盖：</p>
+
+<pre><code>torchrun ... torchtitan/train.py \
+    --job.config_file ./train_configs/llama3_8b.toml \
+    --training.steps 100 \
+    --training.batch_size 2 \
+    --training.tensor_parallel_degree 4 \
+    --experimental.pipeline_parallel_degree 2 \
+    --float8.enable_float8_linear true \
+    --compile.enable true</code></pre>
+
+<h2 class="section"><span class="secnum">7.4</span>添加新字段</h2>
+
+<p>看 <code>torchtitan/config_manager.py</code>，所有字段都用 argparse 注册。要加字段就在对应 group 内 add_argument。</p>
+
+<pre><code># 假设要加 --training.my_new_field
+parser.add_argument(
+    "--training.my_new_field",
+    type=int,
+    default=42,
+    help="...",
+)</code></pre>
+
+<p>之后 toml 里加 <code>my_new_field = 100</code> 也会被读到。</p>
+
+<h2 class="section"><span class="secnum">7.5</span>跟 YAML 对比</h2>
+
+<table>
+  <thead><tr><th></th><th>toml（TorchTitan）</th><th>YAML（Axolotl / NeMo 1.x）</th></tr></thead>
+  <tbody>
+    <tr><td>嵌套</td><td>section 风格</td><td>层级缩进</td></tr>
+    <tr><td>类型</td><td>显式（123 vs "123"）</td><td>自动推断（易错）</td></tr>
+    <tr><td>注释</td><td>支持（#）</td><td>支持（#）</td></tr>
+    <tr><td>命令行 override</td><td>argparse 完美兼容</td><td>Hydra 也行但更重</td></tr>
+    <tr><td>Python 标准库</td><td>tomllib (3.11+)</td><td>PyYAML 第三方</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">7.6</span>常见踩坑</h2>
+
+<table>
+  <thead><tr><th>现象</th><th>处理</th></tr></thead>
+  <tbody>
+    <tr><td>命令行 override 不生效</td><td>段名 / 字段名拼写错；用 <code>--help</code> 查</td></tr>
+    <tr><td>toml 类型错（int 写成 str）</td><td>tomllib 区分 <code>1</code> 和 <code>"1"</code>，要看清</td></tr>
+    <tr><td>dp_shard_degree=-1 算错</td><td>显式指定</td></tr>
+    <tr><td>checkpoint folder 写满</td><td><code>keep_latest_k</code> 限制</td></tr>
+  </tbody>
+</table>
+
+<h2 class="section"><span class="secnum">7.7</span>这章你需要带走的</h2>
+<ul>
+  <li>TorchTitan 配置 = toml 默认 + argparse 覆盖；</li>
+  <li>关键 section：<code>model / training / experimental / activation_checkpoint / checkpoint / float8</code>；</li>
+  <li>所有字段都能命令行覆盖；</li>
+  <li>跟 YAML 比，toml 类型严格、跟 argparse 配合自然。</li>
+</ul>
+
+<div class="chapter-foot">
+  <a class="prev" href="ch06.html"><div class="direction">← 上一章</div><div class="title">TP/PP 原生实现</div></a>
+  <a class="next" href="ch08.html"><div class="direction">下一章 →</div><div class="title">train.py 拆解</div></a>
+</div>
+</main></div></body></html>
