@@ -39,8 +39,8 @@ jobs:
           set -euo pipefail
           fail=0
           for f in $(find tutorials -maxdepth 2 -name '*.html'); do
-            if ! grep -q '</body></html>\|</body>[[:space:]]*</html>' "$f"; then
-              echo "::error file=$f::no </body></html>"
+            if ! grep -q '</body>' "$f" || ! grep -q '</html>' "$f"; then
+              echo "::error file=$f::missing </body> or </html>"
               fail=1
             fi
           done
